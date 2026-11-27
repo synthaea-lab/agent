@@ -18,7 +18,12 @@ sensor tracks forks itself in the `PROC_LINEAGE` map
   records the parent's tgid, not that thread's id
   ([`forked_process`](../../../crates/sensors/linux/wire/src/lineage.rs), #372). The comm is the
   forking thread's, which a thread renamed with `prctl(PR_SET_NAME)` may not share with its process.
-- [`raw_sched_process_exit`](../../../crates/sensors/linux/ebpf/src/raw.rs) removes it.
+- [`raw_sched_process_exit`](../../../crates/sensors/linux/ebpf/src/raw.rs) removes it when the
+  last thread of the process exits: `signal->live` is 0 once `do_exit` has counted that thread
+  out ([`exited_process`](../../../crates/sensors/linux/wire/src/lineage.rs), #376). The leader
+  thread's exit alone keeps the entry, since the process lives on after a non-leader `execve`
+  (`de_thread` makes the old leader exit first) or a leader's `pthread_exit`. If `live` cannot be
+  read, the leader's exit removes the entry, so the map stays bounded.
 - [`record_sched_process_exec`](../../../crates/sensors/linux/ebpf/src/exec.rs) sets `execd = 1` on
   the process's own entry, after reading the entries it reports.
 - At start, [`prime_proc_lineage`](../../../crates/sensors/linux/userspace/src/ebpf.rs) inserts

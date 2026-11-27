@@ -78,6 +78,10 @@ pub(crate) struct SchedulerFieldOffsets {
     pub(crate) task_pid: u32,
     /// `task_struct.tgid`: the process id of a task (`pid` is its thread id), #1103.
     pub(crate) task_tgid: u32,
+    /// `task_struct.signal`, and `signal_struct.live` behind it: the exit probe removes a
+    /// process's lineage entry when its last thread exits, #376.
+    pub(crate) task_signal: u32,
+    pub(crate) signal_live: u32,
     pub(crate) task_comm: u32,
     pub(crate) binprm_filename: u32,
     pub(crate) syscall_args: [u32; 6],
@@ -106,6 +110,8 @@ fn parse_scheduler_field_offsets(data: &[u8]) -> Result<SchedulerFieldOffsets, B
     Ok(SchedulerFieldOffsets {
         task_pid: table.required_member_offset("task_struct", "pid")?,
         task_tgid: table.required_member_offset("task_struct", "tgid")?,
+        task_signal: table.required_member_offset("task_struct", "signal")?,
+        signal_live: table.required_member_offset("signal_struct", "live")?,
         task_comm: table.required_member_offset("task_struct", "comm")?,
         binprm_filename: table.required_member_offset("linux_binprm", "filename")?,
         syscall_args: syscall_arg_offsets(&table)?,
@@ -520,7 +526,7 @@ mod tests {
         // pt_regs has regs[31], sp, pc, pstate and orig_x0 before syscallno.
         let (registers, syscall_nr): RegisterFixture = (&[(b"regs", 0)], (b"syscallno", 280));
         let mut strings =
-            b"\0task_struct\0pid\0comm\0tgid\0linux_binprm\0filename\0pt_regs\0".to_vec();
+            b"\0task_struct\0pid\0comm\0tgid\0signal\0signal_struct\0live\0linux_binprm\0filename\0pt_regs\0".to_vec();
         for (name, _) in registers {
             strings.extend_from_slice(name);
             strings.push(0);
@@ -539,19 +545,28 @@ mod tests {
         push_u32(4);
         push_u32(32);
 
-        // struct task_struct { int pid; int comm; int tgid; }
+        // struct task_struct { int pid; int comm; int tgid; int signal; }
         push_u32(offset(b"task_struct"));
-        push_u32((BTF_KIND_STRUCT << 24) | 3);
+        push_u32((BTF_KIND_STRUCT << 24) | 4);
         push_u32(32);
         for (name, bit_offset) in [
             (b"pid".as_slice(), 24),
             (b"comm".as_slice(), 64),
             (b"tgid".as_slice(), 96),
+            (b"signal".as_slice(), 128),
         ] {
             push_u32(offset(name));
             push_u32(1);
             push_u32(bit_offset);
         }
+
+        // struct signal_struct { (4 bytes) int live; }
+        push_u32(offset(b"signal_struct"));
+        push_u32((BTF_KIND_STRUCT << 24) | 1);
+        push_u32(8);
+        push_u32(offset(b"live"));
+        push_u32(1);
+        push_u32(32);
 
         // struct linux_binprm { int filename; }
         push_u32(offset(b"linux_binprm"));
@@ -604,6 +619,8 @@ mod tests {
             SchedulerFieldOffsets {
                 task_pid: 3,
                 task_tgid: 12,
+                task_signal: 16,
+                signal_live: 4,
                 task_comm: 8,
                 binprm_filename: 10,
                 syscall_args: expected_args,
@@ -913,6 +930,8 @@ mod tests {
             assert!(offsets.task_pid < 4096);
             assert!(offsets.task_tgid < 4096);
             assert_ne!(offsets.task_tgid, offsets.task_pid);
+            assert!(offsets.task_signal < 8192);
+            assert!(offsets.signal_live < 4096);
             assert!(offsets.task_comm < 4096);
             assert!(offsets.binprm_filename < 4096);
             assert!(offsets.syscall_args.iter().all(|offset| *offset < 4096));

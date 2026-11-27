@@ -215,6 +215,8 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
     loader
         .override_global("TASK_PID_OFFSET", &offsets.task_pid, true)
         .override_global("TASK_TGID_OFFSET", &offsets.task_tgid, true)
+        .override_global("TASK_SIGNAL_OFFSET", &offsets.task_signal, true)
+        .override_global("SIGNAL_LIVE_OFFSET", &offsets.signal_live, true)
         .override_global("TASK_COMM_OFFSET", &offsets.task_comm, true)
         .override_global("BINPRM_FILENAME_OFFSET", &offsets.binprm_filename, true)
         .override_global("SYSCALL_ARG_OFFSETS", &offsets.syscall_args, true)

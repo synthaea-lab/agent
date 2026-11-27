@@ -15,7 +15,7 @@ use aya_log_ebpf::{info, warn};
 use sensor_linux_wire::syscall_nr_from_i32;
 use sensor_linux_wire::{
     DISPATCH_CONNECT, DISPATCH_SENDTO, DISPATCH_WRITE, LineageEntry, SIGNAL_SENDER_UNRELIABLE,
-    TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, forked_process,
+    TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, exited_process, forked_process,
     matching_pending_syscall_exit,
 };
 
@@ -129,6 +129,13 @@ static SYSCALL_NR_OFFSET: Global<u32> = Global::new(0);
 /// reads it too (#372): a fork by a secondary thread must record the parent process.
 #[unsafe(no_mangle)]
 static TASK_TGID_OFFSET: Global<u32> = Global::new(0);
+/// `task_struct.signal` and `signal_struct.live` (`atomic_t`, its counter first), from the
+/// kernel's BTF (#376): the exit probe keeps a process's lineage entry until its last thread is
+/// gone.
+#[unsafe(no_mangle)]
+static TASK_SIGNAL_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SIGNAL_LIVE_OFFSET: Global<u32> = Global::new(0);
 
 /// `SEND_SIG_PRIV` (1): the special `siginfo` pointer of a signal the kernel sends on its own
 /// behalf (the OOM killer, `exit_group`, a CPU limit). It is dropped here because the sender is
@@ -358,14 +365,34 @@ fn task_ids(task: *const u8) -> Option<TaskIds> {
 #[raw_tracepoint(tracepoint = "sched_process_exit")]
 pub fn raw_sched_process_exit(ctx: RawTracePointContext) -> u32 {
     let task = ctx.arg::<*const u8>(0);
-    // SAFETY: `task` is the kernel's exiting `task_struct` pointer from the tracepoint, read
-    // through `bpf_probe_read_kernel` at the loader-set pid offset; a failed read is skipped.
-    if let Ok(pid) =
-        unsafe { bpf_probe_read_kernel(task.add(TASK_PID_OFFSET.load() as usize).cast::<i32>()) }
-    {
-        let _ = PROC_LINEAGE.remove(&(pid as u32));
+    let Some(exiting) = task_ids(task) else {
+        return 0;
+    };
+    if let Some(tgid) = exited_process(exiting, thread_group_live(task)) {
+        let _ = PROC_LINEAGE.remove(&tgid);
     }
     0
+}
+
+/// The exiting task's `signal->live`, the threads of its process not yet past `do_exit`'s
+/// decrement; `None` when a read fails.
+#[inline(always)]
+fn thread_group_live(task: *const u8) -> Option<i32> {
+    // SAFETY: `task` is a kernel `task_struct` pointer from a tracepoint, read only through
+    // `bpf_probe_read_kernel` at a loader-set offset; a failed read is handled, not a fault.
+    let signal = unsafe {
+        bpf_probe_read_kernel(
+            task.add(TASK_SIGNAL_OFFSET.load() as usize)
+                .cast::<*const u8>(),
+        )
+    }
+    .ok()?;
+    if signal.is_null() {
+        return None;
+    }
+    // SAFETY: as above; `signal` is the task's `signal_struct` pointer, read the same way.
+    unsafe { bpf_probe_read_kernel(signal.add(SIGNAL_LIVE_OFFSET.load() as usize).cast::<i32>()) }
+        .ok()
 }
 
 #[raw_tracepoint(tracepoint = "sched_process_exec")]
