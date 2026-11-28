@@ -59,10 +59,9 @@ pub const FLAG_PERSISTENCE_ACCOUNT_ARTIFACT: u32 = 0x0800_0000;
 /// Not the same signal as Windows' 7045: journald's `JOB_TYPE=start`/
 /// `JOB_RESULT=done` fires on every start of a unit, install or routine restart
 /// alike, unlike the Service Control Manager which only writes 7045 once, at
-/// actual registration. This flag is therefore only a "first start observed by
-/// this agent process" approximation, not a true install signal — see the
-/// tracker's own doc for the full caveat (an agent restart forgets what it had
-/// already seen).
+/// actual registration. The tracker therefore sets this flag on a start only when
+/// the unit's definition changed recently or no file defines it: "new on the host",
+/// an approximation of "just installed" (see the tracker's own doc).
 ///
 /// `FileOpenEvent::path` and `FileOpenEvent::meta::comm` both carry the unit name
 /// (`sshd.service`) — journald's job-completion record has no image-path

@@ -334,7 +334,7 @@ pub(crate) fn check_account_creation_persistence(event: &FileOpenEvent) -> Optio
 }
 
 /// T1543.002 — Create or Modify System Process: Systemd Service. A systemd unit
-/// was just observed starting for the first time since this agent started —
+/// whose definition is new on the host was just observed starting —
 /// `sensor-linux-journal`'s `persistence::UnitPersistenceTracker` (issue #93),
 /// the Linux sibling of `check_service_install_persistence`'s Windows T1543.003.
 /// Flows through `FileOpenEvent` with `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`
@@ -343,11 +343,10 @@ pub(crate) fn check_account_creation_persistence(event: &FileOpenEvent) -> Optio
 ///
 /// Unlike the Windows signal, this is an approximation, not a deterministic
 /// "just installed" fact: journald's `JOB_TYPE=start`/`JOB_RESULT=done` fires on
-/// every start of a unit, install or routine restart alike — the tracker only
-/// suppresses repeats *within one agent lifetime*, so a unit already running
-/// before the agent started still alerts once, and an agent restart forgets
-/// what it had already seen. See [`FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`]'s own
-/// doc for the full caveat.
+/// every start of a unit, install or routine restart alike — the tracker reports
+/// a start only when the unit's files changed within a day or no file defines it,
+/// and once per agent lifetime. See [`FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`]'s own
+/// doc.
 ///
 /// Alert content carries the unit name from both `event.meta.comm` and
 /// `event.path` (journald's job-completion record has no image-path equivalent
@@ -361,7 +360,7 @@ pub(crate) fn check_systemd_service_persistence(event: &FileOpenEvent) -> Option
         technique: "T1543.002",
         severity: Severity::Medium,
         message: format!(
-            "unit={} pid={}: systemd service first seen starting — unit: {}",
+            "unit={} pid={}: systemd unit new on this host started — unit: {}",
             event.meta.comm, event.meta.pid, event.path,
         ),
     })

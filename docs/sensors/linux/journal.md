@@ -60,10 +60,16 @@ journald stamps itself:
   the shape Windows logons use too. PAM session records for `sshd` and `sudo` are not mapped,
   because the dedicated `SshAccepted` and `SudoCommand` records already describe the same action;
   `su` and `login` sessions are mapped. A record missing a field the mapping needs is skipped.
-- [`UnitPersistenceTracker`](../../../crates/sensors/linux/journal/src/persistence.rs) maps the first
-  start of a unit seen by this agent process to a `FileOpenEvent` with
-  `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` (T1543.002). Journald logs a start on every start, so
-  "first seen by this process" approximates "newly installed"; the seen-set resets on restart.
+- [`UnitPersistenceTracker`](../../../crates/sensors/linux/journal/src/persistence.rs) maps the
+  start of a unit that is new on the host to a `FileOpenEvent` with
+  `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` (T1543.002). Journald logs a start on every start, so the
+  tracker asks when the unit's definition last changed: the newest inode change (`ctime`, which
+  `touch` cannot set back) among its unit file, its template's and their drop-ins, in every
+  directory the system manager reads. A start is reported, once, when that is within a day, or
+  when no file defines the unit (a transient unit). Until 2026-11-28 the test was "first start
+  this agent process has seen", and Debian's own `apt-daily.service`, started by its timer,
+  alerted in the lab. Limits: the day is provisional; a package upgrade rewrites unit files and
+  makes them new again; a unit a generator makes at boot is new for a day after each boot.
   This is one of the few places a synthetic flag is set on Linux, and it is set by a userspace
   sensor, never by the probe (see the open-flag mask in
   [normalization](userspace-loader.md#normalization)).

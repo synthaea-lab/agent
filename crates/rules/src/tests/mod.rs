@@ -222,8 +222,8 @@ fn file_open_event_account_created(account_name: &str, sid: &str) -> FileOpenEve
 }
 
 /// A `FileOpenEvent` shaped like what `sensor-linux-journal`'s
-/// `persistence::UnitPersistenceTracker` pushes on a unit's first observed
-/// start: the `flags` field carries the `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`
+/// `persistence::UnitPersistenceTracker` pushes when a unit new on the host
+/// starts: the `flags` field carries the `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`
 /// bit, and both `path` and `comm` are the unit name (no separate image-path
 /// field exists on this side, unlike the Windows 7045 shape).
 fn file_open_event_systemd_unit(unit_name: &str) -> FileOpenEvent {

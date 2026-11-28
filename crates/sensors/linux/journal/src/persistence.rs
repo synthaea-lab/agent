@@ -1,58 +1,86 @@
-//! Maps a systemd unit's first-observed start into `schema::FileOpenEvent`
-//! with [`schema::FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`] set — the Linux side of
-//! the same "reuse `FileOpenEvent` + a flag" shape `sensor-windows-eventlog`
-//! uses for its own service-install event (7045, `FLAG_PERSISTENCE_ARTIFACT`),
-//! rather than inventing a new `schema::Event` variant (see [`crate::auth`]'s
-//! module doc for why that decision was deliberately left open until now).
+//! Maps the start of a systemd unit that is new on the host into `schema::FileOpenEvent`
+//! with [`schema::FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`] set — the Linux side of the same "reuse
+//! `FileOpenEvent` + a flag" shape `sensor-windows-eventlog` uses for its own service-install
+//! event (7045, `FLAG_PERSISTENCE_ARTIFACT`).
 //!
-//! Deliberately narrower than "every [`JournalEvent::UnitStarted`]": journald's
-//! `JOB_TYPE=start`/`JOB_RESULT=done` fires on *every* start of a unit, install
-//! or routine restart alike — unlike Windows' 7045, which the Service Control
-//! Manager only writes once, at actual registration. Firing a persistence
-//! alert on every `cron.service` restart would be a correctness bug, not
-//! fidelity to Windows' shape. [`UnitPersistenceTracker`] closes that gap the
-//! pragmatic way: only the first start of a given unit *observed by this agent
-//! process* counts as new — a unit already running before the agent started,
-//! or already reported once, is routine lifecycle noise from here on. This is
-//! an approximation of "just installed", not a true install signal (an agent
-//! restart forgets what it had already seen) — see
-//! [`schema::FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`]'s own doc for the full
-//! caveat. Good enough for issue #93's "case-attachable context" bar.
-
+//! journald's `JOB_TYPE=start`/`JOB_RESULT=done` fires on *every* start of a unit, install or
+//! routine restart alike, unlike Windows' 7045, which is written once, at registration. So a
+//! start is reported only when the unit's definition is new on the host: one of its files
+//! changed within [`RECENTLY_DEFINED`] of the start, or it has no file at all (a transient
+//! unit). A unit the distribution installed long ago and a timer starts today is routine.
+//!
+//! Until 2026-11-28 "new" meant "first start this agent process has seen", so every unit
+//! started once per agent lifetime alerted: Debian's `apt-daily.service`, started by its
+//! timer, did in the lab.
 use std::collections::HashSet;
 
 use schema::{Event, EventMeta, FLAG_PERSISTENCE_SYSTEMD_ARTIFACT, FileOpenEvent, User};
 
 use crate::{JournalEvent, JournalRecord};
 
-/// Tracks which unit names this agent process has already reported a start
-/// for, so [`UnitPersistenceTracker::observe`] only emits once per unit per
-/// agent lifetime. Not persisted across restarts — see the module doc.
-#[derive(Debug, Default)]
-pub struct UnitPersistenceTracker {
-    seen: HashSet<String>,
+/// How long after its definition last changed a unit's start still counts as the start of a
+/// new unit. Long enough for a unit installed now and started by a timer or at the next boot;
+/// short enough that the distribution's own units are not new forever. Provisional: chosen by
+/// reasoning, not from a measured distribution of install-to-start delays.
+const RECENTLY_DEFINED_SECS: u64 = 24 * 60 * 60;
+
+/// How many reported units are remembered so a restart is not reported again. Past it, a
+/// recently defined unit is reported at each start: more alerts, never fewer.
+const REPORTED_CAP: usize = 4096;
+
+/// When the files that define a unit last changed.
+pub trait UnitDefinitions {
+    /// Seconds since the Unix epoch at which the newest file defining `unit` last changed,
+    /// or `None` when no file defines it.
+    fn last_changed_secs(&self, unit: &str) -> Option<u64>;
+}
+
+/// Reports the first start of each unit whose definition is new on the host.
+pub struct UnitPersistenceTracker<D = HostUnitDefinitions> {
+    definitions: D,
+    reported: HashSet<String>,
 }
 
 impl UnitPersistenceTracker {
-    /// A tracker that has seen no unit yet, so the first start of every unit is reported.
+    /// A tracker that reads unit definitions from this host's systemd directories.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::reading(HostUnitDefinitions)
+    }
+}
+
+impl Default for UnitPersistenceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D: UnitDefinitions> UnitPersistenceTracker<D> {
+    /// A tracker that asks `definitions` when a unit's files last changed.
+    #[must_use]
+    pub fn reading(definitions: D) -> Self {
+        Self {
+            definitions,
+            reported: HashSet::new(),
+        }
     }
 
     /// `record`/`event` come from the same [`crate::classify::classify`] call
     /// as [`crate::auth::to_auth_event`] ([`crate::tail::ClassifiedJournal`]
     /// always yields them paired). Returns `Some` only for a
-    /// [`JournalEvent::UnitStarted`] whose unit name this tracker has not
-    /// already observed.
+    /// [`JournalEvent::UnitStarted`] of a unit that is new on the host and has not been
+    /// reported yet.
     #[must_use]
     pub fn observe(&mut self, record: &JournalRecord, event: &JournalEvent) -> Option<Event> {
         let JournalEvent::UnitStarted { unit } = event else {
             return None;
         };
         let unit = unit.clone()?;
-        if !self.seen.insert(unit.clone()) {
+        if self.reported.contains(&unit) || !self.is_new_on_the_host(&unit, record) {
             return None;
+        }
+        if self.reported.len() < REPORTED_CAP {
+            self.reported.insert(unit.clone());
         }
         Some(Event::FileOpen(FileOpenEvent {
             meta: EventMeta {
@@ -79,6 +107,94 @@ impl UnitPersistenceTracker {
             flags: FLAG_PERSISTENCE_SYSTEMD_ARTIFACT,
         }))
     }
+
+    /// Whether `unit`, started at `record`'s time, was defined recently or by no file.
+    fn is_new_on_the_host(&self, unit: &str, record: &JournalRecord) -> bool {
+        let started_secs = record.realtime_us / 1_000_000;
+        self.definitions
+            .last_changed_secs(unit)
+            .is_none_or(|changed_secs| {
+                started_secs.saturating_sub(changed_secs) <= RECENTLY_DEFINED_SECS
+            })
+    }
+}
+
+/// The unit files of this host's system manager.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostUnitDefinitions;
+
+/// Where the system manager reads unit files from. The generator directories are last: a
+/// unit made there at boot from `/etc/fstab` or an init script has a file, so it is not taken
+/// for a transient unit.
+#[cfg(unix)]
+const UNIT_DIRECTORIES: &[&str] = &[
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    "/run/systemd/generator.early",
+    "/run/systemd/generator",
+    "/run/systemd/generator.late",
+];
+
+/// The file names that can define `unit`: its own, and its template's for an instance
+/// (`getty@tty1.service` is defined by `getty@.service`).
+#[cfg(unix)]
+fn defining_names(unit: &str) -> Vec<String> {
+    let mut names = vec![unit.to_string()];
+    if let Some((template, instance_and_type)) = unit.split_once('@')
+        && let Some((instance, unit_type)) = instance_and_type.rsplit_once('.')
+        && !instance.is_empty()
+    {
+        names.push(format!("{template}@.{unit_type}"));
+    }
+    names
+}
+
+#[cfg(unix)]
+impl UnitDefinitions for HostUnitDefinitions {
+    /// The newest inode change among the unit's files and its drop-ins, in every directory:
+    /// the change time, not the modification time, which `touch` can set to the past.
+    fn last_changed_secs(&self, unit: &str) -> Option<u64> {
+        let names = defining_names(unit);
+        UNIT_DIRECTORIES
+            .iter()
+            .flat_map(|directory| {
+                names
+                    .iter()
+                    .map(move |name| std::path::Path::new(directory).join(name))
+            })
+            .filter_map(|unit_file| newest_change_secs(&unit_file))
+            .max()
+    }
+}
+
+#[cfg(not(unix))]
+impl UnitDefinitions for HostUnitDefinitions {
+    /// No systemd here: nothing defines a unit.
+    fn last_changed_secs(&self, _unit: &str) -> Option<u64> {
+        None
+    }
+}
+
+/// The newest change among `unit_file`, what it links to, and the files of its drop-in
+/// directory (`<unit file>.d/`), or `None` when none of them exists.
+#[cfg(unix)]
+fn newest_change_secs(unit_file: &std::path::Path) -> Option<u64> {
+    let mut drop_in_directory = unit_file.as_os_str().to_owned();
+    drop_in_directory.push(".d");
+    let drop_ins = std::fs::read_dir(&drop_in_directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    std::iter::once(unit_file.to_path_buf())
+        .chain(drop_ins)
+        .flat_map(|path| [std::fs::symlink_metadata(&path), std::fs::metadata(&path)])
+        .flatten()
+        .filter_map(|metadata| u64::try_from(std::os::unix::fs::MetadataExt::ctime(&metadata)).ok())
+        .max()
 }
 
 #[cfg(test)]
@@ -98,13 +214,107 @@ mod tests {
         parse_record(&line).unwrap()
     }
 
+    /// Every unit is transient: no file defines it.
+    struct NoUnitFile;
+
+    impl UnitDefinitions for NoUnitFile {
+        fn last_changed_secs(&self, _unit: &str) -> Option<u64> {
+            None
+        }
+    }
+
+    /// Every unit's definition last changed at this time.
+    struct ChangedAt(u64);
+
+    impl UnitDefinitions for ChangedAt {
+        fn last_changed_secs(&self, _unit: &str) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    /// A start a year after the epoch, so a definition can be older than it.
+    const STARTED_SECS: u64 = 365 * DAY_SECS;
+
+    fn started(unit: &str) -> (JournalRecord, JournalEvent) {
+        let realtime_us = (STARTED_SECS * 1_000_000).to_string();
+        let record = record_with(&[("__REALTIME_TIMESTAMP", &realtime_us)]);
+        let event = JournalEvent::UnitStarted {
+            unit: Some(unit.into()),
+        };
+        (record, event)
+    }
+
+    #[test]
+    fn a_unit_the_distribution_installed_long_ago_is_not_reported_when_a_timer_starts_it() {
+        let (record, event) = started("apt-daily.service");
+        let mut tracker = UnitPersistenceTracker::reading(ChangedAt(STARTED_SECS - 90 * DAY_SECS));
+        assert!(tracker.observe(&record, &event).is_none());
+    }
+
+    #[test]
+    fn a_unit_defined_within_the_last_day_is_reported_once() {
+        let (record, event) = started("backdoor.service");
+        let mut tracker = UnitPersistenceTracker::reading(ChangedAt(STARTED_SECS - DAY_SECS));
+        assert!(tracker.observe(&record, &event).is_some());
+        assert!(tracker.observe(&record, &event).is_none());
+    }
+
+    #[test]
+    fn a_unit_defined_just_over_a_day_ago_is_not_reported() {
+        let (record, event) = started("old.service");
+        let mut tracker = UnitPersistenceTracker::reading(ChangedAt(STARTED_SECS - DAY_SECS - 1));
+        assert!(tracker.observe(&record, &event).is_none());
+    }
+
+    #[test]
+    fn a_definition_stamped_after_the_start_counts_as_recent() {
+        // A clock that stepped back, or a file written while the job completed.
+        let (record, event) = started("skewed.service");
+        let mut tracker = UnitPersistenceTracker::reading(ChangedAt(STARTED_SECS + 60));
+        assert!(tracker.observe(&record, &event).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_instance_is_defined_by_its_template_too() {
+        assert_eq!(
+            defining_names("getty@tty1.service"),
+            ["getty@tty1.service", "getty@.service"]
+        );
+        assert_eq!(defining_names("cron.service"), ["cron.service"]);
+        assert_eq!(defining_names("odd@.service"), ["odd@.service"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drop_in_written_now_makes_an_old_unit_file_recent() {
+        let directory = std::env::temp_dir().join(format!("unit-defs-{}", std::process::id()));
+        let unit_file = directory.join("demo.service");
+        let drop_ins = directory.join("demo.service.d");
+        std::fs::create_dir_all(&drop_ins).unwrap();
+        assert_eq!(newest_change_secs(&unit_file), None);
+
+        std::fs::write(drop_ins.join("override.conf"), "[Service]\n").unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let changed_secs = newest_change_secs(&unit_file).expect("the drop-in defines the unit");
+        assert!(
+            now_secs.abs_diff(changed_secs) <= 5,
+            "{changed_secs} vs {now_secs}"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
     #[test]
     fn first_start_of_a_unit_is_reported() {
         let record = record_with(&[]);
         let event = JournalEvent::UnitStarted {
             unit: Some("sshd.service".into()),
         };
-        let mut tracker = UnitPersistenceTracker::new();
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
         let Some(Event::FileOpen(file_open)) = tracker.observe(&record, &event) else {
             panic!("first start of a unit must be reported");
         };
@@ -119,7 +329,7 @@ mod tests {
         let event = JournalEvent::UnitStarted {
             unit: Some("cron.service".into()),
         };
-        let mut tracker = UnitPersistenceTracker::new();
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
         assert!(tracker.observe(&record, &event).is_some());
         assert!(
             tracker.observe(&record, &event).is_none(),
@@ -130,7 +340,7 @@ mod tests {
     #[test]
     fn different_units_are_tracked_independently() {
         let record = record_with(&[]);
-        let mut tracker = UnitPersistenceTracker::new();
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
         let sshd = JournalEvent::UnitStarted {
             unit: Some("sshd.service".into()),
         };
@@ -146,7 +356,7 @@ mod tests {
         // Only a start is ever "case-attachable persistence context" — a stop
         // or a failed start is not a new artifact appearing.
         let record = record_with(&[]);
-        let mut tracker = UnitPersistenceTracker::new();
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
         let stopped = JournalEvent::UnitStopped {
             unit: Some("sshd.service".into()),
         };
@@ -161,7 +371,7 @@ mod tests {
     fn missing_unit_name_is_not_reported() {
         let record = record_with(&[]);
         let event = JournalEvent::UnitStarted { unit: None };
-        let mut tracker = UnitPersistenceTracker::new();
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
         assert!(tracker.observe(&record, &event).is_none());
     }
 
@@ -174,7 +384,7 @@ mod tests {
         let event = JournalEvent::UnitStarted {
             unit: Some("sshd.service".into()),
         };
-        let mut tracker = UnitPersistenceTracker::new();
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
         let Some(Event::FileOpen(file_open)) = tracker.observe(&record, &event) else {
             panic!("must report");
         };
