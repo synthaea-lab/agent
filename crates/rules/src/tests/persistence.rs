@@ -507,6 +507,46 @@ fn a_windows_task_rewritten_with_its_own_system_dll_stays_silent() {
 }
 
 #[test]
+fn defenders_own_tasks_repointed_at_a_new_platform_release_stay_silent() {
+    // The lab capture (2026-11-28): a Defender platform update rewriting its four tasks.
+    for (task, action) in [
+        (
+            "Windows Defender Verification",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0\MpCmdRun.exe -IdleTask -TaskName WdVerification",
+        ),
+        (
+            "Windows Defender Scheduled Scan",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0\MpCmdRun.exe Scan -ScheduleJob -ScanTrigger 55 -IdleScheduledJob",
+        ),
+    ] {
+        let event = file_open_event_scheduled_task_update(task, action);
+        assert!(
+            check_scheduled_task_update_persistence(&event).is_none(),
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn a_defender_platform_directory_excuses_nothing_else_in_the_action() {
+    const RELEASE: &str = r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0";
+    for action in [
+        format!(r"{RELEASE}\MpCmdRun.exe -x & powershell -enc AAAA"),
+        format!(r"{RELEASE}\MpCmdRun.exe C:\ProgramData\x\payload.exe"),
+        format!(r"cmd.exe /c {RELEASE}\MpCmdRun.exe"),
+        r"C:\ProgramData\Microsoft\Windows Defender\Platform\..\..\x\MpCmdRun.exe".to_string(),
+        r"C:\ProgramData\Microsoft\Windows Defender\Platform\staging\MpCmdRun.exe".to_string(),
+        r"C:\ProgramData\Microsoft\Windows Defender\MpCmdRun.exe".to_string(),
+    ] {
+        let event = file_open_event_scheduled_task_update("Updater", &action);
+        assert!(
+            check_scheduled_task_update_persistence(&event).is_some(),
+            "{action} must alert"
+        );
+    }
+}
+
+#[test]
 fn a_task_repointed_at_rundll32_with_a_dll_outside_the_system_directory_alerts() {
     for action in [
         r"rundll32.exe C:\ProgramData\x\payload.dll,Start",
