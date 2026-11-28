@@ -480,7 +480,8 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
     let silence_monitor = Arc::new(Mutex::new(SilenceMonitor::new()));
     pipeline::silence::spawn_monitor(Arc::clone(&silence_monitor), Arc::clone(&pipeline.sink))?;
 
-    // What the ETW sensor's caches shed (#178): the sensor counts into it, the beacon reads it.
+    // What the ETW sensor's caches shed (#178) and the command lines it could not read: the
+    // sensor counts into it, the beacon reads it.
     let shedding = sensor_windows::EtwShedding::default();
 
     // Health beacon (#134/#317): without it the control plane never hears from

@@ -94,6 +94,12 @@ pub struct HostCounters {
     pub etw_registry_keys_evicted: u64,
     /// Windows ETW registry key names cut to the length bound.
     pub etw_registry_names_truncated: u64,
+    /// Windows process starts whose command line came from the kernel's creation record.
+    pub etw_cmdlines_from_creation: u64,
+    /// Windows process starts reported with their image path as command line.
+    pub etw_cmdlines_lost: u64,
+    /// Windows creation records the command-line store dropped at its cap.
+    pub etw_creation_cmdlines_shed: u64,
 }
 
 /// Reads the [`HostCounters`].
@@ -300,6 +306,9 @@ impl HealthCollector {
             etw_registry_unresolved_writes: host.etw_registry_unresolved_writes,
             etw_registry_keys_evicted: host.etw_registry_keys_evicted,
             etw_registry_names_truncated: host.etw_registry_names_truncated,
+            etw_cmdlines_from_creation: host.etw_cmdlines_from_creation,
+            etw_cmdlines_lost: host.etw_cmdlines_lost,
+            etw_creation_cmdlines_shed: host.etw_creation_cmdlines_shed,
         }
     }
 }
@@ -406,6 +415,9 @@ mod tests {
             etw_registry_unresolved_writes: 25,
             etw_registry_keys_evicted: 26,
             etw_registry_names_truncated: 27,
+            etw_cmdlines_from_creation: 28,
+            etw_cmdlines_lost: 29,
+            etw_creation_cmdlines_shed: 30,
         }));
 
         let (tx, rx) = mpsc::channel();
@@ -503,6 +515,15 @@ mod tests {
             ),
             (21, 22, 23, 24, 25, 26, 27),
             "what the Windows ETW sensor sheds rides the beacon (#178)"
+        );
+        assert_eq!(
+            (
+                beacon.etw_cmdlines_from_creation,
+                beacon.etw_cmdlines_lost,
+                beacon.etw_creation_cmdlines_shed
+            ),
+            (28, 29, 30),
+            "what became of the command lines the Windows ETW sensor could not read rides the beacon"
         );
     }
 

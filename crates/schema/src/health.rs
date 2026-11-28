@@ -146,4 +146,21 @@ pub struct HealthBeacon {
     /// other platforms and in an older beacon.
     #[serde(default)]
     pub etw_registry_names_truncated: u64,
+    /// Cumulative process starts whose command line the Windows ETW sensor could not read from
+    /// the process and took from the kernel's creation record instead: reported in full, so
+    /// not a loss. It gives [`Self::etw_cmdlines_lost`] its scale. Zero on other platforms and
+    /// in an older beacon.
+    #[serde(default)]
+    pub etw_cmdlines_from_creation: u64,
+    /// Cumulative process starts the Windows ETW sensor reported with their image path as
+    /// command line, because neither the process nor its creation record gave one: a rule that
+    /// reads the command line could not judge them. Zero on other platforms and in an older
+    /// beacon.
+    #[serde(default)]
+    pub etw_cmdlines_lost: u64,
+    /// Cumulative creation records the Windows ETW sensor's command-line store dropped at its
+    /// cap: a start that needed one is counted in [`Self::etw_cmdlines_lost`]. Zero on other
+    /// platforms and in an older beacon.
+    #[serde(default)]
+    pub etw_creation_cmdlines_shed: u64,
 }

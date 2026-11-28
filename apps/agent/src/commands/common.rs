@@ -375,6 +375,9 @@ pub(crate) fn health_collector(
                 etw_registry_unresolved_writes = beacon.etw_registry_unresolved_writes,
                 etw_registry_keys_evicted = beacon.etw_registry_keys_evicted,
                 etw_registry_names_truncated = beacon.etw_registry_names_truncated,
+                etw_cmdlines_from_creation = beacon.etw_cmdlines_from_creation,
+                etw_cmdlines_lost = beacon.etw_cmdlines_lost,
+                etw_creation_cmdlines_shed = beacon.etw_creation_cmdlines_shed,
                 "health beacon"
             );
             // #24/#134: the dedicated health channel — best-effort, an
