@@ -872,7 +872,7 @@ impl<'a, I: AvcIo> AvcWorker<'a, I> {
 /// `Sensor` impl, caller owns the handoff" shape as [`spawn_netlink_poller`], see
 /// `sensor_linux_journal`'s crate doc. Also runs a
 /// `sensor_linux_journal::UnitPersistenceTracker` (issue #93's other half) over
-/// the same stream, so a unit's first observed start lands as a
+/// the same stream, so the start of a unit new on the host lands as a
 /// `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` `FileOpenEvent` too — one tail thread,
 /// independent mappings off the same classified record/event pair; the stop of a unit of
 /// `schema::SECURITY_SERVICES` lands as a `schema::UnitStopEvent` (#1085).

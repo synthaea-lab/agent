@@ -14,8 +14,8 @@
 //!   (local console, not covered elsewhere) get a PAM-session-based mapping.
 //! - Unit lifecycle ([`JournalEvent::UnitStarted`]/`Stopped`/`Failed`) never maps
 //!   into an `AuthEvent` — a login/session shape is the wrong fit for "a service
-//!   started". [`crate::persistence::UnitPersistenceTracker`] maps a unit's first
-//!   observed start into `schema::FileOpenEvent` instead, once issue #224
+//!   started". [`crate::persistence::UnitPersistenceTracker`] maps the start of a
+//!   unit new on the host into `schema::FileOpenEvent` instead, once issue #224
 //!   (Windows' own service-lifecycle event reconciliation) confirmed the
 //!   precedent to follow (reuse `FileOpenEvent` + a flag, no new `Event`
 //!   variant) — see that module's doc.

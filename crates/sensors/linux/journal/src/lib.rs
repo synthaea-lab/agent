@@ -31,8 +31,8 @@
 //! real failed attempt (this crate's Hyper-V lab host has no interactive TTY
 //! for one, same limitation as the pre-existing `su`/`sshd` case above).
 //!
-//! Also done: [`persistence::UnitPersistenceTracker`] maps a unit's first
-//! observed start into `schema::FileOpenEvent`/`FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`
+//! Also done: [`persistence::UnitPersistenceTracker`] maps the start of
+//! a unit new on the host into `schema::FileOpenEvent`/`FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`
 //! (T1543.002) — the cross-platform decision [`auth`]'s module doc had left
 //! open, resolved once issue #224 (Windows' own service-lifecycle event
 //! reconciliation) landed and confirmed `sensor-windows-eventlog`'s precedent:
@@ -65,9 +65,9 @@
 //!   prior run's cursor back and writes the current one; the agent calls it as records
 //!   arrive (issue #321: a restart resumes from the last persisted cursor via a small
 //!   file next to the alerts output — first start still begins at "now", same as
-//!   before). [`persistence::UnitPersistenceTracker`]'s seen-set is still
-//!   agent-process-local and still resets on restart — a known limitation of that
-//!   tracker (see its own doc), unrelated to and not closed by the journal
+//!   before). [`persistence::UnitPersistenceTracker`]'s set of reported units is
+//!   agent-process-local and resets on restart: a unit defined within the last day is
+//!   reported again after one (see its own doc), unrelated to and not closed by the journal
 //!   cursor now being persisted.
 
 mod auth;

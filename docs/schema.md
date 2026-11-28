@@ -189,8 +189,8 @@ adds the `O_TRUNC` case to it and the shared fixtures both sides test against.
 The high bits of `flags` carry **synthetic flags**. Some userspace sensors report
 an OS record as a `FileOpenEvent` instead of adding a new variant. The Windows
 event-log sensor does this for a service install, a scheduled task create or
-update, or a local account creation. The journal sensor does it for a systemd
-unit's first start, and the macOS sensor for a BTM launch item:
+update, or a local account creation. The journal sensor does it for the start of
+a systemd unit new on the host, and the macOS sensor for a BTM launch item:
 
 | Constant | Source record |
 |---|---|
@@ -199,7 +199,7 @@ unit's first start, and the macOS sensor for a BTM launch item:
 | `FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN` | set with the above when the task action could not be read |
 | `FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT` | Windows 4702 task updated (the rule also requires a suspicious action path) |
 | `FLAG_PERSISTENCE_ACCOUNT_ARTIFACT` | Windows 4720 local account created |
-| `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` | first start of a systemd unit seen by this agent process (an approximation of install: it is forgotten across agent restarts) |
+| `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` | start of a systemd unit whose definition is new on the host: its files changed within a day, or no file defines it (an approximation of install) |
 | `FLAG_PERSISTENCE_BTM_ARTIFACT` | macOS Background Task Management launch-item registration |
 | `FLAG_APPLICATION_BLOCKED` | retired (AppLocker now emits `PolicyDenial`). The bit stays reserved so it is never reassigned. |
 
