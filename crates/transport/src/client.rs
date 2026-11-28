@@ -606,6 +606,9 @@ mod tests {
             etw_registry_unresolved_writes: 25,
             etw_registry_keys_evicted: 26,
             etw_registry_names_truncated: 27,
+            etw_cmdlines_from_creation: 28,
+            etw_cmdlines_lost: 29,
+            etw_creation_cmdlines_shed: 30,
         };
         let body = serde_json::to_value(HeartbeatPayload {
             agent_id: None,
@@ -648,7 +651,10 @@ mod tests {
                     "etw_quarantine_unremembered": 24,
                     "etw_registry_unresolved_writes": 25,
                     "etw_registry_keys_evicted": 26,
-                    "etw_registry_names_truncated": 27
+                    "etw_registry_names_truncated": 27,
+                    "etw_cmdlines_from_creation": 28,
+                    "etw_cmdlines_lost": 29,
+                    "etw_creation_cmdlines_shed": 30
                 }
             })
         );

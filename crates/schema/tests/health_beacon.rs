@@ -204,6 +204,34 @@ fn the_etw_shedding_counters_round_trip() {
     assert_eq!(back, beacon);
 }
 
+/// What became of the command lines the Windows ETW sensor could not read, in beacon order.
+fn etw_cmdlines(beacon: &HealthBeacon) -> [u64; 3] {
+    [
+        beacon.etw_cmdlines_from_creation,
+        beacon.etw_cmdlines_lost,
+        beacon.etw_creation_cmdlines_shed,
+    ]
+}
+
+#[test]
+fn a_beacon_from_an_agent_without_the_etw_command_line_counters_parses_with_zeros() {
+    let beacon: HealthBeacon = serde_json::from_str(&beacon_json("")).unwrap();
+    assert_eq!(etw_cmdlines(&beacon), [0; 3]);
+}
+
+#[test]
+fn the_etw_command_line_counters_round_trip() {
+    let beacon: HealthBeacon = serde_json::from_str(&beacon_json(
+        r#","etw_cmdlines_from_creation":28,"etw_cmdlines_lost":29,
+        "etw_creation_cmdlines_shed":30"#,
+    ))
+    .unwrap();
+    assert_eq!(etw_cmdlines(&beacon), [28, 29, 30]);
+    let back: HealthBeacon =
+        serde_json::from_str(&serde_json::to_string(&beacon).unwrap()).unwrap();
+    assert_eq!(back, beacon);
+}
+
 #[test]
 fn a_beacon_from_an_agent_without_the_reorder_counters_parses_with_zero() {
     let beacon: HealthBeacon = serde_json::from_str(&beacon_json("")).unwrap();

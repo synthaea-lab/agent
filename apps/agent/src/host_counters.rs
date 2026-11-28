@@ -62,7 +62,8 @@ pub(crate) struct EbpfSensorTotals {
 /// none, and their totals read zero.
 pub(crate) type EbpfSensorTotalsReader = Box<dyn Fn() -> EbpfSensorTotals + Send + Sync>;
 
-/// What the Windows ETW sensor's caches and queues shed (#178). Zero where there is no such
+/// What the Windows ETW sensor's caches and queues shed (#178), and what became of the process
+/// starts whose command line could not be read from the process. Zero where there is no such
 /// sensor.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EtwShedCounts {
@@ -73,6 +74,9 @@ pub(crate) struct EtwShedCounts {
     pub(crate) registry_unresolved_writes: u64,
     pub(crate) registry_keys_evicted: u64,
     pub(crate) registry_names_truncated: u64,
+    pub(crate) cmdlines_from_creation: u64,
+    pub(crate) cmdlines_lost: u64,
+    pub(crate) creation_cmdlines_shed: u64,
 }
 
 /// Reads the [`EtwShedCounts`]. Windows only: other platforms pass none.
@@ -137,6 +141,9 @@ impl AgentHostCounters {
             registry_unresolved_writes: shedding.registry_unresolved_writes(),
             registry_keys_evicted: shedding.registry_keys_evicted(),
             registry_names_truncated: shedding.registry_names_truncated(),
+            cmdlines_from_creation: shedding.cmdlines_from_creation(),
+            cmdlines_lost: shedding.cmdlines_lost(),
+            creation_cmdlines_shed: shedding.creation_cmdlines_shed(),
         }))
     }
 }
@@ -182,6 +189,9 @@ impl HostCountersSource for AgentHostCounters {
             etw_registry_unresolved_writes: etw_shed.registry_unresolved_writes,
             etw_registry_keys_evicted: etw_shed.registry_keys_evicted,
             etw_registry_names_truncated: etw_shed.registry_names_truncated,
+            etw_cmdlines_from_creation: etw_shed.cmdlines_from_creation,
+            etw_cmdlines_lost: etw_shed.cmdlines_lost,
+            etw_creation_cmdlines_shed: etw_shed.creation_cmdlines_shed,
         }
     }
 }
@@ -386,7 +396,7 @@ mod tests {
     }
 
     /// The ETW shedding counts, in beacon order.
-    fn etw_shed(counters: &HostCounters) -> [u64; 7] {
+    fn etw_shed(counters: &HostCounters) -> [u64; 10] {
         [
             counters.etw_pid_cache_evicted,
             counters.etw_silo_evicted,
@@ -395,6 +405,9 @@ mod tests {
             counters.etw_registry_unresolved_writes,
             counters.etw_registry_keys_evicted,
             counters.etw_registry_names_truncated,
+            counters.etw_cmdlines_from_creation,
+            counters.etw_cmdlines_lost,
+            counters.etw_creation_cmdlines_shed,
         ]
     }
 
@@ -402,7 +415,7 @@ mod tests {
     fn without_an_etw_shed_reader_the_etw_counters_read_zero() {
         let counters = AgentHostCounters::new(sink("etw-shed-none"), WatchdogReport::default())
             .host_counters();
-        assert_eq!(etw_shed(&counters), [0; 7]);
+        assert_eq!(etw_shed(&counters), [0; 10]);
     }
 
     #[test]
@@ -416,9 +429,12 @@ mod tests {
                 registry_unresolved_writes: 5,
                 registry_keys_evicted: 6,
                 registry_names_truncated: 7,
+                cmdlines_from_creation: 8,
+                cmdlines_lost: 9,
+                creation_cmdlines_shed: 10,
             }))
             .host_counters();
-        assert_eq!(etw_shed(&counters), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(etw_shed(&counters), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     #[test]

@@ -173,7 +173,7 @@ The agent then restarts nothing by itself: the run returns the error, [`hold_aft
 | Session stopped from outside (`logman stop`) | Canary silence for 30 s, error with diagnosis. Loud, not silent. |
 | Session starved by a foreign real-time session | Same, with the foreign session named. |
 | The process creation session cannot start (no free system-logger session, Windows older than 8, missing privilege) | One warning; the sensor runs, and a process that exits before its PEB is read keeps its image path as command line. |
-| The process creation session is stopped from outside | Not detected by the canary, which watches the main session. The next flush fails and is logged once; `cmdlines_lost` grows while `cmdlines_from_creation` stays flat, and each failed PEB read waits the full 50 ms. |
+| The process creation session is stopped from outside | Not detected by the canary, which watches the main session. The next flush fails and is logged once; on the health beacon `etw_cmdlines_lost` grows while `etw_cmdlines_from_creation` stays flat, and each failed PEB read waits the full 50 ms. |
 | `logman` missing | Orphan fallback and diagnosis degrade to "unknown"; logged. |
 | A Win32 enrichment call fails | One field degrades (`User::Unknown`, image path as command line, no container); the event is still emitted. See [etw-enrichment.md](etw-enrichment.md). |
 | TDH cannot find a schema for a record | Record skipped (`locator.event_schema` error). |

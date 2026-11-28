@@ -55,7 +55,11 @@ thousands of entries), the amortized cost is small.
   shed: `etw_pid_cache_evicted`, `etw_silo_evicted`, `etw_marks_dropped` and
   `etw_quarantine_unremembered` (#178), and for its registry key table
   `etw_registry_unresolved_writes`, `etw_registry_keys_evicted` and
-  `etw_registry_names_truncated` (#91). Its long-path cache counts its clears for
+  `etw_registry_names_truncated` (#91), and for the process starts whose command
+  line it could not read from the process: `etw_cmdlines_from_creation` (taken
+  from the kernel's creation record instead), `etw_cmdlines_lost` (reported with
+  the image path) and `etw_creation_cmdlines_shed` (creation records dropped at
+  the store's cap). Its long-path cache counts its clears for
   the log only: a clear loses nothing, the cache refills.
 
 ### Concurrency
