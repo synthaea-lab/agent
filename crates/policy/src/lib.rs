@@ -64,7 +64,10 @@ pub(crate) fn is_trusted_system_path(path: &str) -> bool {
                 || rest.starts_with("\\windows\\tracing\\"));
         }
         return rest.starts_with("\\program files\\")
-            || rest.starts_with("\\program files (x86)\\");
+            || rest.starts_with("\\program files (x86)\\")
+            || rest
+                .strip_prefix(&DEFENDER_PLATFORM_ROOT[1..])
+                .is_some_and(|versioned| defender_platform_version_len(versioned).is_some());
     }
     // Unix/macOS grammar: root-owned system prefixes.
     [
@@ -78,6 +81,28 @@ pub(crate) fn is_trusted_system_path(path: &str) -> bool {
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Where Microsoft Defender installs each platform release, after the drive letter, lowercase:
+/// `MsMpEng.exe` and `MpCmdRun.exe` run from `…\Platform\<version>\`, not from Program Files,
+/// once the first platform update has landed. Only Defender's own updater writes there, with
+/// rights that would also let it write Program Files, so a versioned directory under it is
+/// trusted like one.
+pub const DEFENDER_PLATFORM_ROOT: &str = r":\programdata\microsoft\windows defender\platform\";
+
+/// The length of the `<version>\` directory `after_root` starts with (`4.18.26070.9-0\`), when
+/// what follows [`DEFENDER_PLATFORM_ROOT`] is one: digits, dots and dashes only, so `..` and
+/// any other directory an attacker could name are refused.
+#[must_use]
+pub fn defender_platform_version_len(after_root: &str) -> Option<usize> {
+    let version_len = after_root.find('\\')?;
+    let version = &after_root[..version_len];
+    let is_version = version.starts_with(|first: char| first.is_ascii_digit())
+        && version
+            .chars()
+            .all(|part| part.is_ascii_digit() || part == '.' || part == '-')
+        && !version.contains("..");
+    is_version.then_some(version_len + 1)
 }
 
 /// Whether a name-keyed exclusion may apply, given the image path the sensor
@@ -533,6 +558,22 @@ mod exclusion_tests {
             "C:\\Program Files\\Google\\Chrome\\chrome.exe"
         ));
         assert!(is_trusted_system_path("/usr/bin/curl"));
+    }
+
+    #[test]
+    fn a_defender_platform_release_is_trusted_and_nothing_else_under_programdata_is() {
+        assert!(is_trusted_system_path(
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0\MpCmdRun.exe"
+        ));
+        for elsewhere in [
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\MpCmdRun.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\..\..\evil\MpCmdRun.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\staging\MpCmdRun.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\MpCmdRun.exe",
+            r"C:\ProgramData\evil\MpCmdRun.exe",
+        ] {
+            assert!(!is_trusted_system_path(elsewhere), "{elsewhere}");
+        }
     }
 
     #[test]

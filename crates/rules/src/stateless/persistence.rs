@@ -186,6 +186,36 @@ fn loaded_dll(after_loader: &str) -> Option<&str> {
         .filter(|dll| !dll.is_empty())
 }
 
+/// The (lowercase) action without the Defender platform directories its programs are in.
+/// Each platform update repoints Defender's four tasks at the new release's `MpCmdRun.exe`
+/// under `\ProgramData\Microsoft\Windows Defender\Platform\<version>\` (lab, 2026-11-28: four
+/// High alerts on a machine nobody touched). Only the directory is taken out: what the task
+/// runs from it, and every other action, is still read against the patterns.
+fn without_defender_platform_directories(action_lower: &str) -> String {
+    let root = policy::DEFENDER_PLATFORM_ROOT;
+    let mut kept = String::with_capacity(action_lower.len());
+    let mut rest = action_lower;
+    while let Some(at) = rest.find(root) {
+        let after_root = &rest[at + root.len()..];
+        let drive_at = rest[..at].char_indices().next_back();
+        let directory = drive_at
+            .filter(|(_, drive)| drive.is_ascii_alphabetic())
+            .zip(policy::defender_platform_version_len(after_root));
+        match directory {
+            Some(((drive_start, _), version_len)) => {
+                kept.push_str(&rest[..drive_start]);
+                rest = &after_root[version_len..];
+            }
+            None => {
+                kept.push_str(&rest[..at + root.len()]);
+                rest = after_root;
+            }
+        }
+    }
+    kept.push_str(rest);
+    kept
+}
+
 /// T1053.005 — Scheduled Task/Job: Scheduled Task, task-hijack sub-case: an
 /// *existing* scheduled task's action was rewritten (Security log event 4702, "A
 /// scheduled task was updated"). Sibling of [`check_scheduled_task_persistence`]
@@ -196,7 +226,8 @@ fn loaded_dll(after_loader: &str) -> Option<&str> {
 /// registration (lab, 2026-09-22) — alerting on every 4702 would bury the signal.
 /// The rule therefore also requires the new action path to match
 /// `TASK_HIJACK_ACTION_PATTERNS`, and does not count a DLL loader that loads only from the
-/// system directory ([`loads_only_system_dlls`]). A benign creation that also matches still fires
+/// system directory ([`loads_only_system_dlls`]) nor the directory of a Defender platform
+/// release ([`without_defender_platform_directories`]). A benign creation that also matches still fires
 /// the 4698 rule on its own event, so the pair can double-report one `schtasks
 /// /create` pointed at a suspicious path — accepted: correlation groups them.
 ///
@@ -215,7 +246,9 @@ pub(crate) fn check_scheduled_task_update_persistence(event: &FileOpenEvent) -> 
         return None;
     }
     let reason = if event.flags & FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN == 0 {
-        let path_lower = event.path.to_ascii_lowercase().replace('/', r"\");
+        let path_lower = without_defender_platform_directories(
+            &event.path.to_ascii_lowercase().replace('/', r"\"),
+        );
         *TASK_HIJACK_ACTION_PATTERNS
             .iter()
             .filter(|pattern| !(is_dll_loader(pattern) && loads_only_system_dlls(&path_lower)))

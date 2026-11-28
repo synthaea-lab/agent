@@ -63,6 +63,7 @@ const IGNORED: &[&str] = &[
     // FPs observed in the Windows 11 lab on 2026-11-28, minutes after boot, with no user action:
     "MicrosoftEdgeUpdate.exe", // Edge's updater, as SYSTEM from a scheduled task
     "AppHostRegistrationVerifier.exe", // verifies app-to-website links against each site
+    "MpCmdRun.exe", // Defender's command-line tool, run by its own tasks after a platform update
 ];
 
 fn is_ignored(comm: &str) -> bool {

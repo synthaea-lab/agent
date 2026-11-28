@@ -138,6 +138,10 @@ fn windows_own_updaters_connecting_after_boot_raise_nothing() {
             "AppHostRegistrationVerifier.exe",
             r"C:\Windows\System32\AppHostRegistrationVerifier.exe",
         ),
+        (
+            "MpCmdRun.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0\MpCmdRun.exe",
+        ),
     ] {
         let alerts = alerts_for_spawn_then_connect(comm, image_path);
         assert!(alerts.is_empty(), "{comm}: {alerts:?}");
