@@ -170,4 +170,4 @@ fn meta(
 }
 
 #[cfg(test)]
-mod tests;
+mod test_support;
