@@ -118,17 +118,9 @@ fn statement_ranges(text: &str, dialect: CommandDialect) -> Vec<(usize, usize)> 
             i += 2;
             continue;
         }
-        let separator = match byte {
-            b'\'' | b'"' => {
-                quote = Some(byte);
-                false
-            }
-            b'\n' | b'\r' | b';' | b'|' | b'(' | b')' | b'{' | b'}' => true,
-            b'`' => dialect == CommandDialect::Posix,
-            b'&' => dialect == CommandDialect::Posix || bytes.get(i + 1) == Some(&b'&'),
-            _ => false,
-        };
-        if separator {
+        if matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+        } else if separates_statements(dialect, byte, bytes.get(i + 1).copied()) {
             ranges.push((start, i));
             start = i + 1;
         }
@@ -137,6 +129,16 @@ fn statement_ranges(text: &str, dialect: CommandDialect) -> Vec<(usize, usize)> 
     ranges.push((start.min(bytes.len()), bytes.len()));
     ranges.retain(|&(s, e)| s < e);
     ranges
+}
+
+/// Whether an unquoted `byte`, followed by `next`, ends a statement.
+fn separates_statements(dialect: CommandDialect, byte: u8, next: Option<u8>) -> bool {
+    match byte {
+        b'\n' | b'\r' | b';' | b'|' | b'(' | b')' | b'{' | b'}' => true,
+        b'`' => dialect == CommandDialect::Posix,
+        b'&' => dialect == CommandDialect::Posix || next == Some(b'&'),
+        _ => false,
+    }
 }
 
 /// Shell words that declare variables: `export TOKEN=x` is an assignment, not a command.
@@ -222,62 +224,102 @@ fn redact_native_command(statement: &str) -> Cow<'_, str> {
 fn redact_powershell_parameters(statement: &str) -> Cow<'_, str> {
     let tokens = token_ranges(statement, false);
     let mut edits = Vec::new();
-    if let Some(value_start) = secret_assignment_value(statement)
-        && let Some(&(start, end)) = tokens
-            .iter()
-            .find(|&&(s, e)| s <= value_start && value_start < e)
-        // Only a quoted value is a literal here: `$password = Read-Host` calls a command.
-        && statement[value_start..end].starts_with(['\'', '"'])
-    {
-        push_value_edit(statement, value_start.max(start), end, &mut edits);
+    if let Some((start, end)) = secret_assignment_literal(statement, &tokens) {
+        push_value_edit(statement, start, end, &mut edits);
     }
-    // `ConvertTo-SecureString` anywhere in the statement (`$pw = ConvertTo-SecureString …`):
-    // its first literal after it is the plain text.
+    add_parameter_edits(statement, &tokens, &mut edits);
+    apply_edits(statement, &edits)
+}
+
+/// The literal assigned in `$password = 'x'`, as a token range.
+fn secret_assignment_literal(statement: &str, tokens: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let value_start = secret_assignment_value(statement)?;
+    let &(start, end) = tokens
+        .iter()
+        .find(|&&(s, e)| s <= value_start && value_start < e)?;
+    // Only a quoted value is a literal here: `$password = Read-Host` calls a command.
+    statement[value_start..end]
+        .starts_with(['\'', '"'])
+        .then_some((value_start.max(start), end))
+}
+
+/// What a word of a `PowerShell` statement is, as far as its parameters go.
+enum PowerShellWord<'a> {
+    /// Not a parameter: an argument, a value, `--`.
+    Argument,
+    /// A parameter whose name is not secret.
+    PlainParameter,
+    /// A secret-named parameter with its value attached (`-ApiKey:x`).
+    SecretAttached(&'a str),
+    /// A secret-named parameter whose value is the next token (`-Password x`).
+    SecretInNextToken,
+}
+
+impl<'a> PowerShellWord<'a> {
+    /// `-String` is secret only in a statement that calls `ConvertTo-SecureString`.
+    fn read(token: &'a str, calls_securestring: bool) -> Self {
+        let Some(parameter) = token
+            .strip_prefix('-')
+            .filter(|parameter| !parameter.starts_with('-'))
+        else {
+            return Self::Argument;
+        };
+        let (name, attached) = match parameter.split_once(':') {
+            Some((name, value)) => (name, Some(value)),
+            None => (parameter, None),
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_secret = !lower.ends_with("file")
+            && !lower.ends_with("path")
+            && (is_secret_key(name) || (calls_securestring && lower == "string"));
+        match (is_secret, attached) {
+            (false, _) => Self::PlainParameter,
+            (true, Some(value)) => Self::SecretAttached(value),
+            (true, None) => Self::SecretInNextToken,
+        }
+    }
+}
+
+/// Secret-named parameters' literal values, and the plain text of `ConvertTo-SecureString`
+/// anywhere in the statement (`$pw = ConvertTo-SecureString …`): its first literal after it.
+fn add_parameter_edits(
+    statement: &str,
+    tokens: &[(usize, usize)],
+    edits: &mut Vec<(usize, usize)>,
+) {
     let securestring_at = tokens
         .iter()
         .position(|&(s, e)| statement[s..e].eq_ignore_ascii_case("ConvertTo-SecureString"));
-    let securestring = securestring_at.is_some();
+    let calls_securestring = securestring_at.is_some();
     let mut securestring_literal_seen = false;
-    let mut index = 0;
-    while index < tokens.len() {
+    let mut indices = 0..tokens.len();
+    while let Some(index) = indices.next() {
         let (start, end) = tokens[index];
         let token = &statement[start..end];
-        let next = tokens.get(index + 1).copied();
-        if let Some(parameter) = token.strip_prefix('-')
-            && !parameter.starts_with('-')
-        {
-            let (name, attached) = match parameter.split_once(':') {
-                Some((name, value)) => (name, Some(value)),
-                None => (parameter, None),
-            };
-            let lower = name.to_ascii_lowercase();
-            let is_secret = !lower.ends_with("file")
-                && !lower.ends_with("path")
-                && (is_secret_key(name) || (securestring && lower == "string"));
-            if is_secret {
-                if let Some(value) = attached {
-                    if is_literal(value) {
-                        push_value_edit(statement, end - value.len(), end, &mut edits);
-                    }
-                } else if let Some((value_start, value_end)) = next
+        match PowerShellWord::read(token, calls_securestring) {
+            PowerShellWord::SecretAttached(value) if is_literal(value) => {
+                push_value_edit(statement, end - value.len(), end, edits);
+            }
+            PowerShellWord::SecretInNextToken => {
+                if let Some(&(value_start, value_end)) = tokens.get(index + 1)
                     && is_literal(&statement[value_start..value_end])
                 {
-                    push_value_edit(statement, value_start, value_end, &mut edits);
-                    securestring_literal_seen |= securestring;
-                    index += 2;
-                    continue;
+                    push_value_edit(statement, value_start, value_end, edits);
+                    securestring_literal_seen |= calls_securestring;
+                    indices.next();
                 }
             }
-        } else if securestring_at.is_some_and(|at| index > at)
-            && !securestring_literal_seen
-            && is_literal(token)
-        {
-            push_value_edit(statement, start, end, &mut edits);
-            securestring_literal_seen = true;
+            PowerShellWord::Argument
+                if securestring_at.is_some_and(|at| index > at)
+                    && !securestring_literal_seen
+                    && is_literal(token) =>
+            {
+                push_value_edit(statement, start, end, edits);
+                securestring_literal_seen = true;
+            }
+            _ => {}
         }
-        index += 1;
     }
-    apply_edits(statement, &edits)
 }
 
 /// Where the value starts in `$name = value` when `name` (scope such as `env:` or

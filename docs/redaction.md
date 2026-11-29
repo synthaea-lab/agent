@@ -115,11 +115,12 @@ Recognized shapes (see [`credential_option`](../crates/redact/src/options.rs) an
 | curl form bodies | `-d`/`--data*`: secret-named form fields only |
 | URLs anywhere | handed to `redact_url_secrets` |
 
-**Wrappers** are followed so the real command underneath is matched: `sudo`,
-`doas`, `nohup`, `env`, `timeout`, `nice`, `cmd /c|/k`, `sh|bash|zsh|dash -c`,
-and `powershell|pwsh -Command|-c`. At most eight wrapper layers are followed,
-and at most one shell-string layer is parsed. A quoted wrapped command is one
-token, so a trailing `&& echo done` stays outside it.
+**Wrappers** ([`wrappers.rs`](../crates/redact/src/wrappers.rs)) are followed so
+the real command underneath is matched: `sudo`, `doas`, `nohup`, `env`, `timeout`,
+`nice`, `cmd /c|/k`, `sh|bash|zsh|dash -c`, and `powershell|pwsh -Command|-c`. An
+argument vector also reads the argument after a bare `cmd` as the command. At most
+eight wrapper layers are followed, and at most one shell-string layer is parsed. A
+quoted wrapped command is one token, so a trailing `&& echo done` stays outside it.
 
 ### Free command text: `redact_command_text`
 
@@ -185,6 +186,15 @@ above applies regardless.
 - Table tests in [`crates/redact/src/tests.rs`](../crates/redact/src/tests.rs)
   (`redacts_supported_command_line_shapes_and_keeps_near_misses` and others)
   pin each supported shape **and** near misses that must be kept.
+- A characterization corpus
+  ([`tests/characterization.rs`](../crates/redact/tests/characterization.rs)) pins
+  the output of every entry point, byte for byte and with its `Cow` ownership, over
+  about 14,000 inputs: the table tests' literals plus the cross product of the known
+  tools, credential flags and value forms, wrappers, headers, URLs, form bodies and
+  odd quoting. It is what lets the per-tool knowledge be reorganised without a
+  leaked secret or a hidden command going unnoticed. A deliberate change regenerates
+  it with `REDACT_CHARACTERIZATION_BLESS=1 cargo test -p redact --test
+  characterization`, and the fixture diff is then reviewed as the behaviour change.
 - Property tests (`proptest`) check that redaction never panics on arbitrary or
   truncated input, that it is idempotent (`redaction_is_idempotent`,
   `malformed_quote_context_does_not_make_redaction_non_idempotent`), that the
@@ -197,10 +207,16 @@ above applies regardless.
 
 ## Adding a shape
 
-1. Add the recognition in `credential_option` / `should_redact_next` (command
-   lines), the `redact_argv_inner` loop (argv), or the dialect function in
-   `text.rs`.
-2. Add a positive case **and** a near miss to the table test.
+1. Add the recognition where its kind lives: a row of `TOOL_FLAGS` in
+   [`options.rs`](../crates/redact/src/options.rs) for a tool's flag (the table is
+   read in order and the first matching row decides), a function beside it for a
+   shape a row cannot state, `should_redact_next` for when the next token is the
+   value, `headers.rs`, `url.rs`, `form.rs` or `net.rs` for those shapes, or the
+   dialect function in `text.rs`. The one-string and argument-vector paths
+   (`cmdline.rs`, `argv.rs`) both read the same options, so a flag added once
+   holds on both.
+2. Add a positive case **and** a near miss to the table test, and the new inputs to
+   the characterization corpus (then bless it and read the diff).
 3. Run the property tests locally with a high case count. Any new seed they
    find goes into `proptest-regressions/`.
 4. Never move redaction into a rule or a sensor. Detection must keep reading
