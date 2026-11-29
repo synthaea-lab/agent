@@ -9,9 +9,9 @@ use sinks::{JsonlWriter, alert_log::AlertLog};
 use workers::sync::LockExt as _;
 
 use super::{
-    RarityStats, image_signature, note_image_rarity,
+    image_signature,
+    rarity::{RarityStats, note_image_rarity, unix_now_secs},
     recording::{record_ioc_hit, record_rule_alert, spool_on_worker},
-    unix_now_secs,
 };
 use crate::enrich_queue::EnrichQueue;
 

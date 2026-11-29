@@ -11,7 +11,7 @@ use schema::Event;
 use sinks::alert_log::AlertLog;
 use workers::sync::LockExt as _;
 
-use super::{DetectionSink, Load, ResponseCell, escalate_if_warranted, techniques_from};
+use super::{DetectionSink, ResponseCell, content::Load, escalate_if_warranted, techniques_from};
 
 impl DetectionSink {
     /// Turns on YARA scanning of process memory (#85), reading processes through `source`,
