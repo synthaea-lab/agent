@@ -78,6 +78,16 @@ pub(crate) struct ExecContext {
     pub(crate) image_file_id: Option<String>,
 }
 
+/// Whether a command line read from a process says anything. A read can succeed and return
+/// only NUL characters: in the lab (2026-11-29) a `net1.exe localgroup Administrators ... /add`
+/// came back that way, once in nine runs, and the rule reading its command line missed it.
+/// Such a read is treated as no answer, so the creation record is asked for instead.
+fn holds_text(cmdline: &str) -> bool {
+    cmdline
+        .chars()
+        .any(|character| character != '\0' && !character.is_whitespace())
+}
+
 /// Where the command line of a started process came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CommandLine {
@@ -91,13 +101,13 @@ pub(crate) enum CommandLine {
 }
 
 impl CommandLine {
-    /// The process's own answer when it gave one. The creation record is only asked for
-    /// otherwise: asking may wait, and takes the record out of its store.
+    /// The process's own answer when it gave a real one. The creation record is only asked
+    /// for otherwise: asking may wait, and takes the record out of its store.
     pub(crate) fn choose(
         from_process: Option<String>,
         from_creation: impl FnOnce() -> Option<String>,
     ) -> Self {
-        match from_process {
+        match from_process.filter(|cmdline| holds_text(cmdline)) {
             Some(cmdline) => Self::FromProcess(cmdline),
             None => from_creation().map_or(Self::Unavailable, Self::FromCreation),
         }
@@ -334,6 +344,30 @@ mod tests {
         assert_eq!(event.cmdline, "reg.exe save HKLM\\SYSTEM s");
         assert_eq!(shedding.from_creation.get(), 1);
         assert_eq!(shedding.lost.get(), 0);
+    }
+
+    #[test]
+    fn a_read_that_returns_only_nul_characters_is_no_answer_and_the_creation_record_is_used() {
+        let zeroed = "\0".repeat(64);
+        let (event, shedding) = started_with(
+            Some(&zeroed),
+            Some(r"C:\WINDOWS\system32\net1 localgroup Administrators demo /add"),
+        );
+
+        assert_eq!(
+            event.cmdline,
+            r"C:\WINDOWS\system32\net1 localgroup Administrators demo /add"
+        );
+        assert_eq!(shedding.from_creation.get(), 1);
+    }
+
+    #[test]
+    fn an_empty_or_blank_read_is_no_answer_either() {
+        for blank in ["", "   ", "\0 \0"] {
+            let (event, shedding) = started_with(Some(blank), None);
+            assert_eq!(event.cmdline, r"C:\a.exe", "{blank:?}");
+            assert_eq!(shedding.lost.get(), 1, "{blank:?}");
+        }
     }
 
     #[test]
