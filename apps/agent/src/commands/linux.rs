@@ -17,10 +17,7 @@ use pipeline::{
 };
 use schema::sensor::Sensor as _;
 use tamper::heartbeat::{SensorHeartbeat, SilenceMonitor};
-use workers::{
-    shutdown::{ShutdownPlan, sleep_unless_stopped},
-    sync::LockExt,
-};
+use workers::shutdown::{ShutdownPlan, sleep_unless_stopped};
 
 /// Silence deadlines (#71) fed to `SilenceMonitor::register`. The eBPF sensor and
 /// the journal tail have no self-generated canary (see `silence::PulsingSink`'s
@@ -295,6 +292,10 @@ fn can_use_ebpf() -> bool {
 /// it). Both feed the same `DetectionSink`, shared via `Arc` (`schema::sensor`'s
 /// blanket `EventSink for Arc<T>`) since `LinuxSensor::run` needs to own its sink
 /// for `Sensor`'s lifetime but the poller thread outlives no particular caller.
+///
+/// The steps run in this order on purpose: threads start, and register with the
+/// `ShutdownPlan` (which joins them in that order), in the sequence `docs/lifecycle.md`
+/// ("Startup", Linux) describes.
 pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
     // The fields bound as `_` are not ignored: `start_pipeline` reads them from `opts` below.
     let super::RunOptions {
@@ -322,36 +323,95 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
 
     let pipeline = super::common::start_pipeline(&opts, seeded_rule_state())?;
     let sink = Arc::clone(&pipeline.sink);
-
-    // The watcher thread itself can start any time after the mask above — only the
-    // masking has to precede every other thread. Started here (not right after the
-    // masking call) so it can hold a clone of the sink's enrich queue for #341's
-    // bounded shutdown drain.
-    // A stop by SIGTERM, SIGHUP or SIGQUIT ends in the watcher's `exit`, which never returns to the
-    // audit sensor's own clean-stop code: the watcher removes the audit fallback's instance marker,
-    // or every restart would leave one and the next start would report an unclean stop. Only this
-    // instance's own marker: until the sensor has replayed it, the file is the predecessor's.
-    let marker_dir = storage.state_dir.clone();
-    crate::kill_loudness::spawn_watcher(
-        alerts.to_path_buf(),
-        sink.enrich_queue().clone(),
-        move || sensor_linux_audit::killrec::remove_own_marker(&marker_dir),
-    )?;
+    spawn_kill_loudness_watcher(&sink, alerts, &storage.state_dir)?;
 
     // Select the primary sensor (eBPF or audit fallback) before creating heartbeats
     // so telemetry reports the correct sensor type.
     let (mut sensor, sensor_name, sensor_totals) =
         select_sensor(enable_dns_capture, &storage.state_dir);
+    let response = policy::ResponsePolicy {
+        kill_enabled: enable_kill,
+        quarantine_enabled: enable_quarantine,
+        isolate_enabled: false,
+    };
+    enable_linux_response(&sink, response, alerts);
 
-    // Automated response (#25): policy off by default (observe-only), opted into
-    // per flag. Quarantine lands next to alerts.ndjson, the same "derived, no
-    // separate flag" convention `tamper::progress::heartbeat_path_for` uses for #102.
+    let primary_heartbeat = SensorHeartbeat::new(sensor_name);
+    let captures = UprobesCaptures {
+        tls: enable_tls_capture,
+        readline: enable_readline_capture,
+        dns: enable_dns_capture,
+    };
+    let supplementary = prepare_supplementary_sensors(sensor_name, captures, log_sources);
+    let silence_monitor = register_heartbeats(&primary_heartbeat, &supplementary);
+    spawn_background_monitors(&silence_monitor, &sink, &storage.state_dir)?;
+
+    let reorder_counters = pipeline::reorder::ReorderCounters::default();
+    let health = super::common::health_collector(
+        &pipeline,
+        silence_monitor,
+        vec![supplementary.avc.status.clone()],
+        Arc::new(host_counters(&pipeline, sensor_totals, &reorder_counters)),
+    );
+    // Workers wound down after `sensor.run` returns (#316).
+    let mut shutdown = ShutdownPlan::default();
+    spawn_health_beacon(health, &mut shutdown)?;
+    if let Some(transport) = pipeline.transport {
+        transport.register_shutdown(&mut shutdown);
+    }
+    spawn_supplementary_sensors(&sink, supplementary, alerts, &mut shutdown)?;
+
+    // Observation-only BPF-LSM coverage (issue #91/#313): best-effort, never
+    // fails `cmd_run`. `_lsm_ebpf` must stay bound for the rest of this function
+    // — dropping it detaches the hook — so it lives alongside `sensor` below,
+    // both held until `sensor.run()`'s Ctrl-C return ends the process.
+    let _lsm_ebpf = attach_lsm_hooks();
+
+    let protected = pipeline::protected::protected_paths(alerts, events, config_path);
+    let ordered = start_guarded_primary_chain(&sink, protected, reorder_counters)?;
+    let result = run_guarded_primary_sensor(sensor.as_mut(), &ordered, primary_heartbeat);
+    wind_down(&sink, shutdown, result)
+}
+
+/// Starts the kill-loudness watcher (#71). The thread itself can start any time after
+/// the signal mask — only the masking has to precede every other thread. Started after
+/// the pipeline (not right after the masking call) so it can hold a clone of the sink's
+/// enrich queue for #341's bounded shutdown drain.
+///
+/// A stop by SIGTERM, SIGHUP or SIGQUIT ends in the watcher's `exit`, which never returns to the
+/// audit sensor's own clean-stop code: the watcher removes the audit fallback's instance marker,
+/// or every restart would leave one and the next start would report an unclean stop. Only this
+/// instance's own marker: until the sensor has replayed it, the file is the predecessor's.
+///
+/// # Errors
+///
+/// The OS refused the thread.
+fn spawn_kill_loudness_watcher(
+    sink: &DetectionSink,
+    alerts: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let marker_dir = state_dir.to_path_buf();
+    crate::kill_loudness::spawn_watcher(
+        alerts.to_path_buf(),
+        sink.enrich_queue().clone(),
+        move || sensor_linux_audit::killrec::remove_own_marker(&marker_dir),
+    )
+}
+
+/// Hands `sink` the response `policy` (#25: off by default, observe-only, opted into per
+/// flag) and says on stderr when any response is on.
+/// Quarantine lands next to alerts.ndjson, the same "derived, no separate flag"
+/// convention `tamper::progress::heartbeat_path_for` uses for #102.
+fn enable_linux_response(
+    sink: &DetectionSink,
+    policy: policy::ResponsePolicy,
+    alerts: &std::path::Path,
+) {
+    let enable_kill = policy.kill_enabled;
+    let enable_quarantine = policy.quarantine_enabled;
     sink.enable_response(
-        policy::ResponsePolicy {
-            kill_enabled: enable_kill,
-            quarantine_enabled: enable_quarantine,
-            isolate_enabled: false,
-        },
+        policy,
         terminate_process,
         pipeline::quarantine_cmd::quarantine_dir_for(alerts),
     );
@@ -360,40 +420,57 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
             "response: kill={enable_kill} quarantine={enable_quarantine} (see alerts.ndjson for RESPONSE-* entries)"
         );
     }
+}
 
-    // Sensor-silence detection (#71): one heartbeat per sensor, pulsed as each
-    // processes events/polls, watched by a dedicated thread — see `silence`'s doc.
-    let primary_heartbeat = SensorHeartbeat::new(sensor_name);
-    let netlink_heartbeat = SensorHeartbeat::new("linux-netlink");
-    let journal_heartbeat = SensorHeartbeat::new("linux-journal");
-    // Only registered/pulsed if actually enabled below — an uprobes sensor that
-    // never runs (the off-by-default case) must never accrue silence, or a
-    // deliberately-disabled capture would eventually alert as a stalled sensor.
-    let uprobes_heartbeat = SensorHeartbeat::new("linux-uprobes");
-    // Same "only if it actually runs" rule (#780): started only when eBPF is
-    // primary (see the spawn call below), since `AuditSensor` as primary already
-    // covers AVC denials through its own heartbeat. Opened here, synchronously,
-    // rather than inside the spawned thread: the heartbeat below must only be
-    // registered once we know the worker runs (#780 review) — a packaged install
-    // without `CAP_AUDIT_READ` on a host that has no SELinux must not accrue
-    // silence for a sensor that never started, or every start raises a false
-    // T1562 alert. On an SELinux host the worker runs even when the first open
-    // failed (#878 review): it retries the open like it retries a reopen, pulsing
-    // while it waits, so that start-up failure that clears (EMFILE, auditd briefly
-    // holding the socket) recovers without a restart.
+/// The uprobes captures the CLI turned on (issue #90: TLS plaintext and shell readline;
+/// issue #267: DNS queries), read once at start and fixed while the agent runs.
+#[derive(Clone, Copy)]
+struct UprobesCaptures {
+    tls: bool,
+    readline: bool,
+    dns: bool,
+}
+
+impl UprobesCaptures {
+    /// Whether the uprobes sensor runs at all: only when a capture is on.
+    fn any_enabled(self) -> bool {
+        self.tls || self.readline || self.dns
+    }
+}
+
+/// What start-up learnt about the `SELinux` AVC stream (#780, #878, #879), for the
+/// silence monitor, the health beacon and the AVC reader thread.
+struct AvcStart {
+    /// Down for a reason the agent knows: reported through the health beacon as a silent
+    /// `linux-avc` sensor, so the fleet page shows the host as degraded, rather than as a
+    /// heartbeat that went quiet, which is read as tampering.
+    status: SourceStatus,
+    /// Whether `SELinux` is active on this host: without it there is no AVC stream to lose.
+    selinux: bool,
+    /// The reader opened at start-up, `None` when it is not started or that open failed.
+    reader: Option<sensor_linux_audit::AvcReader>,
+    /// Whether the AVC reader thread runs, and so whether its heartbeat is registered.
+    runs_worker: bool,
+}
+
+/// Opens the AVC reader when it should run next to `sensor_name` ([`starts_avc_reader`]).
+///
+/// Opened here, synchronously, rather than inside the spawned thread: the heartbeat must
+/// only be registered once we know the worker runs (#780 review) — a packaged install
+/// without `CAP_AUDIT_READ` on a host that has no `SELinux` must not accrue silence for a
+/// sensor that never started, or every start raises a false T1562 alert. On an `SELinux`
+/// host the worker runs even when the first open failed (#878 review): it retries the open
+/// like it retries a reopen, pulsing while it waits, so that start-up failure that clears
+/// (EMFILE, auditd briefly holding the socket) recovers without a restart.
+fn open_avc_reader(sensor_name: &str) -> AvcStart {
     let ebpf_primary = starts_avc_reader(sensor_name);
-    // Down for a reason the agent knows (#878, #879): reported through the health beacon as a
-    // silent `linux-avc` sensor, so the fleet page shows the host as degraded, rather than as
-    // a heartbeat that went quiet, which is read as tampering. Only on a host with SELinux:
-    // without it there is no AVC stream to lose.
-    let avc_status = SourceStatus::new("linux-avc");
+    let status = SourceStatus::new("linux-avc");
     let selinux = selinux_active();
-    let (avc_reader, runs_avc_worker) = match ebpf_primary.then(sensor_linux_audit::AvcReader::open)
-    {
+    let (reader, runs_worker) = match ebpf_primary.then(sensor_linux_audit::AvcReader::open) {
         None => (None, false),
         Some(Ok(reader)) => (Some(reader), true),
         Some(Err(e)) if selinux => {
-            avc_status.set_down(true);
+            status.set_down(true);
             tracing::warn!(
                 error = %e,
                 "avc-reader: could not open NETLINK_AUDIT — SELinux AVC denials are not captured yet, retrying (reported as a degraded sensor, linux-avc)"
@@ -408,131 +485,238 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
             (None, false)
         }
     };
-    let avc_heartbeat = SensorHeartbeat::new("linux-avc");
-    let silence_monitor = Arc::new(Mutex::new(SilenceMonitor::new()));
-    {
-        let now_ns = schema::time::now_ns();
-        let mut mon = silence_monitor.lock_recovering();
-        mon.register(
-            primary_heartbeat.clone(),
-            NO_CANARY_SILENCE_DEADLINE_NS,
-            now_ns,
-        );
-        mon.register(
-            netlink_heartbeat.clone(),
-            NETLINK_SILENCE_DEADLINE_NS,
-            now_ns,
-        );
-        mon.register(
-            journal_heartbeat.clone(),
-            NO_CANARY_SILENCE_DEADLINE_NS,
-            now_ns,
-        );
-        if enable_tls_capture || enable_readline_capture || enable_dns_capture {
-            mon.register(
-                uprobes_heartbeat.clone(),
-                NO_CANARY_SILENCE_DEADLINE_NS,
-                now_ns,
-            );
-        }
-        if runs_avc_worker {
-            mon.register(avc_heartbeat.clone(), AVC_SILENCE_DEADLINE_NS, now_ns);
-        }
+    AvcStart {
+        status,
+        selinux,
+        reader,
+        runs_worker,
     }
+}
+
+/// The sources that run next to the primary sensor, each with the heartbeat it pulses
+/// (sensor-silence detection, #71: one heartbeat per sensor, see `silence`'s doc).
+struct SupplementarySensors<'a> {
+    netlink_heartbeat: SensorHeartbeat,
+    journal_heartbeat: SensorHeartbeat,
+    /// Only registered and pulsed when a capture is on: an uprobes sensor that never runs
+    /// (the off-by-default case) must never accrue silence, or a deliberately-disabled
+    /// capture would eventually alert as a stalled sensor.
+    uprobes_heartbeat: SensorHeartbeat,
+    captures: UprobesCaptures,
+    /// Same "only if it actually runs" rule (#780), see [`AvcStart::runs_worker`].
+    avc_heartbeat: SensorHeartbeat,
+    avc: AvcStart,
+    log_sources: &'a [config::LogSourceConfig],
+}
+
+/// Gathers what the supplementary sensors need before they start, opening the AVC reader
+/// ([`open_avc_reader`]) next to the primary sensor `sensor_name`.
+fn prepare_supplementary_sensors<'a>(
+    sensor_name: &str,
+    captures: UprobesCaptures,
+    log_sources: &'a [config::LogSourceConfig],
+) -> SupplementarySensors<'a> {
+    SupplementarySensors {
+        netlink_heartbeat: SensorHeartbeat::new("linux-netlink"),
+        journal_heartbeat: SensorHeartbeat::new("linux-journal"),
+        uprobes_heartbeat: SensorHeartbeat::new("linux-uprobes"),
+        captures,
+        avc: open_avc_reader(sensor_name),
+        avc_heartbeat: SensorHeartbeat::new("linux-avc"),
+        log_sources,
+    }
+}
+
+/// The silence monitor watching the primary heartbeat and the heartbeat of every
+/// supplementary sensor that runs, each with its deadline, all seeded with the same now.
+fn register_heartbeats(
+    primary: &SensorHeartbeat,
+    supplementary: &SupplementarySensors<'_>,
+) -> Arc<Mutex<SilenceMonitor>> {
+    let now_ns = schema::time::now_ns();
+    let mut monitor = SilenceMonitor::new();
+    monitor.register(primary.clone(), NO_CANARY_SILENCE_DEADLINE_NS, now_ns);
+    monitor.register(
+        supplementary.netlink_heartbeat.clone(),
+        NETLINK_SILENCE_DEADLINE_NS,
+        now_ns,
+    );
+    monitor.register(
+        supplementary.journal_heartbeat.clone(),
+        NO_CANARY_SILENCE_DEADLINE_NS,
+        now_ns,
+    );
+    if supplementary.captures.any_enabled() {
+        monitor.register(
+            supplementary.uprobes_heartbeat.clone(),
+            NO_CANARY_SILENCE_DEADLINE_NS,
+            now_ns,
+        );
+    }
+    if supplementary.avc.runs_worker {
+        monitor.register(
+            supplementary.avc_heartbeat.clone(),
+            AVC_SILENCE_DEADLINE_NS,
+            now_ns,
+        );
+    }
+    Arc::new(Mutex::new(monitor))
+}
+
+/// Starts the three monitors that watch the agent itself, each turning what it finds into
+/// an alert through `sink`:
+///
+/// - the silence monitor over `silence_monitor`'s heartbeats;
+/// - self-integrity verification (#71/#30): periodic re-check of the installed binaries
+///   against the signed release manifest `updater` persisted at promote time — the real
+///   root of trust the heartbeats cannot provide (silence proves a sensor stopped
+///   producing, not that the binary producing it is the one that was actually shipped);
+/// - the diffed package inventory (#87): periodic dpkg-status diff, turned into a real
+///   case-attachable Detection through the normal sink path (not a local-only alert like
+///   the two monitors above).
+///
+/// # Errors
+///
+/// The OS refused one of the threads; the ones before it are already running.
+fn spawn_background_monitors(
+    silence_monitor: &Arc<Mutex<SilenceMonitor>>,
+    sink: &Arc<DetectionSink>,
+    state_dir: &std::path::Path,
+) -> std::io::Result<()> {
     pipeline::silence::spawn_monitor(silence_monitor.clone(), sink.clone())?;
+    pipeline::integrity::spawn_monitor(state_dir.to_path_buf(), sink.clone())?;
+    pipeline::inventory::spawn_monitor(state_dir.to_path_buf(), sink.clone())
+}
 
-    // Self-integrity verification (#71/#30): periodic re-check of the installed
-    // binaries against the signed release manifest `updater` persisted at promote
-    // time — the real root of trust the heartbeat above cannot provide (silence
-    // proves a sensor stopped producing, not that the binary producing it is the
-    // one that was actually shipped).
-    pipeline::integrity::spawn_monitor(storage.state_dir.clone(), sink.clone())?;
-
-    // Diffed package inventory (#87): periodic dpkg-status diff, turned into a
-    // real case-attachable Detection through the normal sink path (not a
-    // local-only alert like the two monitors above).
-    pipeline::inventory::spawn_monitor(storage.state_dir.clone(), sink.clone())?;
-
-    // Health beacon (#134): periodic self-diagnostics to the control plane, over
-    // the silence monitor above. The eBPF sensor adds its loss totals; the audit fallback
-    // has none.
+/// The host counters the health beacon (#134) reports: the sink's, the watchdog's, the
+/// reordering of the primary chain's, and the eBPF sensor's loss totals (`sensor_totals`;
+/// the audit fallback has none).
+fn host_counters(
+    pipeline: &super::common::RunPipeline,
+    sensor_totals: Option<crate::host_counters::EbpfSensorTotalsReader>,
+    reorder_counters: &pipeline::reorder::ReorderCounters,
+) -> crate::host_counters::AgentHostCounters {
     let counters = crate::host_counters::AgentHostCounters::new(
         Arc::clone(&pipeline.sink),
         crate::host_counters::WatchdogReport::from_env(),
     );
-    let reorder_counters = pipeline::reorder::ReorderCounters::default();
     let counters = counters.with_reorder_counters(reorder_counters.clone());
-    let counters = match sensor_totals {
+    match sensor_totals {
         Some(read) => counters.with_ebpf_sensor_totals(read),
         None => counters,
-    };
-    let health = super::common::health_collector(
-        &pipeline,
-        silence_monitor,
-        vec![avc_status.clone()],
-        Arc::new(counters),
-    );
-    // Workers wound down after `sensor.run` returns (#316).
-    let mut shutdown = ShutdownPlan::default();
+    }
+}
+
+/// Starts the health beacon (#134): periodic self-diagnostics to the control plane, over
+/// the silence monitor. Registered with `shutdown`.
+///
+/// # Errors
+///
+/// The OS refused the thread.
+fn spawn_health_beacon(
+    health: health::HealthCollector,
+    shutdown: &mut ShutdownPlan,
+) -> std::io::Result<()> {
     let (health_handle, health_stop) = health.spawn()?;
     shutdown.register("health-beacon", move || health_stop.stop(), health_handle);
-    if let Some(transport) = pipeline.transport {
-        transport.register_shutdown(&mut shutdown);
-    }
+    Ok(())
+}
 
-    spawn_netlink_poller(sink.clone(), netlink_heartbeat, &mut shutdown)?;
+/// Starts the sources that run next to the primary sensor, in this order: the netlink
+/// poller, the journal tail, the AVC reader (only when its worker runs), the service-log
+/// tailer and the uprobes sensor (only when a capture is on). The ones that can be stopped
+/// are registered with `shutdown`.
+///
+/// # Errors
+///
+/// The OS refused one of the threads; the ones before it are already running.
+fn spawn_supplementary_sensors(
+    sink: &Arc<DetectionSink>,
+    sensors: SupplementarySensors<'_>,
+    alerts: &std::path::Path,
+    shutdown: &mut ShutdownPlan,
+) -> std::io::Result<()> {
+    let SupplementarySensors {
+        netlink_heartbeat,
+        journal_heartbeat,
+        uprobes_heartbeat,
+        captures,
+        avc_heartbeat,
+        avc,
+        log_sources,
+    } = sensors;
+    spawn_netlink_poller(sink.clone(), netlink_heartbeat, shutdown)?;
     spawn_journal_tail(sink.clone(), journal_heartbeat, alerts)?;
-    if runs_avc_worker {
+    if avc.runs_worker {
         spawn_avc_reader(
             AvcSource {
                 sink: sink.clone(),
                 heartbeat: avc_heartbeat,
-                status: avc_status,
-                selinux,
-                reader: avc_reader,
+                status: avc.status,
+                selinux: avc.selinux,
+                reader: avc.reader,
             },
-            &mut shutdown,
+            shutdown,
         )?;
     }
-    crate::log_sources::spawn(sink.clone(), log_sources, alerts, &mut shutdown)?;
-    if enable_tls_capture || enable_readline_capture || enable_dns_capture {
-        spawn_uprobes_sensor(
-            sink.clone(),
-            uprobes_heartbeat,
-            enable_tls_capture,
-            enable_readline_capture,
-            enable_dns_capture,
-        )?;
+    crate::log_sources::spawn(sink.clone(), log_sources, alerts, shutdown)?;
+    if captures.any_enabled() {
+        spawn_uprobes_sensor(sink.clone(), uprobes_heartbeat, captures)?;
     }
+    Ok(())
+}
 
-    // Observation-only BPF-LSM coverage (issue #91/#313): best-effort, never
-    // fails `cmd_run`. `_lsm_ebpf` must stay bound for the rest of this function
-    // — dropping it detaches the hook — so it lives alongside `sensor` below,
-    // both held until `sensor.run()`'s Ctrl-C return ends the process.
-    let _lsm_ebpf = attach_lsm_hooks();
+/// The chain in front of `sink` the primary sensor's events go through, after the
+/// heartbeat pulse.
+type GuardedPrimaryChain =
+    pipeline::reorder::ReorderingSink<ProtectedResourceGuard<Arc<DetectionSink>>>;
 
-    // Protected-resource monitoring (#71): only the eBPF sensor produces `FileOpen`
-    // events, so only its chain needs the guard — the netlink/journal sinks above
-    // never see one.
-    let protected = pipeline::protected::protected_paths(alerts, events, config_path);
+/// Starts the primary sensor's chain: protected-resource monitoring (#71) over
+/// `protected`, then the reordering hold, counting into `reorder_counters`. Only the eBPF
+/// sensor produces `FileOpen` events, so only its chain needs the guard — the
+/// netlink/journal sinks never see one.
+///
+/// # Errors
+///
+/// The OS refused the reordering sink's flusher thread.
+fn start_guarded_primary_chain(
+    sink: &Arc<DetectionSink>,
+    protected: Vec<std::path::PathBuf>,
+    reorder_counters: pipeline::reorder::ReorderCounters,
+) -> std::io::Result<Arc<GuardedPrimaryChain>> {
     let guarded = ProtectedResourceGuard::new(sink.clone(), protected, sink.clone());
-    // The probes write one ring buffer per event type, so their events arrive out of order;
-    // detection reads them in timestamp order, a hold later. The heartbeat is pulsed on
-    // arrival, before the hold: it measures the sensor, not the pipeline.
-    let ordered = pipeline::reorder::ReorderingSink::new(guarded)
+    pipeline::reorder::ReorderingSink::new(guarded)
         .counting_into(reorder_counters)
-        .start()?;
-    let result = sensor.run(Box::new(PulsingSink::new(
-        ordered.clone(),
-        primary_heartbeat,
-    )));
-    ordered.finish();
+        .start()
+}
 
-    // `sensor.run` returned (Ctrl-C or a sensor failure): flush the enrichment queue, then
-    // wind the workers down, the upload loop getting one last spool drain (`finish_run`,
-    // shared with Windows and macOS). SIGTERM/SIGHUP/SIGQUIT do not come through here:
-    // `kill_loudness`'s watcher ends the process itself (after the enrich-queue flush, #341).
-    super::common::finish_run(&sink, shutdown);
+/// Runs `sensor` until it returns (Ctrl-C or a sensor failure), then releases what the
+/// `ordered` chain still holds.
+///
+/// The probes write one ring buffer per event type, so their events arrive out of order;
+/// detection reads them in timestamp order, a hold later. The heartbeat is pulsed on
+/// arrival, before the hold: it measures the sensor, not the pipeline.
+fn run_guarded_primary_sensor(
+    sensor: &mut dyn schema::sensor::Sensor,
+    ordered: &Arc<GuardedPrimaryChain>,
+    heartbeat: SensorHeartbeat,
+) -> Result<(), schema::sensor::SensorError> {
+    let result = sensor.run(Box::new(PulsingSink::new(ordered.clone(), heartbeat)));
+    ordered.finish();
+    result
+}
+
+/// `sensor.run` returned (Ctrl-C or a sensor failure): flush the enrichment queue, then
+/// wind the workers down, the upload loop getting one last spool drain (`finish_run`,
+/// shared with Windows and macOS), and return the sensor's `result`. SIGTERM/SIGHUP/SIGQUIT
+/// do not come through here: `kill_loudness`'s watcher ends the process itself (after the
+/// enrich-queue flush, #341).
+fn wind_down(
+    sink: &DetectionSink,
+    shutdown: ShutdownPlan,
+    result: Result<(), schema::sensor::SensorError>,
+) -> anyhow::Result<()> {
+    super::common::finish_run(sink, shutdown);
     result.map_err(|e| anyhow::anyhow!("sensor failed: {e}"))
 }
 
@@ -600,9 +784,9 @@ struct AvcSource {
 /// first, so nothing crashes, but nothing is gained either).
 ///
 /// Best-effort, same posture as [`spawn_journal_tail`]: a missing
-/// `CAP_AUDIT_READ` (unprivileged agent) is handled by the caller, which only
-/// calls this once `sensor_linux_audit::AvcReader::open` has already
-/// succeeded (#780 review) — not a reason to fail `cmd_run` over a source
+/// `CAP_AUDIT_READ` (unprivileged agent) is handled by [`open_avc_reader`], which
+/// starts this only once `sensor_linux_audit::AvcReader::open` has succeeded, or
+/// failed on an `SELinux` host (#780, #878 review) — not a reason to fail `cmd_run` over a source
 /// `AuditSensor`-as-primary already proves can be absent without the agent
 /// falling over.
 fn spawn_avc_reader(source: AvcSource, shutdown: &mut ShutdownPlan) -> std::io::Result<()> {
@@ -1011,10 +1195,9 @@ fn spawn_journal_canary() -> std::io::Result<()> {
 /// plaintext taps via `SSL_read`/`SSL_write` uprobes, shell readline capture;
 /// issue #267 Phase 1: DNS query capture via a `getaddrinfo(3)` uprobe) when at
 /// least one capture is enabled by CLI flag. Only called when the caller has
-/// already checked `enable_tls_capture || enable_readline_capture ||
-/// enable_dns_capture` — `cmd_run` doesn't spawn this thread at all otherwise,
-/// so a deliberately-disabled capture costs nothing at runtime, not even a
-/// parked thread.
+/// already checked [`UprobesCaptures::any_enabled`] — `cmd_run` doesn't spawn this
+/// thread at all otherwise, so a deliberately-disabled capture costs nothing at
+/// runtime, not even a parked thread.
 ///
 /// The captures are read once at start and never change while the agent runs
 /// (`docs/sensors/linux/uprobes.md`, "Captures are fixed at start").
@@ -1033,19 +1216,17 @@ fn spawn_journal_canary() -> std::io::Result<()> {
 fn spawn_uprobes_sensor(
     sink: Arc<DetectionSink>,
     heartbeat: SensorHeartbeat,
-    enable_tls_capture: bool,
-    enable_readline_capture: bool,
-    enable_dns_capture: bool,
+    captures: UprobesCaptures,
 ) -> std::io::Result<()> {
     workers::spawn::spawn_named("uprobes", move || {
         let mut config = sensor_linux_uprobes::UprobesConfig::new();
-        if enable_tls_capture {
+        if captures.tls {
             config = config.with_tls_enabled();
         }
-        if enable_readline_capture {
+        if captures.readline {
             config = config.with_readline_enabled();
         }
-        if enable_dns_capture {
+        if captures.dns {
             config = config.with_dns_enabled();
         }
         let mut sensor = sensor_linux_uprobes::UprobesSensor::with_config(config);
@@ -1242,10 +1423,11 @@ mod tests {
     };
 
     use pipeline::silence::SourceStatus;
+    use tamper::heartbeat::SensorHeartbeat;
 
     use super::{
-        AVC_REOPEN_FIRST, AVC_REOPEN_MAX, AvcIo, AvcWorker, next_reopen_delay, selinux_in,
-        starts_avc_reader,
+        AVC_REOPEN_FIRST, AVC_REOPEN_MAX, AvcIo, AvcStart, AvcWorker, SupplementarySensors,
+        UprobesCaptures, next_reopen_delay, register_heartbeats, selinux_in, starts_avc_reader,
     };
 
     #[test]
@@ -1504,6 +1686,81 @@ mod tests {
         // Sensor::run loop — a second reader here would double up PolicyDenial
         // events, not add coverage.
         assert!(!starts_avc_reader("linux-audit"));
+    }
+
+    /// Supplementary sensors with every uprobes capture set to `capture` and an AVC worker
+    /// that runs when `avc_runs`.
+    fn supplementary(capture: bool, avc_runs: bool) -> SupplementarySensors<'static> {
+        SupplementarySensors {
+            netlink_heartbeat: SensorHeartbeat::new("linux-netlink"),
+            journal_heartbeat: SensorHeartbeat::new("linux-journal"),
+            uprobes_heartbeat: SensorHeartbeat::new("linux-uprobes"),
+            captures: UprobesCaptures {
+                tls: capture,
+                readline: capture,
+                dns: capture,
+            },
+            avc_heartbeat: SensorHeartbeat::new("linux-avc"),
+            avc: AvcStart {
+                status: SourceStatus::new("linux-avc"),
+                selinux: false,
+                reader: None,
+                runs_worker: avc_runs,
+            },
+            log_sources: &[],
+        }
+    }
+
+    fn watched_sensors(supplementary: &SupplementarySensors<'_>) -> Vec<String> {
+        let monitor = register_heartbeats(&SensorHeartbeat::new("linux-ebpf"), supplementary);
+        monitor
+            .lock()
+            .unwrap()
+            .sensor_health()
+            .into_iter()
+            .map(|health| health.name)
+            .collect()
+    }
+
+    #[test]
+    fn a_disabled_capture_and_an_avc_reader_that_does_not_run_are_never_watched_for_silence() {
+        assert_eq!(
+            watched_sensors(&supplementary(false, false)),
+            ["linux-ebpf", "linux-netlink", "linux-journal"]
+        );
+    }
+
+    #[test]
+    fn every_supplementary_sensor_that_runs_is_watched_for_silence() {
+        assert_eq!(
+            watched_sensors(&supplementary(true, true)),
+            [
+                "linux-ebpf",
+                "linux-netlink",
+                "linux-journal",
+                "linux-uprobes",
+                "linux-avc"
+            ]
+        );
+    }
+
+    #[test]
+    fn any_one_capture_starts_the_uprobes_sensor() {
+        let none = UprobesCaptures {
+            tls: false,
+            readline: false,
+            dns: false,
+        };
+        assert!(!none.any_enabled());
+        assert!(UprobesCaptures { tls: true, ..none }.any_enabled());
+        assert!(
+            UprobesCaptures {
+                readline: true,
+                ..none
+            }
+            .any_enabled()
+        );
+        assert!(UprobesCaptures { dns: true, ..none }.any_enabled());
     }
 
     /// Collects every event it is given.

@@ -82,7 +82,7 @@ The worker records gated findings when it reaches them, which can be after the c
 
 ### 5. Automated response
 
-Response is wired only on Linux, by [`DetectionSink::enable_response`](../crates/pipeline/src/sink/response.rs) in `cmd_run`. It is observe-only unless `--enable-kill` / `--enable-quarantine` is given.
+Response is wired only on Linux, by [`DetectionSink::enable_response`](../crates/pipeline/src/sink/response.rs) in `cmd_run` ([`enable_linux_response`](../apps/agent/src/commands/linux.rs)). It is observe-only unless `--enable-kill` / `--enable-quarantine` is given.
 
 - **Kill gate.** Only a correlator `BAYES` alert ([`crosses_kill_gate`](../crates/pipeline/src/sink/response.rs)) makes a process eligible for a kill. A Sigma `level: critical` does not. The gate looks only at the triggering event's own alert, never at the entity's accumulated verdict. That verdict is a running maximum over every process sharing `(ppid, comm)`, so gating on it would let one sibling's crossing condemn another. A `KillShield` from the correlator refuses the kill, even in observe mode, for a system service's main process or a login-session holder. Every outcome is audited as `RESPONSE-KILL`.
 - **Ransomware reflex.** A T1486 burst that is corroborated by a canary touch from the same process incarnation goes through the same policy-gated kill, without the shield.
@@ -175,21 +175,22 @@ After that, `start_pipeline` itself calls `set_stderr_details`, `apply_detection
 
 ### Linux
 
-[`linux::cmd_run`](../apps/agent/src/commands/linux.rs) runs these steps in order:
+[`linux::cmd_run`](../apps/agent/src/commands/linux.rs) runs these steps in order, each a function of its own in the same file. The order is part of the behaviour: threads start, and register with the `ShutdownPlan` that later joins them, in this sequence.
 
 1. `kill_loudness::block_termination_signals()`. This **must** come before any other thread exists, because threads inherit the signal mask when they are created.
 2. `start_pipeline` with a `RuleState` seeded from `/proc`, the `ld.so.conf` library directories and a `sock_diag` listener snapshot. A failed snapshot leaves the listener baseline empty.
-3. Start the kill-loudness watcher.
+3. Start the kill-loudness watcher ([`spawn_kill_loudness_watcher`](../apps/agent/src/commands/linux.rs)).
 4. Select the sensor ([`select_sensor`](../apps/agent/src/commands/linux.rs)). eBPF is used if [`can_use_ebpf`](../apps/agent/src/commands/linux.rs) passes: privileges (root, or `CAP_BPF`+`CAP_PERFMON` / `CAP_SYS_ADMIN`), BTF present, object loads, first program accepted by the verifier. Otherwise the audit fallback is used, at lower fidelity.
-5. `enable_response`.
-6. Register silence heartbeats:
+5. `enable_response` ([`enable_linux_response`](../apps/agent/src/commands/linux.rs)).
+6. Open the AVC reader when eBPF is primary ([`open_avc_reader`](../apps/agent/src/commands/linux.rs), through [`prepare_supplementary_sensors`](../apps/agent/src/commands/linux.rs)), then register silence heartbeats ([`register_heartbeats`](../apps/agent/src/commands/linux.rs)):
    - primary sensor and journal: 120 s, since they have no self-generated canary;
    - netlink: 30 s (three missed polls);
    - AVC: about 6 s, registered only if its worker will run;
    - uprobes: registered only while it runs.
-7. Start the silence monitor, the integrity and inventory monitors, and the health beacon (each one registered with a `ShutdownPlan` where noted in the thread table).
-8. Start the netlink poller, journal tail, AVC reader (only when eBPF is primary, because `AuditSensor` already reads AVC records), log sources and the uprobes sensor (only when a capture flag is set). Attach the observation-only BPF-LSM `file_open` hook, best-effort; its `Ebpf` handle must stay alive.
-9. Run the primary sensor behind `PulsingSink(ProtectedResourceGuard(sink))`. This blocks.
+7. Start the silence monitor, the integrity and inventory monitors ([`spawn_background_monitors`](../apps/agent/src/commands/linux.rs)), then the health beacon ([`spawn_health_beacon`](../apps/agent/src/commands/linux.rs)), and register the upload threads with the `ShutdownPlan` (the thread table says which threads it holds).
+8. Start the netlink poller, journal tail, AVC reader (only when eBPF is primary, because `AuditSensor` already reads AVC records), log sources and the uprobes sensor (only when a capture flag is set), in that order ([`spawn_supplementary_sensors`](../apps/agent/src/commands/linux.rs)). Attach the observation-only BPF-LSM `file_open` hook, best-effort ([`attach_lsm_hooks`](../apps/agent/src/commands/linux.rs)); its `Ebpf` handle must stay alive.
+9. Run the primary sensor behind `PulsingSink(ReorderingSink(ProtectedResourceGuard(sink)))` ([`start_guarded_primary_chain`](../apps/agent/src/commands/linux.rs), [`run_guarded_primary_sensor`](../apps/agent/src/commands/linux.rs)). This blocks.
+10. When it returns, [`wind_down`](../apps/agent/src/commands/linux.rs) calls `finish_run` (see [Shutdown](#shutdown)).
 
 `agent status` on Linux is a non-invasive preflight. It loads every raw-tracepoint program through the verifier without attaching any, and exits non-zero if one is rejected ([`cmd_status`](../apps/agent/src/commands/linux.rs)).
 
@@ -280,7 +281,7 @@ watchdog's hang detection to restart the agent) loses every event in flight and 
   and takes the guard back with `PoisonError::into_inner` in place.
 - Tested: each module that holds such a lock has a test that panics while holding it and checks the
   next caller still works (`sync`, `alerts`, `captures`, `health`, `ioc`, `own_traffic`, `silence`,
-  `upload`); the `commands/linux.rs` sites share the `silence` monitor's lock and are covered by its test.
+  `upload`). `commands/linux.rs` registers its heartbeats before the `silence` monitor is shared, so it takes no lock on it.
 
 ## Configuration knobs that shape the lifecycle
 
