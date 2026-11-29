@@ -162,6 +162,7 @@ mod tests {
     use updater::{ReleaseManifest, key::test_key_pair, layout::Layout};
 
     use super::*;
+    use crate::sink::SinkStorage;
 
     #[test]
     fn a_build_with_no_release_key_does_not_report_tamper() {
@@ -184,12 +185,14 @@ mod tests {
     fn sink_in(dir: &std::path::Path) -> DetectionSink {
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            Some(&dir.join("events.jsonl")),
-            None,
-            None,
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                events_path: Some(dir.join("events.jsonl")),
+                ..SinkStorage::new(
+                    dir.join("alerts.ndjson"),
+                    dir.join("content"),
+                    dir.join("ml-registry"),
+                )
+            },
         )
         .unwrap()
     }

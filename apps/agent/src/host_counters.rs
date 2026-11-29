@@ -200,6 +200,8 @@ impl HostCountersSource for AgentHostCounters {
 mod tests {
     use std::collections::HashMap;
 
+    use pipeline::sink::SinkStorage;
+
     use super::*;
 
     fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -258,12 +260,11 @@ mod tests {
         Arc::new(
             DetectionSink::new(
                 rules::RuleState::new(),
-                &dir.join("alerts.ndjson"),
-                None,
-                None,
-                None,
-                &dir.join("content"),
-                &dir.join("ml-registry"),
+                SinkStorage::new(
+                    dir.join("alerts.ndjson"),
+                    dir.join("content"),
+                    dir.join("ml-registry"),
+                ),
             )
             .unwrap(),
         )
@@ -301,12 +302,11 @@ mod tests {
         let sink = Arc::new(
             DetectionSink::new(
                 rules::RuleState::new(),
-                &dir.join("alerts.ndjson"),
-                None,
-                None,
-                None,
-                &dir.join("content"),
-                &dir.join("ml-registry"),
+                SinkStorage::new(
+                    dir.join("alerts.ndjson"),
+                    dir.join("content"),
+                    dir.join("ml-registry"),
+                ),
             )
             .unwrap(),
         );

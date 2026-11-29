@@ -144,6 +144,7 @@ fn to_event(change: &inventory::PackageChange) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sink::SinkStorage;
 
     fn tmp(name: &str) -> PathBuf {
         let dir =
@@ -156,12 +157,11 @@ mod tests {
     fn sink_in(dir: &Path) -> DetectionSink {
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            None,
-            None,
-            None,
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage::new(
+                dir.join("alerts.ndjson"),
+                dir.join("content"),
+                dir.join("ml-registry"),
+            ),
         )
         .unwrap()
     }

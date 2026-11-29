@@ -42,7 +42,7 @@ use schema::{
     sensor::EventSink,
 };
 
-use crate::sink::{DetectionSink, correlator_case_id};
+use crate::sink::{DetectionSink, SinkStorage, correlator_case_id};
 
 /// Events between two drains of the enrichment queue: well under its 4096-slot depth, so a
 /// replay that feeds events as fast as it can parse them never sheds one.
@@ -103,12 +103,7 @@ pub fn cmd_replay(
         .with_context(|| format!("cannot open the events file {}", events.display()))?;
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        alerts,
-        None,
-        None,
-        None,
-        content_dir,
-        model_root,
+        SinkStorage::new(alerts, content_dir, model_root),
     )
     .context("cannot build the detection pipeline")?;
     sink.stop_host_scans();
