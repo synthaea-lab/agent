@@ -18,6 +18,7 @@
 //! for YARA, the process lookup behind the canary allow-list), and what it must know about
 //! the OS it was built for is the `host` module, the only place with a platform branch.
 
+mod clock;
 mod enrich_queue;
 pub use enrich_queue::EnrichQueue;
 mod host;

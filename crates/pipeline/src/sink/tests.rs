@@ -2598,12 +2598,6 @@ fn detection_sink_is_usable_as_a_trait_object() {
 
 // ── reload_content (issue #30) ──────────────────────────────────────
 
-/// A minimal, valid Sigma rule (issue #73's required metadata: `level`,
-/// `falsepositives`, an ATT&CK tag, and a recognized platform directory
-/// — the last one is why the test writes it under a `.../linux/` path,
-/// not just any temp dir) matching on an image path no other rule in
-/// this crate's tests, or `crates/rules`' deterministic checks, would
-/// ever incidentally match.
 /// The directory a test writes its Sigma rule to: the one the agent reads on the host it
 /// runs on (`Platform::rule_dirs`, #980), not a fixed `linux/`: a Windows host loads only
 /// `windows/`, so a rule written elsewhere is never loaded. The rule below matches the
@@ -3589,7 +3583,7 @@ fn rarity_evidence_follows_the_snapshot_the_hash_and_the_coverage() {
     );
 }
 
-/// An exec whose hash is `sha256`, for [`note_image_rarity`].
+/// An exec whose hash is `sha256`, for `rarity::note_image_rarity`.
 fn exec_hashed(pid: u32, sha256: Option<&str>) -> ExecEvent {
     ExecEvent {
         meta: EventMeta {
@@ -3762,7 +3756,7 @@ fn snapshot_holding(hashes: &[&str], hosts_covered: u32) -> Vec<u8> {
     out.extend(BITS.to_le_bytes());
     // Built just now: the worker judges against the real clock, and a snapshot past its
     // maximum age is withheld.
-    out.extend(super::rarity::unix_now_secs().to_le_bytes());
+    out.extend(crate::clock::unix_now_secs().to_le_bytes());
     out.extend(body);
     out
 }

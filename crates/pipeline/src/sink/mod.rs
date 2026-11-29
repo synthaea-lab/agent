@@ -69,7 +69,8 @@ pub struct DetectionSink {
     /// `<content_root>/snapshots/common-set.bin`, or `None` while there is none: the
     /// "not in the common set" evidence is withheld without one. Swapped whole on
     /// `reload_content`, like the engines above, so a reader never sees a half-loaded
-    /// filter; nothing reads it on the capture path yet (the lookup is the next slice).
+    /// filter. The enrichment worker reads it to judge an executed image's rarity
+    /// ([`rarity::note_image_rarity`]).
     common_set: Arc<Mutex<Option<Arc<ml::features::common_set::CommonSetSnapshot>>>>,
     /// On-device IOC matching (#60) over `<content_root>/ioc/`: exec image hashes on the
     /// enrichment worker, connect destinations on the capture thread. Shared with the worker,
@@ -828,8 +829,7 @@ impl DetectionSink {
             .collect()
     }
 
-    /// The snapshot in force. Tests read it until the evidence lookup does (next slice of
-    /// #76), which is why it is not compiled otherwise.
+    /// The snapshot in force, for tests that check what a reload swapped in.
     #[cfg(test)]
     fn common_set(&self) -> Option<Arc<ml::features::common_set::CommonSetSnapshot>> {
         self.common_set.lock_recovering().clone()

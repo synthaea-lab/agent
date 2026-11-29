@@ -9,22 +9,14 @@ use std::sync::{
 
 use workers::sync::LockExt as _;
 
-/// How many hosts a snapshot must cover before "not in the common set" counts as evidence
-///: on a fleet that has just enrolled the snapshot is empty or thin, and every
-/// binary would look rare. **Provisional**: The fleet-prevalence design leaves it to calibration on
-/// lab data
-/// (slice 6 of `docs/detection/fleet-prevalence-snapshot-plan.md`).
+/// How many hosts a snapshot must cover before "not in the common set" counts as evidence:
+/// on a fleet that has just enrolled, the snapshot is empty or thin and every binary would
+/// look rare. **Provisional**, until calibration on fleet data.
 const RARITY_MIN_HOSTS_COVERED: u64 = 10;
 
 /// How old a snapshot may be before it is treated as absent. **Provisional**, see
 /// [`updater::snapshot::DEFAULT_MAX_AGE_SECS`].
 pub(super) const MAX_SNAPSHOT_AGE_SECS: u64 = updater::snapshot::DEFAULT_MAX_AGE_SECS;
-
-pub(super) fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 
 /// What became of the rarity judgements since start, for the health beacon (#76).
 /// Plain atomics: bumped on the enrichment worker, read by the beacon thread.
