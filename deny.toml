@@ -10,20 +10,18 @@ version = 2
 yanked = "deny"
 # cargo-deny 0.22 (action 2.1.3) defaults `unmaintained` to the `workspace` scope: only our own
 # crates would be checked. We keep `all`, the scope before 0.22, so an unmaintained transitive
-# dependency (bincode via yara-x, below) still fails the build instead of passing unseen.
+# dependency still fails the build instead of passing unseen.
 unmaintained = "all"
 # Scoped, justified exceptions — each names its blast radius and revisit condition.
 # Nothing here expires on its own (#919): CI's `-D unknown-advisory -D
-# advisory-not-detected` (see .github/workflows/ci.yml) is what actually enforces
-# "revisit when yara-x moves off bincode" below — the day a dependency bump makes
+# advisory-not-detected` (see .github/workflows/ci.yml) is what enforces each
+# exception's revisit condition — the day a dependency bump makes
 # one of these ids stop matching anything in the tree, the build fails instead of
 # the ignore going silently stale. That is how the eight wasmtime exceptions were
-# caught when yara-x 1.22.1 (wasmtime 48.0.7) retired them.
+# caught when yara-x 1.22.1 (wasmtime 48.0.7) retired them, and the bincode one when
+# yara-x 1.25 did.
 ignore = [
-    # bincode team ceased development; yara-x uses it only for (de)serializing OUR
-    # compiled rule sets, a format we produce and consume ourselves. Revisit when
-    # yara-x moves off bincode.
-    "RUSTSEC-2025-0141",
+    # Empty since yara-x 1.25 dropped bincode (RUSTSEC-2025-0141, 2026-11-29).
 ]
 
 [licenses]
