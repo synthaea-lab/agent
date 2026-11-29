@@ -54,9 +54,10 @@ or the rules lives in the agent.
    `/sys/kernel/btf/vmlinux` present, the embedded object loads, and the first raw tracepoint
    program passes the verifier. If all pass, [`LinuxSensor`](../../../crates/sensors/linux/userspace/src/sensor.rs)
    is primary; otherwise [`AuditSensor`](../../../crates/sensors/linux/audit/src/sensor.rs).
-2. Supplementary workers start: the netlink poller, the journal tail, the AVC reader (only when
-   eBPF is primary, because the audit sensor already classifies AVC records), the service-log
-   tailer, and the uprobes sensor (started only when a capture flag is set).
+2. Supplementary workers start ([`spawn_supplementary_sensors`](../../../apps/agent/src/commands/linux.rs)):
+   the netlink poller, the journal tail, the AVC reader (only when eBPF is primary, because the
+   audit sensor already classifies AVC records), the service-log tailer, and the uprobes sensor
+   (started only when a capture flag is set).
 3. `attach_lsm_hooks` loads a second copy of the eBPF object and attaches the `file_open` LSM
    hook if the kernel supports it.
 4. The primary sensor runs on the calling thread until Ctrl-C or `stop()`.
