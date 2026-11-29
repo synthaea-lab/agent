@@ -10,7 +10,7 @@ use super::{
     DetectionSink, Load, SinkStorage,
     canary::{CANARY_EXEC_HOLD_NS, MAX_HELD_CANARY_TOUCHES},
     correlation::{ScorerLoadError, correlator_case_id, locate_model_dir, try_load_scorer},
-    entity_key, load_sigma_rules,
+    entity_key, load_sigma_rules, resolve_content_root,
 };
 
 /// A content root with one Sigma rule per platform directory, each titled after it.
@@ -75,6 +75,26 @@ fn a_content_root_named_after_another_platform_does_not_change_which_rules_load(
     };
     let expected = if cfg!(target_os = "macos") { 2 } else { 1 };
     assert_eq!(engine.rule_count(), expected, "{:?}", engine.rule_titles());
+}
+
+#[test]
+fn a_content_root_without_sigma_rules_is_absent_not_failed() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(matches!(load_sigma_rules(root.path()), Load::Absent));
+}
+
+#[test]
+fn an_absolute_content_dir_is_used_as_given() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("not-created");
+    assert_eq!(resolve_content_root(root.path()), root.path());
+    assert_eq!(resolve_content_root(&missing), missing);
+}
+
+#[test]
+fn a_relative_content_dir_absent_next_to_the_executable_stays_relative_to_the_cwd() {
+    let relative = std::path::Path::new("no-such-content-dir-next-to-the-test-binary");
+    assert_eq!(resolve_content_root(relative), relative);
 }
 
 #[test]
@@ -3299,6 +3319,40 @@ fn reload_content_drops_a_rule_whose_file_was_removed() {
     );
 }
 
+#[test]
+fn reload_content_unloads_only_the_rule_directory_that_was_removed() {
+    let dir = tmp("reload-remove-yara-only");
+    let sink = sink_in(&dir);
+    let sigma_dir = host_sigma_dir(&dir);
+    std::fs::create_dir_all(&sigma_dir).unwrap();
+    std::fs::write(sigma_dir.join("marker.yml"), RELOAD_TEST_SIGMA_RULE).unwrap();
+    let yara_dir = dir.join("content").join("rules").join("yara");
+    std::fs::create_dir_all(&yara_dir).unwrap();
+    std::fs::write(yara_dir.join("marker.yar"), RELOAD_TEST_YARA_RULE).unwrap();
+    let report = sink.reload_content();
+    assert_eq!(
+        (report.sigma_rule_count, report.yara_rule_count),
+        (Some(1), Some(1))
+    );
+
+    std::fs::remove_dir_all(&yara_dir).unwrap();
+    let report = sink.reload_content();
+
+    assert_eq!(
+        report.yara_rule_count, None,
+        "the removed directory unloads"
+    );
+    assert!(
+        !report.yara_reload_failed,
+        "an absent directory is not a failure"
+    );
+    assert_eq!(
+        report.sigma_rule_count,
+        Some(1),
+        "the other one stays loaded"
+    );
+}
+
 /// A download-provenance mark on `image`, then `image` run inside the
 /// window, then the enrichment worker drained (#441).
 fn mark_then_run(sink: &DetectionSink, image: &str) {
@@ -3813,6 +3867,36 @@ fn an_exec_with_no_readable_image_adds_nothing() {
         false,
     );
     assert!((unreadable - baseline).abs() < 1e-6);
+}
+
+/// The beacon's counters as the running sink keeps them: what the enrichment worker judged,
+/// read through [`DetectionSink::rarity_stats`].
+#[test]
+fn the_sink_counts_its_rarity_judgements_for_the_health_beacon() {
+    use health::RarityStatsSource as _;
+    let dir = tmp("rarity-sink-counts");
+    let image = dir.join("image.bin");
+    std::fs::write(&image, b"an executable nobody on the fleet has run").unwrap();
+    write_common_set(&dir, &snapshot_holding(&[&"ab".repeat(32)], 50));
+    let sink = sink_in(&dir);
+
+    sink.on_event(exec(9_200, "run", image.to_str().unwrap()));
+    sink.on_event(exec(
+        9_201,
+        "run",
+        dir.join("missing.bin").to_str().unwrap(),
+    ));
+    assert!(
+        sink.enrich_queue()
+            .flush(std::time::Duration::from_secs(10))
+    );
+
+    let counts = sink.rarity_stats().rarity_counts();
+    assert_eq!(
+        (counts.applied, counts.withheld, counts.unapplied),
+        (1, 1, 0),
+        "the readable image is not in the set, the missing one has no hash"
+    );
 }
 
 #[test]
