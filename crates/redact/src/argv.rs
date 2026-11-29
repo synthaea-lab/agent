@@ -6,236 +6,214 @@ use super::{
     form::redact_form_data,
     headers::header_secret_value,
     net::{NetMode, net_password_argv_index, net_subcommand_argv},
-    options::{credential_option, should_redact_next},
+    options::{
+        CredentialOption, credential_option, effective_tool, secret_offset_in_value,
+        should_redact_next,
+    },
     tokens::{image_name, token_ranges},
     url::{redact_url_secrets, url_range},
+    wrappers::{CmdSwitch, MAX_WRAPPER_DEPTH, wrapped_command_index},
 };
 
 /// Redacts recognized secrets in argv in place while retaining its number and order
 /// of arguments.
 pub fn redact_argv(image: &str, argv: &mut [String]) {
-    redact_argv_inner(image, argv, 0);
+    redact_nested_argv(image, argv, 0);
 }
 
-pub(super) fn redact_argv_inner(image: &str, argv: &mut [String], wrapper_depth: u8) {
-    if wrapper_depth < 8
-        && let Some(target) = wrapped_command_argv_index(argv)
+/// Shells whose one command-string argument (`bash -c "curl -u a:b h"`) is a command line
+/// of its own, read as one string.
+const COMMAND_STRING_SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "cmd.exe",
+];
+
+fn redact_nested_argv(image: &str, argv: &mut [String], wrapper_depth: u8) {
+    if wrapper_depth < MAX_WRAPPER_DEPTH
+        && let Some(target) = wrapped_argument(argv)
     {
-        let wrapper = argv.first().map(|s| image_name(s)).unwrap_or_default();
-        if matches!(
-            wrapper.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "powershell" | "pwsh" | "cmd" | "cmd.exe"
-        ) {
-            if target + 1 == argv.len() && argv[target].contains(char::is_whitespace) {
-                let command = argv[target].clone();
-                let nested = token_ranges(&command, false);
-                let inner_image = nested.first().map(|&(s, e)| &command[s..e]).unwrap_or("");
-                argv[target] = redact_command_line(inner_image, &command).into_owned();
-            } else {
-                let command_image = argv[target].clone();
-                redact_argv_inner(&command_image, &mut argv[target..], wrapper_depth + 1);
-            }
-        } else {
-            let command_image = argv[target].clone();
-            redact_argv_inner(&command_image, &mut argv[target..], wrapper_depth + 1);
-        }
+        redact_wrapped_argv(argv, target, wrapper_depth);
         return;
     }
-    let tool = image_name(image);
-    let mut redact_next = false;
-    let mut net_mode = None;
-    for index in 0..argv.len() {
-        if redact_next {
-            let previous = index.checked_sub(1).map(|i| argv[i].as_str());
-            if tool == "openssl"
-                && previous.is_some_and(|flag| matches!(flag, "-pass" | "-passin" | "-passout"))
-                && argv[index].starts_with("pass:")
-            {
-                argv[index].replace_range(5.., REDACTED);
-            } else if tool == "smbclient"
-                && previous.is_some_and(|flag| flag.eq_ignore_ascii_case("-u"))
-                && let Some(percent) = argv[index].find('%')
-            {
-                argv[index].replace_range(percent + 1.., REDACTED);
-            } else if argv[index] != REDACTED {
-                argv[index] = REDACTED.to_owned();
-            }
-            redact_next = false;
-            continue;
+    redact_arguments(&image_name(image), argv);
+}
+
+/// The index of the argument holding the command `argv`'s wrapper runs.
+fn wrapped_argument(argv: &[String]) -> Option<usize> {
+    let wrapper = image_name(argv.first()?);
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    wrapped_command_index(&wrapper, &words, CmdSwitch::Optional)
+}
+
+fn redact_wrapped_argv(argv: &mut [String], target: usize, wrapper_depth: u8) {
+    let wrapper = image_name(&argv[0]);
+    let is_command_string = COMMAND_STRING_SHELLS.contains(&wrapper.as_str())
+        && target + 1 == argv.len()
+        && argv[target].contains(char::is_whitespace);
+    if is_command_string {
+        argv[target] = redact_command_string(&argv[target]);
+    } else {
+        let image = argv[target].clone();
+        redact_nested_argv(&image, &mut argv[target..], wrapper_depth + 1);
+    }
+}
+
+fn redact_command_string(command: &str) -> String {
+    let image = token_ranges(command, false)
+        .first()
+        .map_or("", |&(s, e)| &command[s..e]);
+    redact_command_line(image, command).into_owned()
+}
+
+/// Redacts `argv`'s arguments as `tool` reads them. An argument taken as a flag's value is
+/// that value only: nothing else is read in it.
+fn redact_arguments(tool: &str, argv: &mut [String]) {
+    let tool = effective_tool(tool, argv.get(1).map(String::as_str));
+    let net_mode = net_subcommand_argv(tool, argv);
+    let mut scan = ArgvScan {
+        tool,
+        argv,
+        net_mode,
+    };
+    let mut index = 0;
+    while index < scan.argv.len() {
+        let option = credential_option(tool, &scan.argv[index]);
+        let takes_next = scan.takes_next_argument(index, &option);
+        scan.redact_argument(index, &option);
+        if takes_next {
+            scan.redact_flag_value(index, index + 1);
+            index += 1;
         }
-        let effective_tool = if tool == "docker"
-            && argv
-                .get(1)
-                .is_some_and(|arg| arg.eq_ignore_ascii_case("login"))
-        {
-            "docker-login"
-        } else {
-            &tool
-        };
-        let token = argv[index].clone();
-        if let Some(attached) = credential_option(effective_tool, &token) {
-            if let Some((start, end)) = attached {
-                argv[index].replace_range(start..end, REDACTED);
-            } else if index + 1 < argv.len()
-                && should_redact_next(effective_tool, &token, &argv[index + 1])
-            {
-                redact_next = true;
-            }
+        index += 1;
+    }
+}
+
+/// One argument vector being redacted argument by argument.
+struct ArgvScan<'a> {
+    tool: &'a str,
+    argv: &'a mut [String],
+    net_mode: Option<NetMode>,
+}
+
+impl ArgvScan<'_> {
+    fn takes_next_argument(&self, index: usize, option: &CredentialOption) -> bool {
+        *option == CredentialOption::ValueInNextToken
+            && index + 1 < self.argv.len()
+            && should_redact_next(self.tool, &self.argv[index], &self.argv[index + 1])
+    }
+
+    fn redact_flag_value(&mut self, flag: usize, value: usize) {
+        let offset = secret_offset_in_value(self.tool, &self.argv[flag], &self.argv[value]);
+        self.argv[value].replace_range(offset.., REDACTED);
+    }
+
+    /// The edits read in the argument as it was given, applied to it as it becomes.
+    fn redact_argument(&mut self, index: usize, option: &CredentialOption) {
+        let given = self.argv[index].clone();
+        if let CredentialOption::ValueAt(value) = option {
+            self.argv[index].replace_range(value.clone(), REDACTED);
         }
-        if effective_tool == "curl" {
-            if token == "-d" || token.starts_with("--data") {
-                if let Some(eq) = token.find('=') {
-                    argv[index].replace_range(eq + 1.., &redact_form_data(&token[eq + 1..]));
-                } else if let Some(next) = argv.get_mut(index + 1) {
-                    // Bare `-d`/`--data`/`--data-raw`/`--data-binary`/`--data-urlencode`:
-                    // the value is the next argv element, not attached with `=`.
-                    *next = redact_form_data(next);
-                }
-            } else if token.starts_with("-d") && token.len() > 2 {
-                argv[index].replace_range(2.., &redact_form_data(&token[2..]));
-            }
-        }
-        let attached_header = token
-            .strip_prefix("--header=")
-            .map(|header| (index, token.len() - header.len()))
-            .or_else(|| {
-                token
-                    .strip_prefix("-H")
-                    .filter(|header| !header.is_empty())
-                    .map(|header| (index, token.len() - header.len()))
-            });
-        let separate_header =
-            if matches!(token.as_str(), "-H" | "--header") && index + 1 < argv.len() {
-                Some(index + 1)
-            } else {
-                None
-            };
-        if let Some((header_index, prefix)) = attached_header {
-            let header = argv[header_index][prefix..].to_owned();
-            if let Some((start, end)) = header_secret_value(&header, 0) {
-                argv[header_index].replace_range(prefix + start..prefix + end, REDACTED);
-            }
-        } else if let Some(header_index) = separate_header {
-            let header = argv[header_index].clone();
-            if let Some((start, end)) = header_secret_value(&header, 0) {
-                argv[header_index].replace_range(start..end, REDACTED);
-            }
-        }
+        self.redact_curl_form(index, &given);
+        self.redact_flag_header(index, &given);
         // Header-shaped argv elements can arrive through options other than
         // curl's `-H`/`--header` (for example `--proxy-header`), or as ordinary
         // arguments to tools such as httpie. Match the command-line path's
         // generic header scan so these values cannot bypass redaction.
-        if let Some((start, end)) = header_secret_value(&argv[index], 0) {
-            argv[index].replace_range(start..end, REDACTED);
+        redact_header_value_from(&mut self.argv[index], 0);
+        redact_url_argument(&mut self.argv[index]);
+        self.redact_net_password(index);
+    }
+
+    fn redact_curl_form(&mut self, index: usize, given: &str) {
+        if self.tool != "curl" {
+            return;
         }
-        if argv[index].contains("://")
-            && let Some((start, end)) = url_range(&argv[index], 0)
-        {
-            let url = &argv[index][start..end];
-            let redacted = redact_url_secrets(url);
-            if redacted != url {
-                argv[index].replace_range(start..end, &redacted);
+        if given == "-d" || given.starts_with("--data") {
+            match given.find('=') {
+                Some(equal) => self.redact_form_from(index, equal + 1, given),
+                // Bare `-d`/`--data`/`--data-raw`/`--data-binary`/`--data-urlencode`:
+                // the value is the next argv element, not attached with `=`.
+                None => self.redact_next_form_argument(index),
             }
+            return;
         }
-        if net_mode.is_none() {
-            net_mode = net_subcommand_argv(&tool, argv);
+        if given.starts_with("-d") && given.len() > 2 {
+            self.redact_form_from(index, 2, given);
         }
-        let is_net_password = net_mode
-            .and_then(|mode| net_password_argv_index(mode, argv))
-            .is_some_and(|password_index| index == password_index);
-        if is_net_password && !argv[index].starts_with('/') && argv[index] != "*" {
-            argv[index] = REDACTED.to_owned();
-            net_mode = Some(NetMode::Done);
+    }
+
+    /// Writes the redacted form body found at byte `body_start` of the argument as given.
+    fn redact_form_from(&mut self, index: usize, body_start: usize, given: &str) {
+        let body = redact_form_data(&given[body_start..]);
+        self.argv[index].replace_range(body_start.., &body);
+    }
+
+    fn redact_next_form_argument(&mut self, index: usize) {
+        if let Some(next) = self.argv.get_mut(index + 1) {
+            *next = redact_form_data(next);
+        }
+    }
+
+    /// `-H 'Authorization: Bearer x'`, `-HAuthorization:…`, `--header=…`.
+    fn redact_flag_header(&mut self, index: usize, given: &str) {
+        if let Some(prefix) = attached_header_prefix(given) {
+            redact_header_value_from(&mut self.argv[index], prefix);
+            return;
+        }
+        if matches!(given, "-H" | "--header")
+            && let Some(header) = self.argv.get_mut(index + 1)
+        {
+            redact_header_value_from(header, 0);
+        }
+    }
+
+    fn redact_net_password(&mut self, index: usize) {
+        let is_password = self
+            .net_mode
+            .and_then(|mode| net_password_argv_index(mode, self.argv))
+            .is_some_and(|password| password == index);
+        let argument = &self.argv[index];
+        if is_password && !argument.starts_with('/') && argument != "*" {
+            self.argv[index] = REDACTED.to_owned();
+            self.net_mode = Some(NetMode::Done);
         }
     }
 }
 
-pub(super) fn wrapped_command_argv_index(argv: &[String]) -> Option<usize> {
-    let first = image_name(argv.first()?);
-    let mut i = 1;
-    match first.as_str() {
-        "sudo" | "doas" | "nohup" => {
-            while let Some(option) = argv.get(i) {
-                if !option.starts_with('-') {
-                    break;
-                }
-                if matches!(
-                    option.as_str(),
-                    "-u" | "-g"
-                        | "-h"
-                        | "-p"
-                        | "-C"
-                        | "-T"
-                        | "--user"
-                        | "--group"
-                        | "--host"
-                        | "--prompt"
-                        | "--chdir"
-                        | "--close-from"
-                        | "--command-timeout"
-                ) {
-                    i += 1;
-                }
-                i += 1;
-            }
-        }
-        "env" => {
-            while let Some(option) = argv.get(i) {
-                if option.starts_with('-') {
-                    if matches!(option.as_str(), "-u" | "--unset") {
-                        i += 1;
-                    }
-                    i += 1;
-                } else if option.contains('=') {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        "timeout" => {
-            while argv.get(i).is_some_and(|s| s.starts_with('-')) {
-                if matches!(argv[i].as_str(), "-k" | "--kill-after" | "-s" | "--signal") {
-                    i += 1;
-                }
-                i += 1;
-            }
-            if argv.get(i).is_some() {
-                i += 1;
-            }
-        }
-        "nice" => {
-            if argv
-                .get(i)
-                .is_some_and(|s| s == "-n" || s == "--adjustment")
-            {
-                i += 2;
-            }
-        }
-        "cmd" | "cmd.exe" => {
-            if argv
-                .get(i)
-                .is_some_and(|s| s.eq_ignore_ascii_case("/c") || s.eq_ignore_ascii_case("/k"))
-            {
-                i += 1;
-            }
-        }
-        "sh" | "bash" | "zsh" | "dash" => {
-            if argv.get(i).is_some_and(|s| s == "-c") {
-                i += 1;
-            } else {
-                return None;
-            }
-        }
-        "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe"
-            if argv.get(i).is_some_and(|s| {
-                s.eq_ignore_ascii_case("-command") || s.eq_ignore_ascii_case("-c")
-            }) =>
-        {
-            i += 1;
-        }
-        "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe" => return None,
-        _ => return None,
+/// Where the header starts in a header flag with the header attached to it.
+fn attached_header_prefix(argument: &str) -> Option<usize> {
+    argument
+        .strip_prefix("--header=")
+        .or_else(|| {
+            argument
+                .strip_prefix("-H")
+                .filter(|header| !header.is_empty())
+        })
+        .map(|header| argument.len() - header.len())
+}
+
+/// Replaces the secret of the header that starts at byte `prefix` of `argument`.
+fn redact_header_value_from(argument: &mut String, prefix: usize) {
+    if let Some((start, end)) = header_secret_value(&argument[prefix..], 0) {
+        argument.replace_range(prefix + start..prefix + end, REDACTED);
     }
-    (i < argv.len()).then_some(i)
+}
+
+fn redact_url_argument(argument: &mut String) {
+    if !argument.contains("://") {
+        return;
+    }
+    let Some((start, end)) = url_range(argument, 0) else {
+        return;
+    };
+    let redacted = redact_url_secrets(&argument[start..end]);
+    if redacted != argument[start..end] {
+        argument.replace_range(start..end, &redacted);
+    }
 }

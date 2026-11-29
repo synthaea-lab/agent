@@ -7,9 +7,13 @@ use super::{
     form::add_form_edits,
     headers::{add_header_edits, header_secret_value},
     net::{NetMode, net_password_index, net_subcommand},
-    options::{credential_option, push_value_edit, should_redact_next},
+    options::{
+        CredentialOption, credential_option, effective_tool, push_value_edit,
+        secret_offset_in_value, should_redact_next,
+    },
     tokens::{image_name, token_ranges, trim_quotes, uses_windows_quotes},
     url::{redact_url_secrets, redacted_keeping_quotes, url_range},
+    wrappers::{CmdSwitch, MAX_WRAPPER_DEPTH, wrapped_command_index},
 };
 
 /// Redacts well-known command-line credential forms without reformatting the line.
@@ -17,7 +21,7 @@ use super::{
 /// boundaries. Unsupported positional/encoded forms are documented there.
 #[must_use]
 pub fn redact_command_line<'a>(image: &str, cmdline: &'a str) -> Cow<'a, str> {
-    redact_command_line_inner(image, cmdline, 0, 0, redacted_keeping_quotes)
+    redact_nested(image, cmdline, Nesting::default(), redacted_keeping_quotes)
 }
 
 /// [`redact_command_line`] with the function that writes a redacted value: free command
@@ -27,268 +31,98 @@ pub(super) fn redact_command_line_with<'a>(
     cmdline: &'a str,
     redacted: fn(&str) -> String,
 ) -> Cow<'a, str> {
-    redact_command_line_inner(image, cmdline, 0, 0, redacted)
+    redact_nested(image, cmdline, Nesting::default(), redacted)
 }
 
-pub(super) fn redact_command_line_inner<'a>(
+/// How deep a command line sits inside the wrappers and shells that run it.
+#[derive(Clone, Copy, Default)]
+struct Nesting {
+    shells: u8,
+    wrappers: u8,
+}
+
+impl Nesting {
+    fn inside(self, is_shell: bool) -> Self {
+        Self {
+            shells: self.shells + u8::from(is_shell),
+            wrappers: self.wrappers + 1,
+        }
+    }
+}
+
+/// Shells whose command string is read as a command line. Only one such layer is parsed:
+/// a shell string inside a shell string is a command language of its own, left opaque.
+const PARSED_SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "powershell",
+    "pwsh",
+    "powershell.exe",
+    "pwsh.exe",
+];
+
+fn redact_nested<'a>(
     image: &str,
     cmdline: &'a str,
-    shell_depth: u8,
-    wrapper_depth: u8,
+    nesting: Nesting,
     redacted: fn(&str) -> String,
 ) -> Cow<'a, str> {
-    let tool = image_name(image);
-    let tokens = token_ranges(cmdline, uses_windows_quotes(image));
-    if wrapper_depth < 8
-        && let Some((start, end)) = wrapped_command_range(cmdline, &tokens)
-    {
-        let first = tokens
-            .first()
-            .map(|&(s, e)| cmdline[s..e].trim_matches(['"', '\'']).to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_shell = matches!(
-            first.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe"
-        );
-        let (inner_start, inner_end) = trim_quotes(cmdline, start, end);
-        let inner = &cmdline[inner_start..inner_end];
-        let inner_tokens = token_ranges(inner, false);
-        let inner_image = inner_tokens
-            .first()
-            .map(|&(s, e)| &inner[s..e])
-            .unwrap_or("");
-        if is_shell && shell_depth >= 1 {
-            // One shell-string layer is parsed; deeper command languages are opaque.
-        } else {
-            let safe = redact_command_line_inner(
-                inner_image,
-                inner,
-                shell_depth + u8::from(is_shell),
-                wrapper_depth + 1,
-                redacted,
-            )
-            .into_owned();
-            if safe != inner {
-                let mut out =
-                    String::with_capacity(cmdline.len() + safe.len().saturating_sub(inner.len()));
-                out.push_str(&cmdline[..inner_start]);
-                out.push_str(&safe);
-                out.push_str(&cmdline[inner_end..]);
-                return Cow::Owned(out);
-            }
-        }
+    let windows = uses_windows_quotes(image);
+    let tokens = token_ranges(cmdline, windows);
+    if let Some(safe) = redact_wrapped_command(cmdline, &tokens, nesting, redacted) {
+        return Cow::Owned(safe);
     }
-    let mut edits = Vec::<(usize, usize)>::new();
-    let mut redact_next = false;
-    let mut positional_net = net_subcommand(&tool, &tokens, cmdline);
-
-    for (index, &(start, end)) in tokens.iter().enumerate() {
-        let token = &cmdline[start..end];
-        let effective_tool = if tool == "docker"
-            && tokens
-                .get(1)
-                .is_some_and(|&(s, e)| cmdline[s..e].eq_ignore_ascii_case("login"))
-        {
-            "docker-login"
-        } else {
-            &tool
-        };
-        if redact_next {
-            let previous = index
-                .checked_sub(1)
-                .and_then(|i| tokens.get(i))
-                .map(|&(s, e)| &cmdline[s..e]);
-            if tool == "openssl"
-                && previous.is_some_and(|flag| matches!(flag, "-pass" | "-passin" | "-passout"))
-                && cmdline[start..end].starts_with("pass:")
-            {
-                push_value_edit(cmdline, start + 5, end, &mut edits);
-            } else if tool == "smbclient"
-                && previous.is_some_and(|flag| flag.eq_ignore_ascii_case("-u"))
-                && let Some(percent) = cmdline[start..end].find('%')
-            {
-                push_value_edit(cmdline, start + percent + 1, end, &mut edits);
-            } else {
-                push_value_edit(cmdline, start, end, &mut edits);
-            }
-            redact_next = false;
-            continue;
-        }
-
-        if let Some(attached) = credential_option(effective_tool, token) {
-            if let Some((value_start, value_end)) = attached {
-                push_value_edit(cmdline, start + value_start, start + value_end, &mut edits);
-            } else if index + 1 < tokens.len()
-                && should_redact_next(
-                    effective_tool,
-                    token,
-                    &cmdline[tokens[index + 1].0..tokens[index + 1].1],
-                )
-            {
-                redact_next = true;
-            }
-        }
-
-        if effective_tool == "curl" {
-            if token == "-d" {
-                if let Some(&(ds, de)) = tokens.get(index + 1) {
-                    add_form_edits(cmdline, ds, de, &mut edits);
-                }
-            } else if token.starts_with("--data") {
-                if let Some(equal) = token.find('=') {
-                    add_form_edits(cmdline, start + equal + 1, end, &mut edits);
-                } else if let Some(&(ds, de)) = tokens.get(index + 1) {
-                    add_form_edits(cmdline, ds, de, &mut edits);
-                }
-            } else if token.starts_with("-d") && token.len() > 2 {
-                add_form_edits(cmdline, start + 2, end, &mut edits);
-            }
-        }
-
-        if let Some((value_start, value_end)) = header_secret_value(token, start) {
-            push_value_edit(cmdline, value_start, value_end, &mut edits);
-        }
-        if token.contains("://")
-            && let Some((url_start, url_end)) = url_range(token, start)
-        {
-            let url = &cmdline[url_start..url_end];
-            let redacted = redact_url_secrets(url);
-            if redacted != url {
-                // Record the complete URL and apply the existing URL scrubber below.
-                edits.push((url_start, url_end));
-            }
-        }
-
-        if let Some(mode) = positional_net
-            && let Some(next) = net_password_index(mode, index, &tokens, cmdline)
-        {
-            let (ps, pe) = tokens[next];
-            push_value_edit(cmdline, ps, pe, &mut edits);
-            positional_net = Some(NetMode::Done);
-        }
-    }
-    add_header_edits(cmdline, uses_windows_quotes(image), &mut edits);
-
-    let mut out = String::with_capacity(cmdline.len().saturating_add(edits.len() * REDACTED.len()));
-    let mut cursor = 0;
-    edits.sort_unstable();
-    edits.dedup();
-    for (start, end) in edits {
-        if start < cursor || start >= end || end > cmdline.len() {
-            continue;
-        }
-        out.push_str(&cmdline[cursor..start]);
-        // URL edits are replaced by the existing URL scrubber; all other edits
-        // replace only the value, retaining quote characters around it.
-        let original = &cmdline[start..end];
-        if original.contains("://") {
-            out.push_str(&redact_url_secrets(original));
-        } else {
-            out.push_str(&redacted(original));
-        }
-        cursor = end;
-    }
-    if cursor == 0 {
-        return Cow::Borrowed(cmdline);
-    }
-    out.push_str(&cmdline[cursor..]);
-    Cow::Owned(out)
+    let mut edits = credential_edits(&image_name(image), cmdline, &tokens);
+    add_header_edits(cmdline, windows, &mut edits);
+    apply_edits(cmdline, edits, redacted)
 }
 
-pub(super) fn wrapped_command_range(
+/// `line` with the command its wrapper runs redacted, when that changes anything.
+fn redact_wrapped_command(
     line: &str,
     tokens: &[(usize, usize)],
-) -> Option<(usize, usize)> {
-    let arg = |i: usize| tokens.get(i).map(|&(s, e)| &line[s..e]);
-    if tokens.is_empty() {
+    nesting: Nesting,
+    redacted: fn(&str) -> String,
+) -> Option<String> {
+    if nesting.wrappers >= MAX_WRAPPER_DEPTH {
         return None;
     }
-    let first = arg(0)?.trim_matches(['"', '\'']).to_ascii_lowercase();
-    let mut i = 1;
-    match first.as_str() {
-        "sudo" | "doas" | "nohup" => {
-            while let Some(option) = arg(i) {
-                if !option.starts_with('-') {
-                    break;
-                }
-                if matches!(
-                    option,
-                    "-u" | "-g"
-                        | "-h"
-                        | "-p"
-                        | "-C"
-                        | "-T"
-                        | "--user"
-                        | "--group"
-                        | "--host"
-                        | "--prompt"
-                        | "--chdir"
-                        | "--close-from"
-                        | "--command-timeout"
-                ) {
-                    i += 1;
-                }
-                i += 1;
-            }
-        }
-        "env" => {
-            while let Some(option) = arg(i) {
-                if option.starts_with('-') {
-                    if matches!(option, "-u" | "--unset") {
-                        i += 1;
-                    }
-                    i += 1;
-                } else if option.contains('=') {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        "timeout" => {
-            while let Some(option) = arg(i).filter(|s| s.starts_with('-')) {
-                if matches!(option, "-k" | "--kill-after" | "-s" | "--signal") {
-                    i += 1;
-                }
-                i += 1;
-            }
-            if arg(i).is_some() {
-                i += 1;
-            }
-        }
-        "nice" => {
-            if matches!(arg(i), Some("-n" | "--adjustment")) {
-                i += 2;
-            }
-        }
-        "cmd" | "cmd.exe" => {
-            if matches!(
-                arg(i).map(str::to_ascii_lowercase).as_deref(),
-                Some("/c" | "/k")
-            ) {
-                i += 1;
-            } else {
-                return None;
-            }
-        }
-        "sh" | "bash" | "zsh" | "dash" => {
-            if arg(i) == Some("-c") {
-                i += 1;
-            } else {
-                return None;
-            }
-        }
-        "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe"
-            if arg(i).is_some_and(|s| {
-                s.eq_ignore_ascii_case("-command") || s.eq_ignore_ascii_case("-c")
-            }) =>
-        {
-            i += 1;
-        }
-        "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe" => return None,
-        _ => return None,
+    let wrapper = wrapper_word(line, tokens)?;
+    let (start, end) = wrapped_command_range(line, tokens, &wrapper)?;
+    let is_shell = PARSED_SHELLS.contains(&wrapper.as_str());
+    if is_shell && nesting.shells >= 1 {
+        return None;
     }
-    let &(start, end) = tokens.get(i)?;
+    let (inner_start, inner_end) = trim_quotes(line, start, end);
+    let inner = &line[inner_start..inner_end];
+    let inner_image = token_ranges(inner, false)
+        .first()
+        .map_or("", |&(s, e)| &inner[s..e]);
+    let safe = redact_nested(inner_image, inner, nesting.inside(is_shell), redacted);
+    (safe != inner).then(|| [&line[..inner_start], &safe, &line[inner_end..]].concat())
+}
+
+/// The first word of `line`, unquoted and lowercase: the program that may wrap the rest.
+fn wrapper_word(line: &str, tokens: &[(usize, usize)]) -> Option<String> {
+    let &(start, end) = tokens.first()?;
+    Some(
+        line[start..end]
+            .trim_matches(['"', '\''])
+            .to_ascii_lowercase(),
+    )
+}
+
+/// The byte range of the command `wrapper` runs in `line`.
+fn wrapped_command_range(
+    line: &str,
+    tokens: &[(usize, usize)],
+    wrapper: &str,
+) -> Option<(usize, usize)> {
+    let words: Vec<&str> = tokens.iter().map(|&(s, e)| &line[s..e]).collect();
+    let index = wrapped_command_index(wrapper, &words, CmdSwitch::Required)?;
+    let (start, end) = tokens[index];
     // A quoted wrapped command (`cmd /c "net user bob S3cret /add" && echo
     // done`) is already one token with its own matching closing quote;
     // spanning to the end of the line would swallow `&& echo done` too and
@@ -301,4 +135,166 @@ pub(super) fn wrapped_command_range(
     } else {
         Some((start, line.len()))
     }
+}
+
+/// The byte ranges of the secrets in `line`'s tokens when `tool` reads them. A token taken
+/// as a flag's value is that value only: nothing else is read in it.
+fn credential_edits(tool: &str, line: &str, tokens: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let tool = effective_tool(tool, tokens.get(1).map(|&(s, e)| &line[s..e]));
+    let mut scan = TokenScan {
+        line,
+        tokens,
+        tool,
+        net_mode: net_subcommand(tool, tokens, line),
+        edits: Vec::new(),
+    };
+    let mut indices = 0..tokens.len();
+    while let Some(index) = indices.next() {
+        let option = credential_option(tool, scan.token(index));
+        scan.add_token_edits(index, &option);
+        if scan.takes_next_token(index, &option)
+            && let Some(value) = indices.next()
+        {
+            scan.add_flag_value_edit(index, value);
+        }
+    }
+    scan.edits
+}
+
+/// The edits found so far in one command line, read token by token.
+struct TokenScan<'a> {
+    line: &'a str,
+    tokens: &'a [(usize, usize)],
+    tool: &'a str,
+    net_mode: Option<NetMode>,
+    edits: Vec<(usize, usize)>,
+}
+
+impl TokenScan<'_> {
+    fn token(&self, index: usize) -> &str {
+        let (start, end) = self.tokens[index];
+        &self.line[start..end]
+    }
+
+    fn takes_next_token(&self, index: usize, option: &CredentialOption) -> bool {
+        *option == CredentialOption::ValueInNextToken
+            && index + 1 < self.tokens.len()
+            && should_redact_next(self.tool, self.token(index), self.token(index + 1))
+    }
+
+    fn add_flag_value_edit(&mut self, flag: usize, value: usize) {
+        let (start, end) = self.tokens[value];
+        let offset = secret_offset_in_value(self.tool, self.token(flag), self.token(value));
+        push_value_edit(self.line, start + offset, end, &mut self.edits);
+    }
+
+    fn add_token_edits(&mut self, index: usize, option: &CredentialOption) {
+        if let CredentialOption::ValueAt(value) = option {
+            let start = self.tokens[index].0;
+            push_value_edit(
+                self.line,
+                start + value.start,
+                start + value.end,
+                &mut self.edits,
+            );
+        }
+        self.add_curl_form_edits(index);
+        self.add_header_edit(index);
+        self.add_url_edit(index);
+        self.add_net_password_edit(index);
+    }
+
+    fn add_curl_form_edits(&mut self, index: usize) {
+        if self.tool != "curl" {
+            return;
+        }
+        let (start, end) = self.tokens[index];
+        let next = self.tokens.get(index + 1).copied();
+        if let Some((body_start, body_end)) = curl_form_body(self.token(index), start, end, next) {
+            add_form_edits(self.line, body_start, body_end, &mut self.edits);
+        }
+    }
+
+    fn add_header_edit(&mut self, index: usize) {
+        if let Some((start, end)) = header_secret_value(self.token(index), self.tokens[index].0) {
+            push_value_edit(self.line, start, end, &mut self.edits);
+        }
+    }
+
+    /// Records the whole URL: [`apply_edits`] hands it to the URL scrubber.
+    fn add_url_edit(&mut self, index: usize) {
+        let token = self.token(index);
+        if !token.contains("://") {
+            return;
+        }
+        let Some((start, end)) = url_range(token, self.tokens[index].0) else {
+            return;
+        };
+        let url = &self.line[start..end];
+        if redact_url_secrets(url) != url {
+            self.edits.push((start, end));
+        }
+    }
+
+    fn add_net_password_edit(&mut self, index: usize) {
+        let Some(mode) = self.net_mode else {
+            return;
+        };
+        let Some(password) = net_password_index(mode, index, self.tokens, self.line) else {
+            return;
+        };
+        let (start, end) = self.tokens[password];
+        push_value_edit(self.line, start, end, &mut self.edits);
+        self.net_mode = Some(NetMode::Done);
+    }
+}
+
+/// Where the form body of a `curl` data flag is: attached (`-dtoken=x`, `--data=token=x`)
+/// or the next token (`-d token=x`, `--data-raw token=x`).
+fn curl_form_body(
+    token: &str,
+    start: usize,
+    end: usize,
+    next: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    if token == "-d" {
+        return next;
+    }
+    if token.starts_with("--data") {
+        return token
+            .find('=')
+            .map_or(next, |equal| Some((start + equal + 1, end)));
+    }
+    (token.starts_with("-d") && token.len() > 2).then_some((start + 2, end))
+}
+
+/// `line` with every edit replaced: a URL by the URL scrubber, any other value by
+/// `redacted`, which keeps the quote characters around it.
+fn apply_edits<'a>(
+    line: &'a str,
+    mut edits: Vec<(usize, usize)>,
+    redacted: fn(&str) -> String,
+) -> Cow<'a, str> {
+    edits.sort_unstable();
+    edits.dedup();
+    let mut out = String::with_capacity(line.len().saturating_add(edits.len() * REDACTED.len()));
+    let mut cursor = 0;
+    for (start, end) in edits {
+        if start < cursor || start >= end || end > line.len() {
+            continue;
+        }
+        out.push_str(&line[cursor..start]);
+        let original = &line[start..end];
+        if original.contains("://") {
+            out.push_str(&redact_url_secrets(original));
+        } else {
+            out.push_str(&redacted(original));
+        }
+        cursor = end;
+    }
+    if cursor == 0 {
+        return Cow::Borrowed(line);
+    }
+    out.push_str(&line[cursor..]);
+    Cow::Owned(out)
 }

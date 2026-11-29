@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use schema::{Event, ExecEvent, sensor::EventSink};
+use schema::{AmsiContentEvent, Event, ExecEvent, FileQuarantineEvent, sensor::EventSink};
 
 use crate::{
     CommandDialect, REDACTED, is_secret_key, redact_argv, redact_command_line, redact_command_text,
@@ -73,14 +73,7 @@ pub fn redacting(sink: Box<dyn EventSink>, redact_commands: bool) -> Arc<dyn Eve
 /// named like a secret (`?id=1 union select 1`) keeps its value: it is the evidence.
 pub fn redact_event(event: &mut Event) {
     match event {
-        Event::FileQuarantine(quarantine) => {
-            for url in [&mut quarantine.origin_url, &mut quarantine.referrer_url]
-                .into_iter()
-                .flatten()
-            {
-                *url = redact_url_secrets(url);
-            }
-        }
+        Event::FileQuarantine(quarantine) => redact_quarantine_urls(quarantine),
         Event::BitsJob(job) => job.url = redact_url_secrets(&job.url),
         Event::HttpRequest(request) => {
             if let Some(evidence) = &mut request.evidence
@@ -97,22 +90,33 @@ pub fn redact_event(event: &mut Event) {
         Event::ScriptBlock(block) => {
             block.text = redact_command_text(&block.text, CommandDialect::PowerShell).into_owned();
         }
-        Event::AmsiContent(amsi) => {
-            if let Some(text) = &mut amsi.text {
-                *text = redact_command_text(text, amsi_dialect(&amsi.app_name)).into_owned();
-            }
-            if let Some(name) = &mut amsi.content_name
-                && name.contains("://")
-            {
-                *name = redact_url_secrets(name);
-            }
-        }
+        Event::AmsiContent(amsi) => redact_amsi_content(amsi),
         Event::WmiActivity(wmi) => {
             if let Some(query) = &mut wmi.query {
                 *query = redact_command_text(query, CommandDialect::Opaque).into_owned();
             }
         }
         _ => {}
+    }
+}
+
+fn redact_quarantine_urls(quarantine: &mut FileQuarantineEvent) {
+    for url in [&mut quarantine.origin_url, &mut quarantine.referrer_url]
+        .into_iter()
+        .flatten()
+    {
+        *url = redact_url_secrets(url);
+    }
+}
+
+fn redact_amsi_content(amsi: &mut AmsiContentEvent) {
+    if let Some(text) = &mut amsi.text {
+        *text = redact_command_text(text, amsi_dialect(&amsi.app_name)).into_owned();
+    }
+    if let Some(name) = &mut amsi.content_name
+        && name.contains("://")
+    {
+        *name = redact_url_secrets(name);
     }
 }
 

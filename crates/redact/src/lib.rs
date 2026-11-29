@@ -3,8 +3,9 @@
 //! Two entry points for a command line, [`redact_command_line`] for one string and
 //! [`redact_argv`] for an argument vector, built on one module per kind of secret: `options`
 //! (credential flags per tool), `headers`, `url`, `form`, `net` (the Windows `net` command),
-//! with `tokens` splitting the line the way its shell would and `secrets` naming the parameters
-//! that carry one. `text` redacts free text that may contain a command.
+//! with `tokens` splitting the line the way its shell would, `wrappers` finding the command a
+//! `sudo`/`env`/`sh -c` runs, and `secrets` naming the parameters that carry one. `text`
+//! redacts free text that may contain a command.
 
 mod argv;
 mod cmdline;
@@ -17,6 +18,7 @@ mod secrets;
 mod text;
 mod tokens;
 mod url;
+mod wrappers;
 
 pub use self::{
     argv::redact_argv,
