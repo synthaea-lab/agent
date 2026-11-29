@@ -7,6 +7,7 @@
 //! arrives first does not matter, and time is the events' own timestamps, in a sliding
 //! window per process (never a reset bucket).
 
+use event_window::same_generation;
 use store::BoundedMap;
 
 /// A signal is fresh for this long (event time, ns) when the other one arrives.
@@ -29,13 +30,6 @@ struct Signals {
 /// sensor stamps an incarnation (`process_generation`) only when it knows the pid, and the
 /// schema says a consumer must treat an unstamped event as the same pid, never as a new one:
 /// an open stamped and a rename that was not (or the reverse) are still one encryptor.
-fn same_process(a: Option<u64>, b: Option<u64>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
 fn fresh(at: u64, now_ns: u64) -> bool {
     now_ns.saturating_sub(at) < WINDOW_NS
 }
@@ -90,7 +84,7 @@ impl RansomwareJoin {
             Kind::Canary => &mut signals.burst,
         };
         // A signal of another incarnation of this pid is the previous process's: dropped.
-        if other.is_some_and(|(_, g)| !same_process(g, generation)) {
+        if other.is_some_and(|(_, g)| !same_generation(g, generation)) {
             *other = None;
         }
         if other.is_some_and(|(at, _)| fresh(at, now_ns)) {

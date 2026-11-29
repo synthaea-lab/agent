@@ -17,7 +17,8 @@ Rules (see CLAUDE.md):
     They may depend on the base, detection, leaf and utility tiers, and on the composition
     crates listed before them (pipeline spools its findings through delivery), never on a
     sensor or a binary, and nothing below the binaries depends on them.
-  - Only the binaries (`agent`, `watchdog`, `cli`) may depend on anything.
+  - Only the binaries (`agent`, `cli`) may depend on anything. The watchdog may depend on
+    the base, leaf and utility tiers only.
   - Utility crates (`file-hash`, `workers`) depend on no workspace crate; any detection or leaf crate
     may use them. They exist so two tiers that may not depend on each other need not
     each keep a copy of the same code.
@@ -47,6 +48,9 @@ LEAF = {"response", "transport", "ipc", "sinks", "updater", "config", "store", "
 # each may also depend on the ones before it, never on one after.
 COMPOSITION = ("delivery", "pipeline")
 BINARIES = {"agent", "watchdog", "cli", "release-tool"}
+# The watchdog restarts the agent and must survive what kills it, so it stays small: the base,
+# leaf and utility tiers only, never a sensor, a detection engine or a composition crate.
+WATCHDOG = "watchdog"
 # Crates shared by one platform's sensors, keyed to that platform's package prefix:
 # the wire crate (kernel<->userspace ABI) and the container-attribution runtime.
 PLATFORM_SHARED = {
@@ -63,6 +67,8 @@ TEST_SUPPORT = {"siblings"}
 
 def allowed(crate: str) -> set[str] | None:
     """Workspace crates `crate` may depend on; None means unrestricted."""
+    if crate == WATCHDOG:
+        return BASE | LEAF | UTILITY
     if crate in BINARIES:
         return None
     if crate == SCHEMA or crate in TEST_SUPPORT | SENSOR_SHARED | UTILITY:

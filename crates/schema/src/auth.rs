@@ -115,7 +115,7 @@ pub struct KerberosDelegationFailureEvent {
 /// A logon/authentication outcome, or a privileged-session assignment — shared
 /// across platforms per #94: Windows Security-log logons (events 4624/4625/4648/
 /// 4672, `sensor-windows-eventlog`) and Linux authentication (sshd accept/failure,
-/// `su`/`sudo`, PAM sessions — `sensor-linux-journal`, not yet implemented) both
+/// `su`/`sudo`, PAM sessions, read by `sensor-linux-journal`) both
 /// normalize into this one shape rather than each inventing its own type
 ///.
 ///
@@ -172,8 +172,8 @@ pub enum AuthOutcome {
 }
 
 /// What kind of authentication/session action an [`AuthEvent`] represents.
-/// Coarse by design — see each variant for how Windows event IDs and (once
-/// implemented) the Linux journal facilities map onto it.
+/// Coarse by design — see each variant for how Windows event IDs and the Linux
+/// journal facilities map onto it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthKind {
