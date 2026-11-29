@@ -116,7 +116,7 @@ has a hard cap. Reaching the cap sheds work, and the shedding is counted, never 
 | Enrichment cache | 16,384 files ([lib.rs](../../crates/enrich/src/lib.rs)) | LRU |
 | IOC set | 64 MiB budget ([set.rs](../../crates/intel/src/set.rs)) | the whole set is refused |
 | IOC cooldown | 4,096 indicators ([matcher.rs](../../crates/intel/src/matcher.rs)) | LRU |
-| Canary hold | 256 touches ([sink/mod.rs](../../crates/pipeline/src/sink/mod.rs)) | judged at once, counted |
+| Canary hold | 256 touches ([sink/canary.rs](../../crates/pipeline/src/sink/canary.rs)) | judged at once, counted |
 
 [`store::BoundedMap`](../../crates/store/src/bounded.rs) is the LRU used throughout. It is a
 `HashMap` with a use counter. Past the cap it evicts the least recently used eighth in one
@@ -134,7 +134,7 @@ Sigma rules, YARA rules, IOC feeds and the common-set snapshot are content under
 | Absent (directory or file missing) | engine unloaded, which is not an error |
 | Failed (content present but broken) | **previous engine kept**, error logged |
 
-[`DetectionSink::reload_content`](../../crates/pipeline/src/sink/mod.rs) parses and compiles everything
+[`DetectionSink::reload_content`](../../crates/pipeline/src/sink/content.rs) parses and compiles everything
 before it takes any lock, and holds each lock only for the swap. The capture thread takes the
 same locks for every exec and write-open, so loading under them would stall capture. The
 replaced engines are dropped after the locks are released, because dropping a `ScanQueue`

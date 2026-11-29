@@ -7,10 +7,11 @@ use std::{
 use schema::{ConnectEvent, Event, EventMeta, ExecEvent, User, sensor::EventSink as _};
 
 use super::{
-    DetectionSink, Load, SinkStorage,
+    DetectionSink, SinkStorage,
     canary::{CANARY_EXEC_HOLD_NS, MAX_HELD_CANARY_TOUCHES},
+    content::{Load, load_sigma_rules, resolve_content_root},
     correlation::{ScorerLoadError, correlator_case_id, locate_model_dir, try_load_scorer},
-    entity_key, load_sigma_rules,
+    entity_key,
 };
 
 /// A content root with one Sigma rule per platform directory, each titled after it.
@@ -75,6 +76,26 @@ fn a_content_root_named_after_another_platform_does_not_change_which_rules_load(
     };
     let expected = if cfg!(target_os = "macos") { 2 } else { 1 };
     assert_eq!(engine.rule_count(), expected, "{:?}", engine.rule_titles());
+}
+
+#[test]
+fn a_content_root_without_sigma_rules_is_absent_not_failed() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(matches!(load_sigma_rules(root.path()), Load::Absent));
+}
+
+#[test]
+fn an_absolute_content_dir_is_used_as_given() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("not-created");
+    assert_eq!(resolve_content_root(root.path()), root.path());
+    assert_eq!(resolve_content_root(&missing), missing);
+}
+
+#[test]
+fn a_relative_content_dir_absent_next_to_the_executable_stays_relative_to_the_cwd() {
+    let relative = std::path::Path::new("no-such-content-dir-next-to-the-test-binary");
+    assert_eq!(resolve_content_root(relative), relative);
 }
 
 #[test]
@@ -2577,12 +2598,6 @@ fn detection_sink_is_usable_as_a_trait_object() {
 
 // ── reload_content (issue #30) ──────────────────────────────────────
 
-/// A minimal, valid Sigma rule (issue #73's required metadata: `level`,
-/// `falsepositives`, an ATT&CK tag, and a recognized platform directory
-/// — the last one is why the test writes it under a `.../linux/` path,
-/// not just any temp dir) matching on an image path no other rule in
-/// this crate's tests, or `crates/rules`' deterministic checks, would
-/// ever incidentally match.
 /// The directory a test writes its Sigma rule to: the one the agent reads on the host it
 /// runs on (`Platform::rule_dirs`, #980), not a fixed `linux/`: a Windows host loads only
 /// `windows/`, so a rule written elsewhere is never loaded. The rule below matches the
@@ -3299,6 +3314,40 @@ fn reload_content_drops_a_rule_whose_file_was_removed() {
     );
 }
 
+#[test]
+fn reload_content_unloads_only_the_rule_directory_that_was_removed() {
+    let dir = tmp("reload-remove-yara-only");
+    let sink = sink_in(&dir);
+    let sigma_dir = host_sigma_dir(&dir);
+    std::fs::create_dir_all(&sigma_dir).unwrap();
+    std::fs::write(sigma_dir.join("marker.yml"), RELOAD_TEST_SIGMA_RULE).unwrap();
+    let yara_dir = dir.join("content").join("rules").join("yara");
+    std::fs::create_dir_all(&yara_dir).unwrap();
+    std::fs::write(yara_dir.join("marker.yar"), RELOAD_TEST_YARA_RULE).unwrap();
+    let report = sink.reload_content();
+    assert_eq!(
+        (report.sigma_rule_count, report.yara_rule_count),
+        (Some(1), Some(1))
+    );
+
+    std::fs::remove_dir_all(&yara_dir).unwrap();
+    let report = sink.reload_content();
+
+    assert_eq!(
+        report.yara_rule_count, None,
+        "the removed directory unloads"
+    );
+    assert!(
+        !report.yara_reload_failed,
+        "an absent directory is not a failure"
+    );
+    assert_eq!(
+        report.sigma_rule_count,
+        Some(1),
+        "the other one stays loaded"
+    );
+}
+
 /// A download-provenance mark on `image`, then `image` run inside the
 /// window, then the enrichment worker drained (#441).
 fn mark_then_run(sink: &DetectionSink, image: &str) {
@@ -3456,12 +3505,12 @@ fn a_common_set_file_over_the_size_cap_is_refused_unread() {
     let root = dir.join("content");
 
     assert!(matches!(
-        super::load_common_set_capped(&root, u64::try_from(bytes.len()).unwrap()),
-        super::Load::Loaded(_)
+        super::content::load_common_set_capped(&root, u64::try_from(bytes.len()).unwrap()),
+        super::content::Load::Loaded(_)
     ));
     assert!(matches!(
-        super::load_common_set_capped(&root, u64::try_from(bytes.len()).unwrap() - 1),
-        super::Load::Failed
+        super::content::load_common_set_capped(&root, u64::try_from(bytes.len()).unwrap() - 1),
+        super::content::Load::Failed
     ));
 }
 
@@ -3497,44 +3546,44 @@ fn rarity_evidence_follows_the_snapshot_the_hash_and_the_coverage() {
     let absent = golden_non_member(&golden, "fifty_hashes_one_percent");
 
     assert_eq!(
-        super::rarity_evidence(Some(&member), Some(&wide), 10),
-        super::Rarity::InCommonSet
+        super::rarity::rarity_evidence(Some(&member), Some(&wide), 10),
+        super::rarity::Rarity::InCommonSet
     );
     assert_eq!(
-        super::rarity_evidence(Some(&absent), Some(&wide), 10),
-        super::Rarity::NotInCommonSet
+        super::rarity::rarity_evidence(Some(&absent), Some(&wide), 10),
+        super::rarity::Rarity::NotInCommonSet
     );
     // Coverage exactly at the minimum counts, one below withholds.
     assert_eq!(
-        super::rarity_evidence(Some(&absent), Some(&wide), 12),
-        super::Rarity::NotInCommonSet
+        super::rarity::rarity_evidence(Some(&absent), Some(&wide), 12),
+        super::rarity::Rarity::NotInCommonSet
     );
     assert_eq!(
-        super::rarity_evidence(Some(&absent), Some(&wide), 13),
-        super::Rarity::Withheld
+        super::rarity::rarity_evidence(Some(&absent), Some(&wide), 13),
+        super::rarity::Rarity::Withheld
     );
     // A snapshot built from 4 hosts is too thin to call anything rare.
     let thin = load("one_hash");
     assert_eq!(
-        super::rarity_evidence(Some(&absent), Some(&thin), 10),
-        super::Rarity::Withheld
+        super::rarity::rarity_evidence(Some(&absent), Some(&thin), 10),
+        super::rarity::Rarity::Withheld
     );
     // No snapshot, no hash, or something that is not a hash: nothing to say.
     assert_eq!(
-        super::rarity_evidence(Some(&absent), None, 10),
-        super::Rarity::Withheld
+        super::rarity::rarity_evidence(Some(&absent), None, 10),
+        super::rarity::Rarity::Withheld
     );
     assert_eq!(
-        super::rarity_evidence(None, Some(&wide), 10),
-        super::Rarity::Withheld
+        super::rarity::rarity_evidence(None, Some(&wide), 10),
+        super::rarity::Rarity::Withheld
     );
     assert_eq!(
-        super::rarity_evidence(Some("not-a-hash"), Some(&wide), 10),
-        super::Rarity::Withheld
+        super::rarity::rarity_evidence(Some("not-a-hash"), Some(&wide), 10),
+        super::rarity::Rarity::Withheld
     );
 }
 
-/// An exec whose hash is `sha256`, for [`note_image_rarity`].
+/// An exec whose hash is `sha256`, for `rarity::note_image_rarity`.
 fn exec_hashed(pid: u32, sha256: Option<&str>) -> ExecEvent {
     ExecEvent {
         meta: EventMeta {
@@ -3564,8 +3613,8 @@ fn rarity_counts_after(
     if correlated {
         engine.on_event(Event::Exec(exec.clone()));
     }
-    let stats = super::RarityStats::default();
-    super::note_image_rarity(
+    let stats = super::rarity::RarityStats::default();
+    super::rarity::note_image_rarity(
         &Mutex::new(engine),
         &Mutex::new(Some(Arc::new(snapshot))),
         &stats,
@@ -3627,8 +3676,8 @@ fn rarity_counts_nothing_for_an_image_the_fleet_knows() {
 #[test]
 fn rarity_counts_withheld_with_no_snapshot_at_all() {
     use health::RarityStatsSource as _;
-    let stats = super::RarityStats::default();
-    super::note_image_rarity(
+    let stats = super::rarity::RarityStats::default();
+    super::rarity::note_image_rarity(
         &Mutex::new(correlator::CorrelationEngine::new()),
         &Mutex::new(None),
         &stats,
@@ -3655,8 +3704,8 @@ fn a_snapshot_past_its_maximum_age_withholds_the_evidence() {
         let mut engine = correlator::CorrelationEngine::new();
         let exec = exec_hashed(7_003, Some(&absent));
         engine.on_event(Event::Exec(exec.clone()));
-        let stats = super::RarityStats::default();
-        super::note_image_rarity(
+        let stats = super::rarity::RarityStats::default();
+        super::rarity::note_image_rarity(
             &Mutex::new(engine),
             &Mutex::new(Some(Arc::new(
                 ml::features::common_set::CommonSetSnapshot::parse(
@@ -3670,7 +3719,7 @@ fn a_snapshot_past_its_maximum_age_withholds_the_evidence() {
         );
         stats.rarity_counts()
     };
-    let max = super::MAX_SNAPSHOT_AGE_SECS;
+    let max = super::rarity::MAX_SNAPSHOT_AGE_SECS;
     assert_eq!(
         counts_at(built_at + max).applied,
         1,
@@ -3707,7 +3756,7 @@ fn snapshot_holding(hashes: &[&str], hosts_covered: u32) -> Vec<u8> {
     out.extend(BITS.to_le_bytes());
     // Built just now: the worker judges against the real clock, and a snapshot past its
     // maximum age is withheld.
-    out.extend(super::unix_now_secs().to_le_bytes());
+    out.extend(crate::clock::unix_now_secs().to_le_bytes());
     out.extend(body);
     out
 }
@@ -3813,6 +3862,36 @@ fn an_exec_with_no_readable_image_adds_nothing() {
         false,
     );
     assert!((unreadable - baseline).abs() < 1e-6);
+}
+
+/// The beacon's counters as the running sink keeps them: what the enrichment worker judged,
+/// read through [`DetectionSink::rarity_stats`].
+#[test]
+fn the_sink_counts_its_rarity_judgements_for_the_health_beacon() {
+    use health::RarityStatsSource as _;
+    let dir = tmp("rarity-sink-counts");
+    let image = dir.join("image.bin");
+    std::fs::write(&image, b"an executable nobody on the fleet has run").unwrap();
+    write_common_set(&dir, &snapshot_holding(&[&"ab".repeat(32)], 50));
+    let sink = sink_in(&dir);
+
+    sink.on_event(exec(9_200, "run", image.to_str().unwrap()));
+    sink.on_event(exec(
+        9_201,
+        "run",
+        dir.join("missing.bin").to_str().unwrap(),
+    ));
+    assert!(
+        sink.enrich_queue()
+            .flush(std::time::Duration::from_secs(10))
+    );
+
+    let counts = sink.rarity_stats().rarity_counts();
+    assert_eq!(
+        (counts.applied, counts.withheld, counts.unapplied),
+        (1, 1, 0),
+        "the readable image is not in the set, the missing one has no hash"
+    );
 }
 
 #[test]

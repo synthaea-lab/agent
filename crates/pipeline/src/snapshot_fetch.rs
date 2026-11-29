@@ -17,7 +17,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -178,12 +178,6 @@ pub(crate) fn poll_once(
     })
 }
 
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// The poll interval: the default, or the lab override, clamped.
 fn poll_interval(override_secs: Option<&str>) -> Duration {
     match override_secs.and_then(|v| v.trim().parse::<u64>().ok()) {
@@ -224,7 +218,7 @@ pub fn spawn_if_enabled(
             // snapshot until it asks. A short, jittered delay lets the upload start first.
             std::thread::sleep(jittered(Duration::from_secs(10).min(interval)));
             loop {
-                match poll_once(&*client, &content_root, unix_now_secs(), MAX_COMMON_SET_BYTES) {
+                match poll_once(&*client, &content_root, crate::clock::unix_now_secs(), MAX_COMMON_SET_BYTES) {
                     Ok(Outcome::Applied {
                         built_at,
                         entries,
