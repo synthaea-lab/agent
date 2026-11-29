@@ -25,15 +25,19 @@ use crate::enrich_queue::EnrichQueue;
 mod baseline;
 mod canary;
 mod correlation;
+mod enrichment_worker;
 mod recording;
 mod response;
+mod storage;
 mod yara;
 
 pub use baseline::BaselineSink;
 pub(crate) use correlation::correlator_case_id;
 pub use correlation::model_root;
-use recording::{Finding, record_ioc_hit, record_rule_alert, spool_on_worker};
+use enrichment_worker::EnrichmentWorker;
+use recording::Finding;
 use response::{DAMAGE_MANIFEST_MAX, ResponseCell};
+pub use storage::SinkStorage;
 
 use self::yara::{start_memscan, start_yara};
 
@@ -216,104 +220,46 @@ fn techniques_from(technique: &str) -> Vec<String> {
 }
 
 impl DetectionSink {
-    /// `rule_state` arrives already seeded by the caller (from /proc or the
-    /// platform's process list — see `commands`). `spool` is the transport
-    /// spool (`run --server`), `None` when the agent runs standalone.
-    /// `content_dir` is where `agent apply-content-manifest --content-dir`
-    /// writes downloaded content (issue #30) — resolved once here via
-    /// [`resolve_content_root`] and reused by every later `reload_content`
-    /// call, so the two commands agree on one directory instead of the
-    /// agent loading from a different, hardcoded location than the one
-    /// content was actually applied to.
+    /// `rule_state` arrives already seeded by the caller (from /proc or the platform's
+    /// process list — see `commands`); `storage` is what the sink writes to and reads from.
     ///
     /// # Errors
     ///
     /// When the alert log or the raw event log cannot be opened, or the enrichment worker
     /// cannot be spawned.
-    pub fn new(
-        rule_state: rules::RuleState,
-        alerts_path: &std::path::Path,
-        events_path: Option<&std::path::Path>,
-        spool: Option<Arc<Mutex<store::EventSpool>>>,
-        detection_spool: Option<Arc<Mutex<store::EventSpool>>>,
-        content_dir: &Path,
-        model_root: &Path,
-    ) -> std::io::Result<Self> {
-        let alert_log = Arc::new(AlertLog::open(alerts_path, RECENT_ALERTS_CAPACITY)?);
-        let content_root = resolve_content_root(content_dir);
-        // The raw event log is written by the enrichment worker, not the drain
-        // thread — shared behind an Arc so the worker owns a handle. The spool
-        // append rides the same worker for the same #126 reason: it is file
-        // I/O that must never stall the capture thread.
-        // `None` (the default, and what the packaged service runs) writes no raw
-        // capture at all: it grows without bound and only labs and ML calibration
-        // want it (#559).
-        let events_log = events_path
-            .map(|path| JsonlWriter::open(path).map(Arc::new))
-            .transpose()?;
+    pub fn new(rule_state: rules::RuleState, storage: SinkStorage) -> std::io::Result<Self> {
+        let alert_log = Arc::new(AlertLog::open(
+            &storage.alerts_path,
+            RECENT_ALERTS_CAPACITY,
+        )?);
+        let content_root = resolve_content_root(&storage.content_dir);
+        let events_log = open_events_log(storage.events_path.as_deref())?;
         let verdict = Arc::new(Mutex::new(verdict::VerdictEngine::new(
             VERDICT_DEDUP_WINDOW_NS,
         )));
-        // Shared with the enrichment worker, which learns an exec's hash after it was correlated
-        // and feeds the rarity evidence back (#76).
         let correlator = Arc::new(Mutex::new(correlator::CorrelationEngine::new()));
         let common_set = Arc::new(Mutex::new(
             load_common_set(&content_root).into_option().map(Arc::new),
         ));
         let rarity_stats = Arc::new(RarityStats::default());
-        let (rarity_correlator, rarity_common_set, worker_rarity_stats) =
-            (correlator.clone(), common_set.clone(), rarity_stats.clone());
         let ioc = Arc::new(intel::matcher::IocMatcher::new(&content_root));
-        let worker_ioc = ioc.clone();
-        let (gate_verdict, gate_alert_log) = (verdict.clone(), alert_log.clone());
-        let (gate_spool, worker_spool) = (detection_spool.clone(), detection_spool.clone());
-        let enrich_queue = EnrichQueue::start_with_detections(
-            enrich::Enricher::new(),
-            move |event, gated| {
-                if let Some(alert) = gated.and_then(|gated| gated.resolve(image_signature(&event)))
-                {
-                    // Already on the worker: append directly, no trip through the queue.
-                    let persist = |detection| spool_on_worker(gate_spool.as_deref(), detection);
-                    let persist = gate_spool.as_ref().map(|_| &persist as &dyn Fn(_));
-                    record_rule_alert(&gate_verdict, &gate_alert_log, &event, &alert, persist);
-                }
-                if let Event::Exec(exec) = &event
-                    && let Some(hit) =
-                        worker_ioc.check_exec_image(exec.sha256.as_deref(), exec.meta.timestamp_ns)
-                {
-                    let persist = |detection| spool_on_worker(gate_spool.as_deref(), detection);
-                    let persist = gate_spool.as_ref().map(|_| &persist as &dyn Fn(_));
-                    record_ioc_hit(&gate_verdict, &gate_alert_log, &event, hit, persist);
-                }
-                if let Event::Exec(exec) = &event {
-                    note_image_rarity(
-                        &rarity_correlator,
-                        &rarity_common_set,
-                        &worker_rarity_stats,
-                        exec,
-                        unix_now_secs(),
-                    );
-                }
-                let mut safe_event = event.clone();
-                redact::event::redact_event(&mut safe_event);
-                if let Some(events_log) = &events_log {
-                    events_log.write(&safe_event);
-                }
-                if let Some(spool) = &spool
-                    && let Err(e) = spool.lock_recovering().push(&safe_event)
-                {
-                    // Spool full is handled inside push (shed-oldest, counted);
-                    // reaching here is a real I/O failure — degrade to local-only.
-                    tracing::warn!(error = %e, "spool append failed — event stays local-only");
-                }
-            },
-            move |detection| spool_on_worker(worker_spool.as_deref(), detection),
-        )?;
+        let enrich_queue = EnrichmentWorker {
+            verdict: Arc::clone(&verdict),
+            alert_log: Arc::clone(&alert_log),
+            detection_spool: storage.detection_spool.clone(),
+            ioc: Arc::clone(&ioc),
+            correlator: Arc::clone(&correlator),
+            common_set: Arc::clone(&common_set),
+            rarity_stats: Arc::clone(&rarity_stats),
+            events_log,
+            event_spool: storage.event_spool,
+        }
+        .start()?;
         let response = Arc::new(ResponseCell::new());
         Ok(Self {
             rule_state: Mutex::new(rule_state),
             correlator,
-            ml_scorer: Mutex::new(correlation::load_correlation_scorer(model_root)),
+            ml_scorer: Mutex::new(correlation::load_correlation_scorer(&storage.model_root)),
             sigma: Mutex::new(load_sigma_rules(&content_root).into_option()),
             common_set,
             ioc,
@@ -333,7 +279,7 @@ impl DetectionSink {
             memory_source: std::sync::OnceLock::new(),
             alert_log,
             enrich_queue,
-            detection_spool,
+            detection_spool: storage.detection_spool,
             progress: Arc::new(AtomicU64::new(0)),
             response,
             verdict,
@@ -1025,6 +971,12 @@ impl<T> Load<T> {
             Self::Absent | Self::Failed => None,
         }
     }
+}
+
+/// Opens the raw event log, when one was asked for. The enrichment worker owns the writer:
+/// the log is file I/O, which must never stall the capture thread (#126).
+fn open_events_log(events_path: Option<&Path>) -> std::io::Result<Option<JsonlWriter>> {
+    events_path.map(JsonlWriter::open).transpose()
 }
 
 /// Resolves `content_dir` to an actual directory to load content from: next

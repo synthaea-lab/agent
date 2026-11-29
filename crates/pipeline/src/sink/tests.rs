@@ -7,7 +7,7 @@ use std::{
 use schema::{ConnectEvent, Event, EventMeta, ExecEvent, User, sensor::EventSink as _};
 
 use super::{
-    DetectionSink, Load,
+    DetectionSink, Load, SinkStorage,
     canary::{CANARY_EXEC_HOLD_NS, MAX_HELD_CANARY_TOUCHES},
     correlation::{ScorerLoadError, correlator_case_id, locate_model_dir, try_load_scorer},
     entity_key, load_sigma_rules,
@@ -104,16 +104,23 @@ fn tmp(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The alert log, content directory and model registry of a sink under test, all in `dir`.
+fn storage_in(dir: &std::path::Path) -> SinkStorage {
+    SinkStorage::new(
+        dir.join("alerts.ndjson"),
+        dir.join("content"),
+        dir.join("ml-registry"),
+    )
+}
+
 fn sink_in(dir: &std::path::Path) -> Arc<DetectionSink> {
     Arc::new(
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            Some(&dir.join("events.jsonl")),
-            None,
-            None,
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                events_path: Some(dir.join("events.jsonl")),
+                ..storage_in(dir)
+            },
         )
         .unwrap(),
     )
@@ -278,12 +285,10 @@ fn a_sigma_detection_carries_its_attack_ids_not_its_raw_tags() {
     let sink = Arc::new(
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            None,
-            None,
-            Some(Arc::clone(&spool)),
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                detection_spool: Some(Arc::clone(&spool)),
+                ..storage_in(&dir)
+            },
         )
         .unwrap(),
     );
@@ -324,12 +329,11 @@ fn sigma_sees_raw_exec_but_alert_and_event_outputs_are_redacted() {
     let sink = Arc::new(
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            Some(&dir.join("events.jsonl")),
-            None,
-            Some(Arc::clone(&spool)),
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                events_path: Some(dir.join("events.jsonl")),
+                detection_spool: Some(Arc::clone(&spool)),
+                ..storage_in(&dir)
+            },
         )
         .unwrap(),
     );
@@ -405,12 +409,11 @@ fn amsi_rules_see_the_raw_buffer_but_alert_and_event_outputs_are_redacted() {
     let sink = Arc::new(
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            Some(&dir.join("events.jsonl")),
-            None,
-            Some(Arc::clone(&spool)),
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                events_path: Some(dir.join("events.jsonl")),
+                detection_spool: Some(Arc::clone(&spool)),
+                ..storage_in(&dir)
+            },
         )
         .unwrap(),
     );
@@ -2039,12 +2042,11 @@ fn events_and_spool_receive_the_raw_event_via_the_enrich_worker() {
     let sink = Arc::new(
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            Some(&dir.join("events.jsonl")),
-            Some(Arc::clone(&spool)),
-            None,
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                events_path: Some(dir.join("events.jsonl")),
+                event_spool: Some(Arc::clone(&spool)),
+                ..storage_in(&dir)
+            },
         )
         .unwrap(),
     );
@@ -2071,16 +2073,7 @@ fn events_and_spool_receive_the_raw_event_via_the_enrich_worker() {
 // --- tamper-class alerts are counted for the health beacon (#863) ---
 
 fn sink_for_counting(dir: &std::path::Path) -> DetectionSink {
-    DetectionSink::new(
-        rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        None,
-        None,
-        None,
-        &dir.join("content"),
-        &dir.join("ml-registry"),
-    )
-    .unwrap()
+    DetectionSink::new(rules::RuleState::new(), storage_in(dir)).unwrap()
 }
 
 #[test]
@@ -2116,12 +2109,11 @@ fn emitted_finding_reaches_the_durable_detection_spool() {
     ));
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        Some(&dir.join("events.jsonl")),
-        None,
-        Some(Arc::clone(&spool)),
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            events_path: Some(dir.join("events.jsonl")),
+            detection_spool: Some(Arc::clone(&spool)),
+            ..storage_in(&dir)
+        },
     )
     .unwrap();
     let event = exec(7, "test", "/bin/test");
@@ -2392,12 +2384,10 @@ fn a_ransomware_detection_carries_the_files_the_process_renamed_as_a_damage_mani
     ));
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        None,
-        None,
-        Some(Arc::clone(&spool)),
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            detection_spool: Some(Arc::clone(&spool)),
+            ..storage_in(&dir)
+        },
     )
     .unwrap();
 
@@ -2456,12 +2446,10 @@ fn a_detection_that_is_not_ransomware_carries_only_its_triggering_event() {
     ));
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        None,
-        None,
-        Some(Arc::clone(&spool)),
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            detection_spool: Some(Arc::clone(&spool)),
+            ..storage_in(&dir)
+        },
     )
     .unwrap();
     sink.on_event(rename_of(900, 0, ".bak"));
@@ -2499,12 +2487,10 @@ fn without_an_events_path_no_raw_event_log_is_written_but_the_spool_still_is() {
     let sink = Arc::new(
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            None,
-            Some(Arc::clone(&spool)),
-            None,
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                event_spool: Some(Arc::clone(&spool)),
+                ..storage_in(&dir)
+            },
         )
         .unwrap(),
     );
@@ -3970,12 +3956,11 @@ fn a_connect_to_a_listed_address_raises_one_ioc_finding_and_the_repeat_is_absorb
     ));
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        Some(&dir.join("events.jsonl")),
-        None,
-        Some(Arc::clone(&spool)),
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            events_path: Some(dir.join("events.jsonl")),
+            detection_spool: Some(Arc::clone(&spool)),
+            ..storage_in(&dir)
+        },
     )
     .unwrap();
 
@@ -4035,12 +4020,10 @@ fn a_polled_flow_to_a_listed_address_raises_one_ioc_finding() {
     write_ioc_feed(&dir, "ip:203.0.113.9\n");
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        Some(&dir.join("events.jsonl")),
-        None,
-        None,
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            events_path: Some(dir.join("events.jsonl")),
+            ..storage_in(&dir)
+        },
     )
     .unwrap();
 
@@ -4077,12 +4060,10 @@ fn ioc_sink(dir: &std::path::Path, feed: &str) -> DetectionSink {
     write_ioc_feed(dir, feed);
     DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        Some(&dir.join("events.jsonl")),
-        None,
-        None,
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            events_path: Some(dir.join("events.jsonl")),
+            ..storage_in(dir)
+        },
     )
     .unwrap()
 }
@@ -4246,12 +4227,11 @@ fn an_exec_whose_image_hash_is_listed_raises_a_high_ioc_finding_from_the_worker(
     ));
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        Some(&dir.join("events.jsonl")),
-        None,
-        Some(Arc::clone(&spool)),
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            events_path: Some(dir.join("events.jsonl")),
+            detection_spool: Some(Arc::clone(&spool)),
+            ..storage_in(&dir)
+        },
     )
     .unwrap();
     // The hash is set on the event, as enrichment leaves it: the worker looks it up.
@@ -4332,12 +4312,11 @@ fn a_dns_query_under_a_listed_domain_names_the_listed_domain_not_the_subdomain()
     ));
     let sink = DetectionSink::new(
         rules::RuleState::new(),
-        &dir.join("alerts.ndjson"),
-        Some(&dir.join("events.jsonl")),
-        None,
-        Some(Arc::clone(&spool)),
-        &dir.join("content"),
-        &dir.join("ml-registry"),
+        SinkStorage {
+            events_path: Some(dir.join("events.jsonl")),
+            detection_spool: Some(Arc::clone(&spool)),
+            ..storage_in(&dir)
+        },
     )
     .unwrap();
 

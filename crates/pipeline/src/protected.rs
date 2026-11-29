@@ -172,6 +172,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::sink::SinkStorage;
 
     struct CountingSink(Arc<AtomicUsize>);
 
@@ -231,6 +232,20 @@ mod tests {
     /// comparing its output against a literal does not depend on this platform's
     /// absolute-path spelling (`/var/...` resolves differently on Windows than on
     /// Linux once `std::path::absolute` runs it through the current directory).
+    /// A sink writing its alert and raw event logs into `alerts_dir`, the files the guard
+    /// protects in these tests.
+    fn sink_logging_in(alerts_dir: &Path) -> Arc<DetectionSink> {
+        let storage = SinkStorage {
+            events_path: Some(alerts_dir.join("events.jsonl")),
+            ..SinkStorage::new(
+                alerts_dir.join("alerts.ndjson"),
+                alerts_dir.join("content"),
+                alerts_dir.join("ml-registry"),
+            )
+        };
+        Arc::new(DetectionSink::new(rules::RuleState::new(), storage).unwrap())
+    }
+
     fn abs(p: &str) -> PathBuf {
         std::path::absolute(p).unwrap()
     }
@@ -310,18 +325,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),
@@ -358,18 +362,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),
@@ -398,18 +391,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),
@@ -441,18 +423,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),
@@ -481,18 +452,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),
@@ -519,18 +479,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),
@@ -563,18 +512,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),
@@ -606,18 +544,7 @@ mod tests {
         std::fs::create_dir_all(&alerts_dir).unwrap();
         let alerts = alerts_dir.join("alerts.ndjson");
         let events = alerts_dir.join("events.jsonl");
-        let sink = Arc::new(
-            DetectionSink::new(
-                rules::RuleState::new(),
-                &alerts,
-                Some(&events),
-                None,
-                None,
-                &alerts_dir.join("content"),
-                &alerts_dir.join("ml-registry"),
-            )
-            .unwrap(),
-        );
+        let sink = sink_logging_in(&alerts_dir);
 
         let guard = ProtectedResourceGuard::new(
             CountingSink(forwarded.clone()),

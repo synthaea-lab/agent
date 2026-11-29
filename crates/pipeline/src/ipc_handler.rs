@@ -210,6 +210,7 @@ mod tests {
     use sinks::alert_log::RECENT_ALERTS_CAPACITY;
 
     use super::*;
+    use crate::sink::SinkStorage;
 
     struct FixedHealth(Vec<(&'static str, bool)>);
 
@@ -244,12 +245,14 @@ mod tests {
         Arc::new(
             DetectionSink::new(
                 rules::RuleState::new(),
-                &dir.join("alerts.ndjson"),
-                Some(&dir.join("events.jsonl")),
-                None,
-                None,
-                &dir.join("content"),
-                &dir.join("ml-registry"),
+                SinkStorage {
+                    events_path: Some(dir.join("events.jsonl")),
+                    ..SinkStorage::new(
+                        dir.join("alerts.ndjson"),
+                        dir.join("content"),
+                        dir.join("ml-registry"),
+                    )
+                },
             )
             .unwrap(),
         )

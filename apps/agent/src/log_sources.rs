@@ -360,6 +360,8 @@ fn poll_source(source: &mut Source, sink: &DetectionSink) {
 
 #[cfg(test)]
 mod tests {
+    use pipeline::sink::SinkStorage;
+
     use super::*;
 
     const FAIL: &str = "2026-10-01 12:00:00 12 [Warning] Access denied for user 'root'@'10.0.0.5' (using password: YES)";
@@ -565,12 +567,14 @@ mod tests {
         .unwrap();
         let sink = DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            Some(&dir.join("events.jsonl")),
-            None,
-            None,
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage {
+                events_path: Some(dir.join("events.jsonl")),
+                ..SinkStorage::new(
+                    dir.join("alerts.ndjson"),
+                    dir.join("content"),
+                    dir.join("ml-registry"),
+                )
+            },
         )
         .unwrap();
 

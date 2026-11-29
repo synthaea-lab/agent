@@ -4,7 +4,10 @@
 //! the detection sink, the banner, the progress heartbeat — is assembled here,
 //! so a new pipeline stage lands once instead of per-platform.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use health::{
     DroppedCounter, HealthCollector, HealthCollectorConfig, HostCountersSource, NoopSpoolStats,
@@ -13,7 +16,7 @@ use health::{
 use pipeline::{
     ipc_handler::{AgentHandler, SensorHealthSlot},
     silence::{SilenceHealthSource, SourceStatus},
-    sink::DetectionSink,
+    sink::{DetectionSink, SinkStorage},
 };
 use tamper::heartbeat::SilenceMonitor;
 use workers::shutdown::{SHUTDOWN_BUDGET, ShutdownPlan};
@@ -227,18 +230,17 @@ fn wire_run_pipeline(
             }
         }
     };
-    let spool = transport.as_ref().map(|t| Arc::clone(&t.spool));
-    let detection_spool = transport.as_ref().map(|t| Arc::clone(&t.detection_spool));
-
-    let sink = Arc::new(DetectionSink::new(
-        rule_state,
-        alerts,
-        events,
-        spool,
-        detection_spool,
-        content_dir,
-        &pipeline::sink::model_root(&storage.state_dir),
-    )?);
+    let sink_storage = SinkStorage {
+        events_path: events.map(Path::to_path_buf),
+        event_spool: transport.as_ref().map(|t| Arc::clone(&t.spool)),
+        detection_spool: transport.as_ref().map(|t| Arc::clone(&t.detection_spool)),
+        ..SinkStorage::new(
+            alerts,
+            content_dir,
+            pipeline::sink::model_root(&storage.state_dir),
+        )
+    };
+    let sink = Arc::new(DetectionSink::new(rule_state, sink_storage)?);
     sink.start_correlator_ticker()?;
     // Reading another process's memory is `sensor-linux-procmem`'s mechanism; no other
     // OS has one yet.
@@ -472,12 +474,14 @@ mod tests {
             sink: Arc::new(
                 DetectionSink::new(
                     rules::RuleState::new(),
-                    &dir.join("alerts.ndjson"),
-                    Some(&dir.join("events.jsonl")),
-                    None,
-                    None,
-                    &dir.join("content"),
-                    &dir.join("ml-registry"),
+                    SinkStorage {
+                        events_path: Some(dir.join("events.jsonl")),
+                        ..SinkStorage::new(
+                            dir.join("alerts.ndjson"),
+                            dir.join("content"),
+                            dir.join("ml-registry"),
+                        )
+                    },
                 )
                 .unwrap(),
             ),
@@ -519,12 +523,14 @@ mod tests {
         let sink = Arc::new(
             DetectionSink::new(
                 rules::RuleState::new(),
-                &dir.join("alerts.ndjson"),
-                Some(&dir.join("events.jsonl")),
-                None,
-                None,
-                &dir.join("content"),
-                &dir.join("ml-registry"),
+                SinkStorage {
+                    events_path: Some(dir.join("events.jsonl")),
+                    ..SinkStorage::new(
+                        dir.join("alerts.ndjson"),
+                        dir.join("content"),
+                        dir.join("ml-registry"),
+                    )
+                },
             )
             .unwrap(),
         );
@@ -785,12 +791,14 @@ mod tests {
             let sink = Arc::new(
                 DetectionSink::new(
                     rules::RuleState::new(),
-                    &dir.path().join("alerts.ndjson"),
-                    Some(&dir.path().join("events.jsonl")),
-                    None,
-                    None,
-                    &dir.path().join("content"),
-                    &dir.path().join("ml-registry"),
+                    SinkStorage {
+                        events_path: Some(dir.path().join("events.jsonl")),
+                        ..SinkStorage::new(
+                            dir.path().join("alerts.ndjson"),
+                            dir.path().join("content"),
+                            dir.path().join("ml-registry"),
+                        )
+                    },
                 )
                 .unwrap(),
             );

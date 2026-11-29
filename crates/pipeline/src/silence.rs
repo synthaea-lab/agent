@@ -166,16 +166,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::sink::SinkStorage;
 
     fn alert_sink(dir: &std::path::Path) -> DetectionSink {
         DetectionSink::new(
             rules::RuleState::new(),
-            &dir.join("alerts.ndjson"),
-            None,
-            None,
-            None,
-            &dir.join("content"),
-            &dir.join("ml-registry"),
+            SinkStorage::new(
+                dir.join("alerts.ndjson"),
+                dir.join("content"),
+                dir.join("ml-registry"),
+            ),
         )
         .unwrap()
     }
