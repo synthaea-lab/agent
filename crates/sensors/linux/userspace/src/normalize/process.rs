@@ -220,3 +220,336 @@ pub fn memfd_create(
         fd: event.fd,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::normalize::test_support::wire_meta;
+
+    fn wire_exec(image: &[u8], pcomm: &[u8]) -> wire::ExecEvent {
+        let mut image_buf = [0u8; wire::MAX_PATH_LEN];
+        image_buf[..image.len()].copy_from_slice(image);
+        let mut pcomm_buf = [0u8; wire::TASK_COMM_LEN];
+        pcomm_buf[..pcomm.len()].copy_from_slice(pcomm);
+        wire::ExecEvent {
+            meta: wire_meta(b"curl"),
+            image: image_buf,
+            image_len: image.len() as u16,
+            pcomm: pcomm_buf,
+            grandparent_pid: 0,
+            parent_execd: 0,
+            grandparent_generation: 0,
+            argv_total: 0,
+            argv_head_len: 0,
+            argv_tail_len: 0,
+        }
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn exec_keeps_argv_and_joins_cmdline() {
+        let event = wire_exec(b"/usr/bin/curl", b"bash");
+        let Event::Exec(e) = exec(
+            &event,
+            500,
+            argv(&["curl", "-o", "/tmp/x"]),
+            Some(0),
+            Vec::new(),
+            None,
+        ) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.argv, ["curl", "-o", "/tmp/x"]);
+        assert_eq!(e.cmdline, "curl -o /tmp/x");
+        assert!(!e.cmdline_truncated);
+        assert_eq!(e.argv_omitted_bytes, Some(0));
+        assert_eq!(e.image_path, "/usr/bin/curl");
+        assert_eq!(e.parent_comm.as_deref(), Some("bash"));
+        assert_eq!(e.meta.timestamp_ns, 1_500, "boot offset applied");
+        assert_eq!(
+            e.meta.user,
+            schema::User::Unix {
+                uid: 1000,
+                gid: 1000
+            }
+        );
+    }
+
+    /// The argv-window design's truth table, the probe rows: bytes known to lie between the windows set
+    /// the
+    /// flag; a whole block or an unknown count does not.
+    #[test]
+    fn omitted_argv_bytes_set_the_truncation_flag_only_when_known_to_be_missing() {
+        let event = wire_exec(b"/bin/sh", b"bash");
+        for (omitted, flagged) in [(Some(0), false), (Some(2048), true), (None, false)] {
+            let Event::Exec(e) = exec(
+                &event,
+                0,
+                argv(&["sh", "-c", "x"]),
+                omitted,
+                Vec::new(),
+                None,
+            ) else {
+                panic!("wrong variant")
+            };
+            assert_eq!(e.cmdline_truncated, flagged, "{omitted:?}");
+            assert_eq!(e.argv_omitted_bytes, omitted);
+        }
+    }
+
+    #[test]
+    fn exec_cuts_a_padded_argv_and_flags_it() {
+        // #1112: an unprivileged exec with ~2 MiB of control bytes once became a
+        // 21.6 MB detection, refused for good by the server, taking its whole spool
+        // segment with it. Control bytes are the worst case: 6 JSON bytes each.
+        let event = wire_exec(b"/bin/sh", b"bash");
+        let padding = "\u{1}".repeat(2 * 1024 * 1024);
+        let event = exec(
+            &event,
+            0,
+            argv(&["sh", "-c", &padding]),
+            Some(0),
+            Vec::new(),
+            None,
+        );
+        let Event::Exec(e) = &event else {
+            panic!("wrong variant")
+        };
+        assert!(e.cmdline_truncated);
+        assert_eq!(
+            e.argv_omitted_bytes, None,
+            "a budget cut does not measure what it dropped"
+        );
+        assert_eq!(e.argv[..2], ["sh", "-c"], "the head is kept");
+        assert!(e.cmdline.len() < schema::ARGV_CAPTURE_BUDGET);
+        let serialized = serde_json::to_vec(&event).expect("an event serializes");
+        assert!(
+            serialized.len() < 512 * 1024,
+            "one exec serializes to {} bytes",
+            serialized.len()
+        );
+    }
+
+    #[test]
+    fn exec_image_path_ignores_spoofed_argv0() {
+        // execve("/tmp/evil", {"/usr/sbin/sshd", ...}, ...)
+        let event = wire_exec(b"/tmp/evil", b"bash");
+        let Event::Exec(e) = exec(
+            &event,
+            0,
+            argv(&["/usr/sbin/sshd", "-D"]),
+            None,
+            Vec::new(),
+            None,
+        ) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(
+            e.image_path, "/tmp/evil",
+            "image is the kernel's, not argv[0]"
+        );
+        assert_eq!(
+            e.argv[0], "/usr/sbin/sshd",
+            "argv kept verbatim for analysis"
+        );
+    }
+
+    #[test]
+    fn exec_empty_argv_when_process_already_exited() {
+        // /proc/<pid>/cmdline gone by drain time — image_path still authoritative.
+        let event = wire_exec(b"/bin/sh", b"bash");
+        let Event::Exec(e) = exec(&event, 0, Vec::new(), None, Vec::new(), None) else {
+            panic!("wrong variant")
+        };
+        assert!(e.argv.is_empty());
+        assert_eq!(e.cmdline, "");
+        assert_eq!(e.image_path, "/bin/sh");
+    }
+
+    #[test]
+    fn exec_carries_security_env_when_present() {
+        let event = wire_exec(b"/usr/bin/ls", b"bash");
+        let env = vec![("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string())];
+        let Event::Exec(e) = exec(&event, 0, argv(&["ls"]), None, env.clone(), None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.env_security, env);
+    }
+
+    #[test]
+    fn exec_security_env_empty_for_plain_exec() {
+        let event = wire_exec(b"/usr/bin/ls", b"bash");
+        let Event::Exec(e) = exec(&event, 0, argv(&["ls"]), None, Vec::new(), None) else {
+            panic!("wrong variant")
+        };
+        assert!(e.env_security.is_empty());
+    }
+
+    #[test]
+    fn exec_parent_comm_absent_when_lineage_missed() {
+        let event = wire_exec(b"/bin/sh", b"");
+        let Event::Exec(e) = exec(&event, 0, argv(&["sh"]), None, Vec::new(), None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.parent_comm, None);
+    }
+
+    #[test]
+    fn exec_carries_container_id_only_when_image_name_unresolved() {
+        let event = wire_exec(b"/usr/sbin/nginx", b"");
+        let id = "a1b2c3d4e5f6789012345678901234567890abcdef1234567890abcdef123456".to_string();
+        let ctx = ContainerContext {
+            id: id.clone(),
+            image: None,
+            name: None,
+        };
+        let Event::Exec(e) = exec(&event, 0, argv(&["nginx"]), None, Vec::new(), Some(ctx)) else {
+            panic!("wrong variant")
+        };
+        let container = e.meta.container.expect("container attributed");
+        assert_eq!(container.id, id);
+        assert_eq!(container.image, None, "socket lookup pending/failed");
+        assert_eq!(container.name, None, "socket lookup pending/failed");
+    }
+
+    #[test]
+    fn exec_carries_container_image_and_name_when_resolved() {
+        let event = wire_exec(b"/usr/sbin/nginx", b"");
+        let ctx = ContainerContext {
+            id: "abc123".to_string(),
+            image: Some("nginx:1.27".to_string()),
+            name: Some("web1".to_string()),
+        };
+        let Event::Exec(e) = exec(&event, 0, argv(&["nginx"]), None, Vec::new(), Some(ctx)) else {
+            panic!("wrong variant")
+        };
+        let container = e.meta.container.expect("container attributed");
+        assert_eq!(container.image.as_deref(), Some("nginx:1.27"));
+        assert_eq!(container.name.as_deref(), Some("web1"));
+    }
+
+    #[test]
+    fn bare_metal_process_has_no_container() {
+        let event = wire_exec(b"/usr/bin/curl", b"bash");
+        let Event::Exec(e) = exec(&event, 0, argv(&["curl"]), None, Vec::new(), None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.meta.container, None);
+    }
+
+    #[test]
+    fn exe_path_for_pid_returns_none_for_a_nonexistent_pid() {
+        // Cross-platform: /proc doesn't exist at all on non-Linux, and this
+        // pid won't exist as a real process either way — both must degrade
+        // to None, not panic or error out through the caller.
+        assert_eq!(exe_path_for_pid(u32::MAX), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn exe_path_for_pid_resolves_the_calling_processes_own_pid() {
+        let resolved = exe_path_for_pid(std::process::id()).expect("this process is real");
+        assert!(
+            resolved.starts_with('/'),
+            "expected an absolute path, got {resolved}"
+        );
+    }
+
+    #[test]
+    fn signal_meta_is_the_sender_not_the_target() {
+        let event = wire::SignalEvent {
+            meta: wire_meta(b"bash"),
+            signal: 9,
+            target_pid: 400,
+        };
+        let parties = SignalParties {
+            target_image_path: Some("/usr/local/bin/synthaea-agent".to_string()),
+            ..SignalParties::default()
+        };
+        let Event::Signal(e) = signal(&event, 0, parties, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.signal, 9);
+        assert_eq!(e.target_unit, None);
+        assert_eq!(e.target_pid, 400);
+        assert_eq!(e.meta.comm, "bash", "meta must stay the sender");
+        assert_eq!(
+            e.target_image_path.as_deref(),
+            Some("/usr/local/bin/synthaea-agent")
+        );
+    }
+
+    #[test]
+    fn the_unreliable_sender_bit_is_stripped_from_the_signal_and_becomes_a_flag() {
+        let event = wire::SignalEvent {
+            meta: wire_meta(b"python3"),
+            signal: 9 | wire::SIGNAL_SENDER_UNRELIABLE,
+            target_pid: 612,
+        };
+        let parties = SignalParties {
+            target_unit: Some("auditd".to_string()),
+            ..SignalParties::default()
+        };
+        let Event::Signal(e) = signal(&event, 0, parties, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.signal, 9);
+        assert!(e.sender_unreliable);
+        let plain = wire::SignalEvent { signal: 9, ..event };
+        let Event::Signal(e) = signal(&plain, 0, SignalParties::default(), None) else {
+            panic!("wrong variant")
+        };
+        assert!(!e.sender_unreliable);
+    }
+
+    #[test]
+    fn lost_signals_become_a_signal_event_carrying_the_count() {
+        let Event::Signal(e) = signals_lost(40, 1234, 5) else {
+            panic!("wrong variant")
+        };
+        assert_eq!((e.signals_lost, e.signal, e.target_pid), (40, 0, 0));
+        assert_eq!((e.meta.pid, e.meta.timestamp_ns), (1234, 5));
+    }
+
+    #[test]
+    fn a_signal_to_a_security_tool_carries_its_unit_and_the_exe_read_at_scan_time() {
+        let event = wire::SignalEvent {
+            meta: wire_meta(b"pkill"),
+            signal: 9,
+            target_pid: 612,
+        };
+        let parties = SignalParties {
+            target_image_path: Some("/usr/sbin/auditd".to_string()),
+            target_unit: Some("auditd".to_string()),
+            ..SignalParties::default()
+        };
+        let Event::Signal(e) = signal(&event, 0, parties, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.target_pid, 612);
+        assert_eq!(e.target_unit.as_deref(), Some("auditd"));
+        assert_eq!(e.target_image_path.as_deref(), Some("/usr/sbin/auditd"));
+        assert_eq!(e.meta.comm, "pkill", "meta must stay the sender");
+    }
+
+    #[test]
+    fn a_signal_says_whether_its_sender_is_the_watchdog() {
+        let event = wire::SignalEvent {
+            meta: wire_meta(b"watchdog"),
+            signal: 9,
+            target_pid: 400,
+        };
+        let parties = SignalParties {
+            sender_is_watchdog: true,
+            ..SignalParties::default()
+        };
+        let Event::Signal(e) = signal(&event, 0, parties, None) else {
+            panic!("wrong variant")
+        };
+        assert!(e.sender_is_watchdog);
+        assert_eq!(e.target_unit, None);
+    }
+}

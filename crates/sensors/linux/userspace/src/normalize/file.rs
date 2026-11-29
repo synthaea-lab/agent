@@ -332,3 +332,483 @@ pub fn mount(
         mounted: event.mounted,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::normalize::test_support::wire_meta;
+
+    #[test]
+    fn file_open_trims_nul_padding() {
+        let mut path = [0u8; wire::MAX_PATH_LEN];
+        let raw = b"/etc/cron.d/job\0";
+        path[..raw.len()].copy_from_slice(raw);
+        let event = wire::FileOpenEvent {
+            meta: wire_meta(b"touch"),
+            path,
+            path_len: raw.len() as u16,
+            flags: 0o101,
+        };
+        let Event::FileOpen(e) = file_open(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "/etc/cron.d/job");
+        assert_eq!(e.flags, 0o101);
+        assert_eq!(e.meta.comm, "touch");
+    }
+
+    /// #1129: `openat(.., 0x4000_0000 | O_RDONLY)` succeeds and the probe records the bit, so
+    /// an unprivileged process raised T1543.002 with a path of its choosing. The synthetic bits
+    /// are cleared; every real `open(2)` flag, `O_TMPFILE` included, is kept.
+    #[test]
+    fn an_open_cannot_carry_a_synthetic_flag() {
+        let open = |flags: u32| {
+            let mut path = [0u8; wire::MAX_PATH_LEN];
+            path[..11].copy_from_slice(b"/etc/passwd");
+            let event = wire::FileOpenEvent {
+                meta: wire_meta(b"forge"),
+                path,
+                path_len: 11,
+                flags,
+            };
+            let Event::FileOpen(e) = file_open(&event, 0, None) else {
+                panic!("wrong variant")
+            };
+            e.flags
+        };
+        for synthetic in [
+            schema::FLAG_PERSISTENCE_ARTIFACT,
+            schema::FLAG_PERSISTENCE_TASK_ARTIFACT,
+            schema::FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN,
+            schema::FLAG_PERSISTENCE_ACCOUNT_ARTIFACT,
+            schema::FLAG_PERSISTENCE_SYSTEMD_ARTIFACT,
+            schema::FLAG_PERSISTENCE_BTM_ARTIFACT,
+            schema::FLAG_APPLICATION_BLOCKED,
+            schema::FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT,
+        ] {
+            assert_eq!(open(synthetic | 0o2), 0o2, "{synthetic:#010x}");
+        }
+        assert_eq!(open(u32::MAX), OPEN_FLAGS_MASK);
+        // O_TMPFILE | O_RDWR (with O_DIRECTORY) and O_PATH | O_CLOEXEC stay whole.
+        assert_eq!(open(0x0041_0002), 0x0041_0002);
+        assert_eq!(open(0x0020_0000 | 0o2_000_000), 0x0020_0000 | 0o2_000_000);
+    }
+
+    #[test]
+    fn hostile_comm_is_lossy_not_fatal() {
+        let event = wire::FileOpenEvent {
+            meta: wire_meta(&[0xff, 0xfe, b'x']),
+            path: [0; wire::MAX_PATH_LEN],
+            path_len: 0,
+            flags: 0,
+        };
+        let Event::FileOpen(e) = file_open(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert!(e.meta.comm.contains('\u{fffd}'), "{:?}", e.meta.comm);
+    }
+
+    #[test]
+    fn file_write_carries_fd_and_requested_bytes_not_a_path() {
+        let event = wire::FileWriteEvent {
+            meta: wire_meta(b"tar"),
+            fd: 4,
+            bytes_requested: 65_536,
+        };
+        let Event::FileWrite(e) = file_write(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.fd, 4);
+        assert_eq!(e.bytes_requested, 65_536);
+        assert_eq!(e.meta.comm, "tar");
+    }
+
+    #[test]
+    fn file_delete_trims_nul_padding() {
+        let mut path = [0u8; wire::MAX_PATH_LEN];
+        let raw = b"/var/log/auth.log\0";
+        path[..raw.len()].copy_from_slice(raw);
+        let event = wire::FileDeleteEvent {
+            meta: wire_meta(b"rm"),
+            path,
+            path_len: raw.len() as u16,
+        };
+        let Event::FileDelete(e) = file_delete(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "/var/log/auth.log");
+    }
+
+    #[test]
+    fn file_rename_keeps_old_and_new_path_distinct() {
+        let mut old_path = [0u8; wire::MAX_PATH_LEN];
+        let old_raw = b"/home/user/invoice.pdf\0";
+        old_path[..old_raw.len()].copy_from_slice(old_raw);
+        let mut new_path = [0u8; wire::MAX_PATH_LEN];
+        let new_raw = b"/home/user/invoice.pdf.locked\0";
+        new_path[..new_raw.len()].copy_from_slice(new_raw);
+        let event = wire::FileRenameEvent {
+            meta: wire_meta(b"encryptor"),
+            old_path,
+            old_path_len: old_raw.len() as u16,
+            new_path,
+            new_path_len: new_raw.len() as u16,
+            reserved: 0,
+            old_dfd: AT_FDCWD,
+            new_dfd: AT_FDCWD,
+        };
+        let Event::FileRename(e) = file_rename(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.old_path, "/home/user/invoice.pdf");
+        assert_eq!(e.new_path, "/home/user/invoice.pdf.locked");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn file_rename_carries_the_renaming_processes_executable_path() {
+        let mut old_path = [0u8; wire::MAX_PATH_LEN];
+        let old_raw = b"/home/user/invoice.pdf\0";
+        old_path[..old_raw.len()].copy_from_slice(old_raw);
+        let mut new_path = [0u8; wire::MAX_PATH_LEN];
+        let new_raw = b"/home/user/invoice.pdf.locked\0";
+        new_path[..new_raw.len()].copy_from_slice(new_raw);
+        let mut meta = wire_meta(b"encryptor");
+        meta.pid = std::process::id();
+        let event = wire::FileRenameEvent {
+            meta,
+            old_path,
+            old_path_len: old_raw.len() as u16,
+            new_path,
+            new_path_len: new_raw.len() as u16,
+            reserved: 0,
+            old_dfd: AT_FDCWD,
+            new_dfd: AT_FDCWD,
+        };
+        let Event::FileRename(e) = file_rename(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert!(
+            e.executable_path.is_some_and(|p| p.starts_with('/')),
+            "expected the test binary's own exe path"
+        );
+    }
+
+    fn set_time_event(names: &[&str], flags: u16) -> wire::FileSetTimeEvent {
+        let mut components = [[0u8; wire::SET_TIME_COMPONENT_LEN]; wire::SET_TIME_COMPONENTS];
+        for (slot, name) in components.iter_mut().zip(names) {
+            slot[..name.len()].copy_from_slice(name.as_bytes());
+        }
+        wire::FileSetTimeEvent {
+            meta: wire_meta(b"touch"),
+            components,
+            depth: names.len() as u8,
+            reserved0: 0,
+            flags,
+            reserved1: 0,
+            atime_sec: 123, // set only when the flag says so
+            atime_nsec: 0,
+            mtime_sec: 1_262_304_000, // 2010-01-01T00:00:00Z
+            mtime_nsec: 500,
+        }
+    }
+
+    #[test]
+    fn file_set_time_reports_only_the_times_the_caller_chose_in_filetime_units() {
+        let event = set_time_event(&["a.sh", "tmp"], wire::SET_TIME_MTIME);
+        let Event::FileSetTime(e) = file_set_time(&event, 0, None) else {
+            panic!("expected FileSetTime")
+        };
+        assert_eq!(e.path, "/tmp/a.sh");
+        assert_eq!(e.last_access_time, None);
+        assert_eq!(e.creation_time, None);
+        assert_eq!(e.change_time, None);
+        // 2010-01-01 is 129_067_776_000_000_000 in FILETIME; 500 ns is five 100 ns ticks.
+        assert_eq!(e.last_write_time, Some(129_067_776_000_000_005));
+    }
+
+    #[test]
+    fn file_set_time_path_is_joined_root_first_and_marks_an_incomplete_chain() {
+        let whole = set_time_event(&["auth.log", "log", "var"], wire::SET_TIME_MTIME);
+        assert_eq!(set_time_path(&whole), "/var/log/auth.log");
+        let cut = set_time_event(
+            &["auth.log", "log"],
+            wire::SET_TIME_MTIME | wire::SET_TIME_TRUNCATED,
+        );
+        assert_eq!(set_time_path(&cut), "/.../log/auth.log");
+        // A file at the root, an empty slot and a depth past the array are all handled.
+        assert_eq!(set_time_path(&set_time_event(&["x"], 0)), "/x");
+        assert_eq!(set_time_path(&set_time_event(&[], 0)), "/");
+        let mut deep = set_time_event(&["a"], 0);
+        deep.depth = 200;
+        // The "/..." marker comes from the probe's truncation flag only, not from the depth.
+        assert_eq!(set_time_path(&deep), "/a");
+    }
+
+    #[test]
+    fn file_set_time_never_produces_an_unchanged_sentinel_or_wraps() {
+        assert_eq!(unix_to_filetime(i64::MIN, 0), 1, "before 1601");
+        assert_eq!(unix_to_filetime(i64::MAX, 0), i64::MAX, "past the range");
+        assert_eq!(unix_to_filetime(0, -5), FILETIME_UNIX_EPOCH, "bad nsec");
+        for t in [
+            unix_to_filetime(-11_644_473_600, 0),
+            unix_to_filetime(-20_000_000_000, 0),
+        ] {
+            assert!(t > 0, "{t}");
+        }
+    }
+
+    #[test]
+    fn file_chmod_carries_mode_and_trims_nul_padding() {
+        let mut path = [0u8; wire::MAX_PATH_LEN];
+        let raw = b"/tmp/backdoor\0";
+        path[..raw.len()].copy_from_slice(raw);
+        let event = wire::FileChmodEvent {
+            meta: wire_meta(b"chmod"),
+            path,
+            path_len: raw.len() as u16,
+            mode: 0o4755,
+        };
+        let Event::FileChmod(e) = file_chmod(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "/tmp/backdoor");
+        assert_eq!(e.mode, 0o4755);
+    }
+
+    #[test]
+    fn file_chown_carries_uid_and_gid_distinctly() {
+        let mut path = [0u8; wire::MAX_PATH_LEN];
+        let raw = b"/tmp/backdoor\0";
+        path[..raw.len()].copy_from_slice(raw);
+        let event = wire::FileChownEvent {
+            meta: wire_meta(b"chown"),
+            path,
+            path_len: raw.len() as u16,
+            uid: 0,
+            gid: 1000,
+        };
+        let Event::FileChown(e) = file_chown(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "/tmp/backdoor");
+        assert_eq!(e.uid, 0);
+        assert_eq!(e.gid, 1000);
+    }
+
+    #[test]
+    fn file_setxattr_carries_path_and_name_distinctly() {
+        let mut path = [0u8; wire::MAX_PATH_LEN];
+        let raw_path = b"/tmp/backdoor\0";
+        path[..raw_path.len()].copy_from_slice(raw_path);
+        let mut name = [0u8; wire::MAX_XATTR_NAME_LEN];
+        let raw_name = b"security.capability\0";
+        name[..raw_name.len()].copy_from_slice(raw_name);
+        let event = wire::FileSetxattrEvent {
+            meta: wire_meta(b"setcap"),
+            path,
+            path_len: raw_path.len() as u16,
+            name,
+            name_len: raw_name.len() as u16,
+        };
+        let Event::FileSetxattr(e) = file_setxattr(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "/tmp/backdoor");
+        assert_eq!(e.name, "security.capability");
+    }
+
+    #[test]
+    fn file_removexattr_carries_path_and_name_distinctly() {
+        let mut path = [0u8; wire::MAX_PATH_LEN];
+        let raw_path = b"/tmp/backdoor\0";
+        path[..raw_path.len()].copy_from_slice(raw_path);
+        let mut name = [0u8; wire::MAX_XATTR_NAME_LEN];
+        let raw_name = b"security.selinux\0";
+        name[..raw_name.len()].copy_from_slice(raw_name);
+        let event = wire::FileRemovexattrEvent {
+            meta: wire_meta(b"evade"),
+            path,
+            path_len: raw_path.len() as u16,
+            name,
+            name_len: raw_name.len() as u16,
+        };
+        let Event::FileRemovexattr(e) = file_removexattr(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "/tmp/backdoor");
+        assert_eq!(e.name, "security.selinux");
+    }
+
+    fn packed_str<const N: usize>(s: &[u8]) -> ([u8; N], u16) {
+        let mut buf = [0u8; N];
+        buf[..s.len()].copy_from_slice(s);
+        (buf, s.len() as u16)
+    }
+
+    #[test]
+    fn mount_carries_source_and_fs_type() {
+        let (mount_point, mount_point_len) = packed_str::<{ wire::MAX_PATH_LEN }>(b"/mnt/x");
+        let (source, source_len) = packed_str::<{ wire::MAX_PATH_LEN }>(b"/");
+        let (fs_type, fs_type_len) = packed_str::<{ wire::MAX_FS_TYPE_LEN }>(b"ext4");
+        let event = wire::MountEvent {
+            meta: wire_meta(b"mount"),
+            mount_point,
+            mount_point_len,
+            source,
+            source_len,
+            fs_type,
+            fs_type_len: fs_type_len as u8,
+            readonly: false,
+            mounted: true,
+        };
+        let Event::Mount(e) = mount(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.mount_point, "/mnt/x");
+        assert_eq!(e.source.as_deref(), Some("/"));
+        assert_eq!(e.fs_type.as_deref(), Some("ext4"));
+        assert!(e.mounted);
+        assert!(!e.readonly);
+    }
+
+    #[test]
+    fn mount_readonly_bind_remount_is_flagged() {
+        let (mount_point, mount_point_len) = packed_str::<{ wire::MAX_PATH_LEN }>(b"/");
+        let event = wire::MountEvent {
+            meta: wire_meta(b"mount"),
+            mount_point,
+            mount_point_len,
+            source: [0; wire::MAX_PATH_LEN],
+            source_len: 0,
+            fs_type: [0; wire::MAX_FS_TYPE_LEN],
+            fs_type_len: 0,
+            readonly: true,
+            mounted: true,
+        };
+        let Event::Mount(e) = mount(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert!(e.readonly);
+        assert_eq!(e.source, None, "no source arg on this call shape");
+        assert_eq!(e.fs_type, None);
+    }
+
+    #[test]
+    fn unmount_has_no_source_or_fs_type() {
+        let (mount_point, mount_point_len) = packed_str::<{ wire::MAX_PATH_LEN }>(b"/mnt/x");
+        let event = wire::MountEvent {
+            meta: wire_meta(b"umount"),
+            mount_point,
+            mount_point_len,
+            source: [0; wire::MAX_PATH_LEN],
+            source_len: 0,
+            fs_type: [0; wire::MAX_FS_TYPE_LEN],
+            fs_type_len: 0,
+            readonly: false,
+            mounted: false,
+        };
+        let Event::Mount(e) = mount(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert!(!e.mounted);
+        assert_eq!(e.source, None);
+        assert_eq!(e.fs_type, None);
+    }
+
+    fn rename_with(
+        pid: u32,
+        old: &[u8],
+        old_dfd: i32,
+        new: &[u8],
+        new_dfd: i32,
+    ) -> FileRenameEvent {
+        let mut old_path = [0u8; wire::MAX_PATH_LEN];
+        old_path[..old.len()].copy_from_slice(old);
+        let mut new_path = [0u8; wire::MAX_PATH_LEN];
+        new_path[..new.len()].copy_from_slice(new);
+        let mut meta = wire_meta(b"mv");
+        meta.pid = pid;
+        let event = wire::FileRenameEvent {
+            meta,
+            old_path,
+            old_path_len: old.len() as u16,
+            new_path,
+            new_path_len: new.len() as u16,
+            reserved: 0,
+            old_dfd,
+            new_dfd,
+        };
+        let Event::FileRename(e) = file_rename(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        e
+    }
+
+    #[test]
+    fn an_absolute_rename_path_is_never_touched() {
+        let e = rename_with(u32::MAX, b"/tmp/a\0", AT_FDCWD, b"/tmp/b\0", 3);
+        assert_eq!(
+            (e.old_path.as_str(), e.new_path.as_str()),
+            ("/tmp/a", "/tmp/b")
+        );
+    }
+
+    #[test]
+    fn a_relative_path_whose_process_is_gone_stays_as_the_sensor_reported_it() {
+        // No such pid: nothing to resolve against, so no guess.
+        let e = rename_with(u32::MAX, b"f1\0", AT_FDCWD, b"f1.bak\0", AT_FDCWD);
+        assert_eq!((e.old_path.as_str(), e.new_path.as_str()), ("f1", "f1.bak"));
+    }
+
+    #[test]
+    fn a_negative_dirfd_other_than_the_cwd_is_not_resolved() {
+        assert_eq!(resolve_dirfd_path(std::process::id(), -1, b"x"), "x");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_relative_path_is_resolved_against_the_processs_cwd_for_at_fdcwd() {
+        let cwd = std::env::current_dir().unwrap();
+        let resolved = resolve_dirfd_path(std::process::id(), AT_FDCWD, b"f1.bak");
+        assert_eq!(resolved, format!("{}/f1.bak", cwd.display()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_relative_path_is_resolved_against_a_real_directory_fd() {
+        use std::os::fd::AsRawFd as _;
+        let dir = std::env::temp_dir().join(format!("normalize-dfd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = std::fs::File::open(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+
+        let resolved = resolve_dirfd_path(std::process::id(), handle.as_raw_fd(), b"usr/bin/x");
+
+        assert_eq!(resolved, format!("{}/usr/bin/x", canonical.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_dirfd_that_is_not_a_directory_is_not_resolved() {
+        use std::os::fd::AsRawFd as _;
+        let (reader, _writer) = std::io::pipe().unwrap();
+        // /proc/<pid>/fd/<n> reads as `pipe:[ino]`, which is no directory.
+        assert_eq!(
+            resolve_dirfd_path(std::process::id(), reader.as_raw_fd(), b"x"),
+            "x"
+        );
+    }
+
+    #[test]
+    fn a_deleted_directory_is_not_a_base() {
+        let base = std::path::Path::new("/tmp/gone (deleted)");
+        assert_eq!(join_resolved(base, "f"), None);
+        assert_eq!(join_resolved(std::path::Path::new("pipe:[1]"), "f"), None);
+        assert_eq!(
+            join_resolved(std::path::Path::new("/tmp/"), "f").as_deref(),
+            Some("/tmp/f")
+        );
+    }
+}
