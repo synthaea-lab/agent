@@ -297,6 +297,25 @@ fn can_use_ebpf() -> bool {
 /// `ShutdownPlan` (which joins them in that order), in the sequence `docs/lifecycle.md`
 /// ("Startup", Linux) describes.
 pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
+    // The fields bound as `_` are not ignored: `start_pipeline` reads them from `opts` below.
+    let super::RunOptions {
+        alerts,
+        events,
+        storage,
+        alert_details: _,
+        enable_kill,
+        enable_quarantine,
+        enable_tls_capture,
+        enable_readline_capture,
+        enable_dns_capture,
+        server: _,
+        ipc_endpoint: _,
+        content_dir: _,
+        log_sources,
+        deception: _,
+        detection: _,
+        config_path,
+    } = opts;
     // Kill-loudness (#71): must run before any other thread exists — the signal mask
     // set here is inherited by every thread spawned below, including `DetectionSink`'s
     // own worker threads.
@@ -304,18 +323,28 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
 
     let pipeline = super::common::start_pipeline(&opts, seeded_rule_state())?;
     let sink = Arc::clone(&pipeline.sink);
-    spawn_kill_loudness_watcher(&sink, opts.alerts, &opts.storage.state_dir)?;
+    spawn_kill_loudness_watcher(&sink, alerts, &storage.state_dir)?;
 
     // Select the primary sensor (eBPF or audit fallback) before creating heartbeats
     // so telemetry reports the correct sensor type.
     let (mut sensor, sensor_name, sensor_totals) =
-        select_sensor(opts.enable_dns_capture, &opts.storage.state_dir);
-    enable_linux_response(&sink, response_policy(&opts), opts.alerts);
+        select_sensor(enable_dns_capture, &storage.state_dir);
+    let response = policy::ResponsePolicy {
+        kill_enabled: enable_kill,
+        quarantine_enabled: enable_quarantine,
+        isolate_enabled: false,
+    };
+    enable_linux_response(&sink, response, alerts);
 
     let primary_heartbeat = SensorHeartbeat::new(sensor_name);
-    let supplementary = prepare_supplementary_sensors(sensor_name, &opts);
+    let captures = UprobesCaptures {
+        tls: enable_tls_capture,
+        readline: enable_readline_capture,
+        dns: enable_dns_capture,
+    };
+    let supplementary = prepare_supplementary_sensors(sensor_name, captures, log_sources);
     let silence_monitor = register_heartbeats(&primary_heartbeat, &supplementary);
-    spawn_background_monitors(&silence_monitor, &sink, &opts.storage.state_dir)?;
+    spawn_background_monitors(&silence_monitor, &sink, &storage.state_dir)?;
 
     let reorder_counters = pipeline::reorder::ReorderCounters::default();
     let health = super::common::health_collector(
@@ -330,7 +359,7 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
     if let Some(transport) = pipeline.transport {
         transport.register_shutdown(&mut shutdown);
     }
-    spawn_supplementary_sensors(&sink, supplementary, opts.alerts, &mut shutdown)?;
+    spawn_supplementary_sensors(&sink, supplementary, alerts, &mut shutdown)?;
 
     // Observation-only BPF-LSM coverage (issue #91/#313): best-effort, never
     // fails `cmd_run`. `_lsm_ebpf` must stay bound for the rest of this function
@@ -338,8 +367,7 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
     // both held until `sensor.run()`'s Ctrl-C return ends the process.
     let _lsm_ebpf = attach_lsm_hooks();
 
-    let protected =
-        pipeline::protected::protected_paths(opts.alerts, opts.events, opts.config_path);
+    let protected = pipeline::protected::protected_paths(alerts, events, config_path);
     let ordered = start_guarded_primary_chain(&sink, protected, reorder_counters)?;
     let result = run_guarded_primary_sensor(sensor.as_mut(), &ordered, primary_heartbeat);
     wind_down(&sink, shutdown, result)
@@ -371,16 +399,8 @@ fn spawn_kill_loudness_watcher(
     )
 }
 
-/// Automated response (#25): policy off by default (observe-only), opted into per flag.
-fn response_policy(opts: &super::RunOptions) -> policy::ResponsePolicy {
-    policy::ResponsePolicy {
-        kill_enabled: opts.enable_kill,
-        quarantine_enabled: opts.enable_quarantine,
-        isolate_enabled: false,
-    }
-}
-
-/// Hands `sink` the response `policy` and says on stderr when any response is on.
+/// Hands `sink` the response `policy` (#25: off by default, observe-only, opted into per
+/// flag) and says on stderr when any response is on.
 /// Quarantine lands next to alerts.ndjson, the same "derived, no separate flag"
 /// convention `tamper::progress::heartbeat_path_for` uses for #102.
 fn enable_linux_response(
@@ -412,14 +432,6 @@ struct UprobesCaptures {
 }
 
 impl UprobesCaptures {
-    fn from_options(opts: &super::RunOptions) -> Self {
-        Self {
-            tls: opts.enable_tls_capture,
-            readline: opts.enable_readline_capture,
-            dns: opts.enable_dns_capture,
-        }
-    }
-
     /// Whether the uprobes sensor runs at all: only when a capture is on.
     fn any_enabled(self) -> bool {
         self.tls || self.readline || self.dns
@@ -501,16 +513,17 @@ struct SupplementarySensors<'a> {
 /// ([`open_avc_reader`]) next to the primary sensor `sensor_name`.
 fn prepare_supplementary_sensors<'a>(
     sensor_name: &str,
-    opts: &super::RunOptions<'a>,
+    captures: UprobesCaptures,
+    log_sources: &'a [config::LogSourceConfig],
 ) -> SupplementarySensors<'a> {
     SupplementarySensors {
         netlink_heartbeat: SensorHeartbeat::new("linux-netlink"),
         journal_heartbeat: SensorHeartbeat::new("linux-journal"),
         uprobes_heartbeat: SensorHeartbeat::new("linux-uprobes"),
-        captures: UprobesCaptures::from_options(opts),
+        captures,
         avc: open_avc_reader(sensor_name),
         avc_heartbeat: SensorHeartbeat::new("linux-avc"),
-        log_sources: opts.log_sources,
+        log_sources,
     }
 }
 
