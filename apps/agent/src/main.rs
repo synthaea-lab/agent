@@ -67,7 +67,8 @@ fn cmd_apply_release(
 struct TlsArgs {
     /// Client mTLS certificate (PEM) to present to the control plane. Without `--server` it
     /// replaces `server.mtls_cert` from `agent.toml`; a server named with `--server` is
-    /// presented only the certificate given here, never the configured one.
+    /// presented only the certificate given here, never the configured one, and without one it
+    /// connects without mTLS (a dev server, or a server that authenticates another way).
     #[arg(long)]
     cert: Option<std::path::PathBuf>,
     /// Client mTLS private key (PEM), the one of `--cert`. Without `--server` it replaces
@@ -104,12 +105,12 @@ impl TlsArgs {
 
 /// `--allow-test-key`, for the subcommands that act on a signed manifest. The flag exists only
 /// in a `test-key` build, so a packaged agent cannot be told to trust the public test key.
+/// Each subcommand replaces the help with its own risk: what a forged manifest gets an
+/// attacker differs (weakened detection, replaced keys, code run as root), and the operator
+/// acknowledges that one.
 #[derive(clap::Args)]
 struct TestKeyArgs {
-    /// Acknowledge that this build verifies what it fetches against the public test key, so
-    /// anyone who can serve the control plane's routes can make the agent act on a manifest
-    /// they signed: weaken detection, replace the trusted keys, or get code run as root. Exists
-    /// only in a `test-key` build, for lab and development use.
+    /// Acknowledge that this build verifies manifests against the public test key.
     #[cfg(feature = "test-key")]
     #[arg(long)]
     allow_test_key: bool,
@@ -256,6 +257,11 @@ enum Command {
     /// `/api/content/artifact`, verifying its SHA-256, and writing it under
     /// `--content-dir`. Does not reload anything into a running
     /// `DetectionSink` — that's a follow-up, not this slice.
+    #[cfg_attr(feature = "test-key", command(mut_arg("allow_test_key", |arg| arg.help(
+        "Acknowledge that this build verifies content against the public test key, so anyone \
+         who can serve the content routes can weaken detection. Exists only in a `test-key` \
+         build, for lab and development use"
+    ))))]
     ApplyContentManifest {
         /// Control-plane base URL (e.g. `https://api.synthaea.example.com`).
         /// Left unset, the command uses `server.control_plane_url` and the
@@ -297,6 +303,11 @@ enum Command {
     /// progress. Linux only.
     #[command(mut_arg("cert", |cert| cert.requires("key")))]
     #[command(mut_arg("key", |key| key.requires("cert")))]
+    #[cfg_attr(feature = "test-key", command(mut_arg("allow_test_key", |arg| arg.help(
+        "Acknowledge that this build verifies releases against the public test key, so anyone \
+         who can serve the release routes can get code run as root. Exists only in a \
+         `test-key` build; for lab and development use only"
+    ))))]
     ApplyRelease {
         /// Control-plane base URL, e.g. `https://edr.example.com`.
         #[arg(long)]
@@ -315,6 +326,11 @@ enum Command {
     /// it under `storage.state_dir`: from then on `apply-release`, `apply-content-manifest` and
     /// the integrity check verify against the rotated keys. Nothing is recorded unless
     /// every check passes.
+    #[cfg_attr(feature = "test-key", command(mut_arg("allow_test_key", |arg| arg.help(
+        "Acknowledge that this build verifies rotations against the public test `recovery` \
+         key, so anyone who can serve the rotation route could replace the keys releases are \
+         verified against. Exists only in a `test-key` build, for lab and development use"
+    ))))]
     ApplyKeyRotation {
         /// A rotation manifest file, instead of asking the control plane (offline and lab
         /// installs).
