@@ -491,6 +491,20 @@ fn argv_url_arguments_are_redacted_without_retokenizing_them() {
 }
 
 #[test]
+fn a_secret_named_curl_data_option_stays_redacted_in_argv() {
+    // Found 2026-11-29 while the crate was refactored: the curl form step rewrote the argument
+    // from its original text, after the secret-named option rule had redacted it, and put the
+    // secret back. The one-string path never had this.
+    let mut argv = vec!["curl".into(), "--data-password=x".into(), "h".into()];
+    redact_argv("curl", &mut argv);
+    assert_eq!(argv[1], "--data-password=REDACTED");
+    assert_eq!(
+        redact_command_line("curl", "curl --data-password=x h"),
+        "curl --data-password=REDACTED h"
+    );
+}
+
+#[test]
 fn a_bare_curl_data_flag_redacts_the_next_argv_element() {
     // #843 CI (SherlockOmss, 2026-10-21): a bare `--data`/`--data-raw`/
     // `--data-binary`/`--data-urlencode` with the value as the *next* argv

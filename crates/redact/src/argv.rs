@@ -148,9 +148,15 @@ impl ArgvScan<'_> {
         }
     }
 
-    /// Writes the redacted form body found at byte `body_start` of the argument as given.
+    /// Redacts the form body from byte `body_start` of the argument as it now stands, not as it
+    /// was given: an earlier step may already have redacted the value (a secret-named option
+    /// such as `--data-password=x`), and the body as given would write the secret back.
     fn redact_form_from(&mut self, index: usize, body_start: usize, given: &str) {
-        let body = redact_form_data(&given[body_start..]);
+        let current = self.argv[index]
+            .get(body_start..)
+            .unwrap_or(&given[body_start..])
+            .to_owned();
+        let body = redact_form_data(&current);
         self.argv[index].replace_range(body_start.., &body);
     }
 

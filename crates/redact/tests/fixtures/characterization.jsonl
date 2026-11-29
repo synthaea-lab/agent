@@ -4485,9 +4485,9 @@
 {"image":"curl","line":"curl -d u:S3cret h"}
 {"image":"curl","line":"curl -d 'u:two words' h"}
 {"image":"curl","line":"curl -d --next"}
-{"command_line":"curl -d=uREDACTED","image":"curl","line":"curl -d=u:S3cret","posix":"curl -d=uREDACTED","powershell":"curl -d=uREDACTED"}
-{"command_line":"curl -d='uREDACTED'","image":"curl","line":"curl -d='u:S3'","posix":"curl -d='uREDACTED'","powershell":"curl -d='uREDACTED'"}
-{"command_line":"curl -duREDACTED","image":"curl","line":"curl -du:S3cret","posix":"curl -duREDACTED","powershell":"curl -duREDACTED"}
+{"command_line":"curl -d=uREDACTED","image":"curl","line":"curl -d=u:S3cret","posix":"curl -d=uREDACTED","powershell":"curl -d=uREDACTED","redacted_argv":["curl","-d=uREDACTED"]}
+{"command_line":"curl -d='uREDACTED'","image":"curl","line":"curl -d='u:S3'","posix":"curl -d='uREDACTED'","powershell":"curl -d='uREDACTED'","redacted_argv":["curl","-d='uREDACTED"]}
+{"command_line":"curl -duREDACTED","image":"curl","line":"curl -du:S3cret","posix":"curl -duREDACTED","powershell":"curl -duREDACTED","redacted_argv":["curl","-duREDACTED"]}
 {"image":"curl","line":"curl /pass"}
 {"image":"curl","line":"curl /pass S3cret h"}
 {"image":"curl","line":"curl /pass u:S3cret h"}
@@ -13605,8 +13605,8 @@
 {"image":"wget","line":"wget -d token=t h"}
 {"image":"curl","line":"curl -d user=u&pass= h"}
 {"argv":["curl","-d","user=u&pass=","h"],"image":"curl","line":"curl -d user=u&pass= h"}
-{"command_line":"curl -duREDACTED h","image":"curl","line":"curl -duser=u&pass= h","posix":"curl -duREDACTED&pass= h","powershell":"curl -duREDACTED h"}
-{"argv":["curl","-duser=u&pass=","h"],"command_line":"curl -duREDACTED h","image":"curl","line":"curl -duser=u&pass= h","posix":"curl -duREDACTED&pass= h","powershell":"curl -duREDACTED h"}
+{"command_line":"curl -duREDACTED h","image":"curl","line":"curl -duser=u&pass= h","posix":"curl -duREDACTED&pass= h","powershell":"curl -duREDACTED h","redacted_argv":["curl","-duREDACTED","h"]}
+{"argv":["curl","-duser=u&pass=","h"],"command_line":"curl -duREDACTED h","image":"curl","line":"curl -duser=u&pass= h","posix":"curl -duREDACTED&pass= h","powershell":"curl -duREDACTED h","redacted_argv":["curl","-duREDACTED","h"]}
 {"image":"curl","line":"curl --data=user=u&pass= h"}
 {"argv":["curl","--data=user=u&pass=","h"],"image":"curl","line":"curl --data=user=u&pass= h"}
 {"image":"curl","line":"curl --data-raw user=u&pass= h"}
