@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 policy = { path = "../policy" }
 schema = { path = "../schema" }
+event-window = { path = "../event-window" }
 store = { path = "../store" }
 tracing = { workspace = true }
 

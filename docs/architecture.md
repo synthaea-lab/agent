@@ -49,7 +49,7 @@ All crates live under `crates/`. Platform sensors live under `crates/sensors/<pl
 | Leaf | `store`, `transport`, `sinks`, `ipc`, `response`, `updater`, `config`, `tamper`, `redact`, `inventory` | Self-contained services. `store` holds bounded maps and the on-disk spool. `transport` holds the mTLS client and upload loops. `sinks` holds the JSONL writers. `ipc` holds the local control-channel protocol. `response` holds the kill/quarantine/escalate decisions. `updater` handles manifest verification and the release layout. `tamper` handles heartbeats, the silence monitor and integrity checks. `redact` holds pure redaction functions. |
 | Utility | `file-hash`, `workers` | Code several tiers need and may not take from each other: file hashing, and the worker-thread policies (named spawn, poisoned-lock recovery, bounded shutdown). |
 | Test support | `siblings` | Dev-only helper. Any crate may use it as a dev-dependency, never as a normal one. |
-| Binaries | `agent`, `watchdog`, `cli`, `release-tool` | Composition points. Only binaries may depend on anything. |
+| Binaries | `agent`, `watchdog`, `cli`, `release-tool` | Composition points. `agent`, `cli` and `release-tool` may depend on anything; `watchdog` on the base, leaf and utility tiers only, so it stays small enough to survive what kills the agent. |
 
 Some crates are excluded from the default build because they need a special toolchain or target. `sensor-linux-ebpf` targets `bpfel-unknown-none` and is built by `sensor-linux`'s build script. The Windows and macOS sensor crates compile to stubs on other targets, so `cargo check` works anywhere. The `fuzz` crate is excluded from the workspace entirely. See the comments in the root [`Cargo.toml`](../Cargo.toml).
 

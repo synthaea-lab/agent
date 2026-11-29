@@ -54,7 +54,9 @@ and build-machine toolchain scripts live here under `packaging/toolchain/`.
 - Composition crates (`delivery`, then `pipeline`) join crates that may not know each other: they
   may depend on the base, detection, leaf and utility tiers and on the composition crates listed
   before them, never on a sensor crate, and only binaries depend on them.
-- Only the binaries (`apps/agent/`, `apps/watchdog/`, `apps/cli/`, and the offline `tools/release/`) may depend on everything.
+- Only the binaries (`apps/agent/`, `apps/cli/`, and the offline `tools/release/`) may depend on everything.
+  The watchdog (`apps/watchdog/`) restarts the agent and must survive what kills it, so it may depend
+  on the base, leaf and utility tiers only: never a sensor, a detection engine or a composition crate.
 
 New crate? Add it to the rules in `tools/check-deps.py` in the same change.
 
