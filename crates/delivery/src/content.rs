@@ -35,6 +35,8 @@ use updater::{
     hash::hash_bytes,
 };
 
+use crate::control_plane::ControlPlaneEndpoint;
+
 /// Hard ceiling on a single content artifact's declared `size` (PR #520
 /// review): `get_bytes` already bounds the *response* to the manifest's
 /// declared size, but a manifest whose signed `size` field is itself huge
@@ -188,16 +190,13 @@ pub(crate) fn plan_with_key(
 /// crash — see the caller's own message mapping, `commands::content` on the
 /// CLI side).
 pub fn cmd_check_content_manifest(
-    server: &str,
+    endpoint: &ControlPlaneEndpoint,
     ring: &str,
-    cert: Option<&Path>,
-    key: Option<&Path>,
-    ca_cert: Option<&Path>,
     state_dir: &Path,
     state_path: &Path,
 ) -> anyhow::Result<()> {
     let keys = updater::trust_state::keys_in_force(state_dir)?;
-    let client = build_client(server, cert, key, ca_cert)?;
+    let client = endpoint.client()?;
     let url = client.config().content_manifest_url(ring);
     let manifest: ContentManifest = client.get_json(&url)?;
 
@@ -248,30 +247,6 @@ fn describe_unchanged_offer(ring: &str, offered: u64, current: u64) -> String {
     } else {
         format!("ring {ring}: up to date (release {current}, server offers {offered})")
     }
-}
-
-/// Builds a [`transport::TransportClient`] for `server`, with mTLS if both
-/// `cert` and `key` are given, and trusting only `ca_cert`'s roots when it is
-/// (a control plane on a private CA, #658) — shared by [`cmd_check_content_manifest`] and
-/// [`cmd_apply_content_manifest`].
-///
-/// # Errors
-///
-/// Returns an error if mTLS certificates are configured but cannot be loaded.
-pub fn build_client(
-    server: &str,
-    cert: Option<&Path>,
-    key: Option<&Path>,
-    ca_cert: Option<&Path>,
-) -> anyhow::Result<transport::TransportClient> {
-    let mut config = crate::upload::transport_config_for(server);
-    if let (Some(cert), Some(key)) = (cert, key) {
-        config = config.with_client_cert(PathBuf::from(cert), PathBuf::from(key));
-    }
-    if let Some(ca_cert) = ca_cert {
-        config = config.with_ca_cert(PathBuf::from(ca_cert));
-    }
-    Ok(transport::TransportClient::new(config)?)
 }
 
 /// Resolves `entry_path` (already checked safe by
@@ -596,62 +571,6 @@ pub fn resolve_content_paths(
     Ok((content_dir, state_path))
 }
 
-/// Where and how to reach the control plane, after `--server`/`--cert`/`--key`
-/// have been reconciled with `agent.toml` ([`resolve_endpoint`]).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Endpoint {
-    /// The control plane's base URL.
-    pub server: String,
-    /// The client certificate presented for mTLS (PEM), if any.
-    pub cert: Option<PathBuf>,
-    /// The private key of `cert` (PEM).
-    pub key: Option<PathBuf>,
-    /// PEM bundle of the only CA(s) trusted for the server's certificate.
-    pub ca_cert: Option<PathBuf>,
-}
-
-/// Picks the control plane for `apply-content-manifest`. `--server` omitted
-/// means "this install's own control plane": the configured URL with the
-/// configured mTLS pair (an explicit `--cert`/`--key` still wins). `--server`
-/// given means exactly that server, with mTLS only if the flags say so — the
-/// config's client certificate is never presented to a server the operator
-/// named by hand.
-#[must_use]
-pub fn resolve_endpoint(
-    server: Option<String>,
-    cert: Option<PathBuf>,
-    key: Option<PathBuf>,
-    ca_cert: Option<PathBuf>,
-    configured: &config::ServerConfig,
-) -> Endpoint {
-    match server {
-        Some(server) => Endpoint {
-            server,
-            cert,
-            key,
-            ca_cert,
-        },
-        None => Endpoint {
-            ca_cert,
-            server: configured.control_plane_url.clone(),
-            cert: Some(cert.unwrap_or_else(|| configured.mtls_cert.clone())),
-            key: Some(key.unwrap_or_else(|| configured.mtls_key.clone())),
-        },
-    }
-}
-
-/// The CA bundle to trust for the control plane: `--ca-cert`, else `server.ca_cert`
-/// from `agent.toml`, else none (the built-in roots). A CA is a trust anchor and not a
-/// credential, so unlike the client certificate it applies to a server named by hand
-/// too; it can only make verification stricter.
-#[must_use]
-pub fn resolve_ca_cert(
-    flag: Option<PathBuf>,
-    configured: &config::ServerConfig,
-) -> Option<PathBuf> {
-    flag.or_else(|| configured.ca_cert.clone())
-}
-
 /// Picks the ring for `apply-content-manifest`: `--ring`, else
 /// `updates.ring`. There is no default ring — an agent that lands in `prod`
 /// by omission would bypass the canary rollout.
@@ -722,7 +641,7 @@ fn halted_message(ring: &str, reason: &str) -> String {
 /// returns [`ApplyOutcome::RingHalted`], leaving the state file and the
 /// content directory as they were (#667).
 pub fn cmd_apply_content_manifest(
-    endpoint: &Endpoint,
+    endpoint: &ControlPlaneEndpoint,
     ring: &str,
     content_dir: &Path,
     state_dir: &Path,
@@ -749,7 +668,7 @@ pub fn cmd_apply_content_manifest(
 }
 
 fn apply_content_manifest(
-    endpoint: &Endpoint,
+    endpoint: &ControlPlaneEndpoint,
     ring: &str,
     content_dir: &Path,
     state_dir: &Path,
@@ -757,12 +676,7 @@ fn apply_content_manifest(
     ipc_endpoint: &str,
 ) -> anyhow::Result<ApplyOutcome> {
     let keys = updater::trust_state::keys_in_force(state_dir)?;
-    let client = build_client(
-        &endpoint.server,
-        endpoint.cert.as_deref(),
-        endpoint.key.as_deref(),
-        endpoint.ca_cert.as_deref(),
-    )?;
+    let client = endpoint.client()?;
     let url = client.config().content_manifest_url(ring);
     let manifest: ContentManifest = client.get_json(&url)?;
 
@@ -867,102 +781,6 @@ fn notify_running_agent(ipc_endpoint: &str) -> Result<ipc::ReloadContentResponse
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn configured_server() -> config::ServerConfig {
-        config::ServerConfig {
-            control_plane_url: "https://cp.example".to_string(),
-            mtls_cert: PathBuf::from("/etc/synthaea/certs/client.crt"),
-            mtls_key: PathBuf::from("/etc/synthaea/certs/client.key"),
-            mtls_passphrase: config::SecretRef::EnvVar("SYNTHAEA_MTLS_PASSPHRASE".to_string()),
-            ca_cert: None,
-            offline_fallback: true,
-        }
-    }
-
-    fn ca(path: &str) -> Option<PathBuf> {
-        Some(PathBuf::from(path))
-    }
-
-    #[test]
-    fn resolve_ca_cert_takes_the_flag_the_config_or_both_with_the_flag_winning() {
-        let mut server = configured_server();
-        // Neither: the built-in roots.
-        assert_eq!(resolve_ca_cert(None, &server), None);
-        // Flag only.
-        assert_eq!(
-            resolve_ca_cert(ca("/pki/ca.pem"), &server),
-            ca("/pki/ca.pem")
-        );
-        // Config only.
-        server.ca_cert = ca("/etc/synthaea/certs/ca.pem");
-        assert_eq!(
-            resolve_ca_cert(None, &server),
-            ca("/etc/synthaea/certs/ca.pem")
-        );
-        // Both: the flag wins.
-        assert_eq!(
-            resolve_ca_cert(ca("/pki/ca.pem"), &server),
-            ca("/pki/ca.pem")
-        );
-    }
-
-    #[test]
-    fn a_ca_bundle_is_kept_for_the_configured_and_for_an_explicit_server() {
-        let configured = resolve_endpoint(None, None, None, ca("/x/ca.pem"), &configured_server());
-        let explicit = resolve_endpoint(
-            Some("https://lab.example".to_string()),
-            None,
-            None,
-            ca("/x/ca.pem"),
-            &configured_server(),
-        );
-        assert_eq!(configured.ca_cert, ca("/x/ca.pem"));
-        assert_eq!(explicit.ca_cert, ca("/x/ca.pem"));
-    }
-
-    #[test]
-    fn omitting_server_uses_the_configured_control_plane_and_mtls_pair() {
-        let endpoint = resolve_endpoint(None, None, None, None, &configured_server());
-        assert_eq!(endpoint.server, "https://cp.example");
-        assert_eq!(
-            endpoint.cert.as_deref(),
-            Some(Path::new("/etc/synthaea/certs/client.crt"))
-        );
-        assert_eq!(
-            endpoint.key.as_deref(),
-            Some(Path::new("/etc/synthaea/certs/client.key"))
-        );
-    }
-
-    #[test]
-    fn an_explicit_server_never_borrows_the_configured_client_certificate() {
-        let endpoint = resolve_endpoint(
-            Some("http://127.0.0.1:3000".to_string()),
-            None,
-            None,
-            None,
-            &configured_server(),
-        );
-        assert_eq!(endpoint.server, "http://127.0.0.1:3000");
-        assert_eq!(endpoint.cert, None);
-        assert_eq!(endpoint.key, None);
-    }
-
-    #[test]
-    fn an_explicit_cert_overrides_the_configured_one_but_keeps_the_configured_key() {
-        let endpoint = resolve_endpoint(
-            None,
-            Some(PathBuf::from("/tmp/other.crt")),
-            None,
-            None,
-            &configured_server(),
-        );
-        assert_eq!(endpoint.cert.as_deref(), Some(Path::new("/tmp/other.crt")));
-        assert_eq!(
-            endpoint.key.as_deref(),
-            Some(Path::new("/etc/synthaea/certs/client.key"))
-        );
-    }
 
     #[test]
     fn the_ring_flag_wins_over_the_configured_ring() {
@@ -1273,12 +1091,11 @@ mod tests {
     }
 
     /// An endpoint with no client certificate and no pinned CA, for a plain-http test server.
-    fn endpoint_at(url: &str) -> Endpoint {
-        Endpoint {
-            server: url.to_string(),
-            cert: None,
-            key: None,
+    fn endpoint_at(url: &str) -> ControlPlaneEndpoint {
+        ControlPlaneEndpoint {
+            url: url.to_string(),
             ca_cert: None,
+            client_cert: None,
         }
     }
 

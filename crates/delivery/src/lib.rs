@@ -5,8 +5,10 @@
 //! manifests (`updater`) to the same transport, as do [`rotation`] for key rotations and
 //! `release` for the binary self-update (Linux only). [`trust`] is the refusal all three
 //! share: no manifest is acted on when the build can verify it only against the test key.
+//! [`control_plane`] is where all of them connect to, resolved once per command.
 
 pub mod content;
+pub mod control_plane;
 // `apply-release` drives `updater::layout`, which exists on Linux only.
 #[cfg(target_os = "linux")]
 pub mod release;

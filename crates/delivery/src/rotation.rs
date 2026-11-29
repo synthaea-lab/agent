@@ -27,7 +27,7 @@ pub enum Source<'a> {
     /// A file, for an offline or lab install.
     File(&'a Path),
     /// The control plane.
-    Server(&'a crate::content::Endpoint),
+    Server(&'a crate::control_plane::ControlPlaneEndpoint),
 }
 
 /// What [`apply`] did.
@@ -101,12 +101,7 @@ fn fetch(source: &Source<'_>) -> anyhow::Result<Option<KeyRotationManifest>> {
             ))
         }
         Source::Server(endpoint) => {
-            let client = crate::content::build_client(
-                &endpoint.server,
-                endpoint.cert.as_deref(),
-                endpoint.key.as_deref(),
-                endpoint.ca_cert.as_deref(),
-            )?;
+            let client = endpoint.client()?;
             match client.get_json(&client.config().key_rotation_url()) {
                 Ok(rotation) => Ok(Some(rotation)),
                 Err(transport::TransportError::ServerError { status: 404, .. }) => Ok(None),

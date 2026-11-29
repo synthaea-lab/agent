@@ -44,20 +44,89 @@ mod memscan;
 use clap::{Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use delivery::release::cmd_apply_release;
-use delivery::{content, rotation, trust, upload};
+use delivery::{
+    content,
+    control_plane::{ControlPlaneEndpoint, ControlPlaneOverrides},
+    rotation, trust, upload,
+};
 
 /// `apply-release` on an OS where the agent has no self-update yet.
 #[cfg(not(target_os = "linux"))]
 fn cmd_apply_release(
-    _server: &str,
-    _cert: Option<&std::path::Path>,
-    _key: Option<&std::path::Path>,
-    _ca_cert: Option<&std::path::Path>,
+    _endpoint: &ControlPlaneEndpoint,
     _base_dir: &std::path::Path,
     _restart: bool,
     _allow_test_key: bool,
 ) -> anyhow::Result<()> {
     anyhow::bail!("binary self-update is Linux-only")
+}
+
+/// The TLS flags of every subcommand that talks to the control plane. `--server` is not one
+/// of them: whether it is required, and what leaving it out means, differs per subcommand.
+#[derive(clap::Args)]
+struct TlsArgs {
+    /// Client mTLS certificate (PEM) to present to the control plane. Without `--server` it
+    /// replaces `server.mtls_cert` from `agent.toml`; a server named with `--server` is
+    /// presented only the certificate given here, never the configured one.
+    #[arg(long)]
+    cert: Option<std::path::PathBuf>,
+    /// Client mTLS private key (PEM), the one of `--cert`. Without `--server` it replaces
+    /// `server.mtls_key` from `agent.toml`.
+    #[arg(long)]
+    key: Option<std::path::PathBuf>,
+    /// PEM bundle of the only CA(s) trusted for the control plane's certificate, for one on a
+    /// private CA. Left unset, `server.ca_cert` from `agent.toml`; with neither, the built-in
+    /// public roots.
+    #[arg(long)]
+    ca_cert: Option<std::path::PathBuf>,
+}
+
+impl TlsArgs {
+    /// The control plane at `server` (this install's own when `None`), reached with these
+    /// flags and what `configured` fills in.
+    fn resolve(
+        self,
+        server: Option<String>,
+        configured: &config::ServerConfig,
+    ) -> ControlPlaneEndpoint {
+        let Self { cert, key, ca_cert } = self;
+        ControlPlaneEndpoint::resolve(
+            ControlPlaneOverrides {
+                server,
+                cert,
+                key,
+                ca_cert,
+            },
+            configured,
+        )
+    }
+}
+
+/// `--allow-test-key`, for the subcommands that act on a signed manifest. The flag exists only
+/// in a `test-key` build, so a packaged agent cannot be told to trust the public test key.
+#[derive(clap::Args)]
+struct TestKeyArgs {
+    /// Acknowledge that this build verifies what it fetches against the public test key, so
+    /// anyone who can serve the control plane's routes can make the agent act on a manifest
+    /// they signed: weaken detection, replace the trusted keys, or get code run as root. Exists
+    /// only in a `test-key` build, for lab and development use.
+    #[cfg(feature = "test-key")]
+    #[arg(long)]
+    allow_test_key: bool,
+}
+
+impl TestKeyArgs {
+    /// Whether the public test key was acknowledged.
+    #[cfg(feature = "test-key")]
+    fn acknowledged(&self) -> bool {
+        self.allow_test_key
+    }
+
+    /// Never: a build without the flag has nothing to acknowledge.
+    #[cfg(not(feature = "test-key"))]
+    fn acknowledged(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Parser)]
@@ -80,6 +149,10 @@ enum Command {
     /// (no event capture and no persistent effect).
     Status,
     /// Loads the collectors and runs detection until Ctrl-C.
+    // `run` and `apply-release` refuse half a client certificate when parsing; the content and
+    // rotation subcommands take one and pair it with the configured other half.
+    #[command(mut_arg("cert", |cert| cert.requires("key")))]
+    #[command(mut_arg("key", |key| key.requires("cert")))]
     Run {
         /// JSON-Lines file alerts are appended to.
         #[arg(long, default_value = "alerts.ndjson")]
@@ -131,18 +204,8 @@ enum Command {
         /// its control plane from `agent.toml`.
         #[arg(long)]
         standalone: bool,
-        /// Client mTLS certificate (PEM) to present to the control plane, overriding the
-        /// configured one.
-        #[arg(long, requires = "key")]
-        cert: Option<std::path::PathBuf>,
-        /// Client mTLS private key (PEM). Required alongside `--cert`.
-        #[arg(long, requires = "cert")]
-        key: Option<std::path::PathBuf>,
-        /// PEM bundle of the only CA(s) trusted for the control plane's certificate, for
-        /// one on a private CA. Left unset, `server.ca_cert` from
-        /// `agent.toml`; with neither, the built-in public roots.
-        #[arg(long)]
-        ca_cert: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        tls: TlsArgs,
         /// Where downloaded content lives (issue #30) — the detection sink
         /// loads Sigma/YARA rules from `<content-dir>/rules/{sigma,yara}`.
         /// Defaults to `<storage.state_dir>/content`, exactly like
@@ -179,18 +242,8 @@ enum Command {
         /// Canary ring this agent is assigned to (`canary_0`/`canary_1`/`canary_2`/`prod`).
         #[arg(long)]
         ring: String,
-        /// Path to the client mTLS certificate (PEM). Omit to fetch without
-        /// mTLS (a dev server, or a server that authenticates another way).
-        #[arg(long)]
-        cert: Option<std::path::PathBuf>,
-        /// Path to the client mTLS private key (PEM). Required alongside `--cert`.
-        #[arg(long)]
-        key: Option<std::path::PathBuf>,
-        /// PEM bundle of the CA(s) that signed the server's certificate, for a
-        /// control plane on a private CA. When given, only these roots are
-        /// trusted (the public roots are not).
-        #[arg(long)]
-        ca_cert: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        tls: TlsArgs,
         /// Where this agent's own record of already-applied content lives.
         /// Missing means a fresh install — every manifest entry is reported
         /// as needing a fetch.
@@ -216,17 +269,8 @@ enum Command {
         /// command refuses rather than guess a ring.
         #[arg(long)]
         ring: Option<String>,
-        /// Path to the client mTLS certificate (PEM), overriding the config's.
-        #[arg(long)]
-        cert: Option<std::path::PathBuf>,
-        /// Path to the client mTLS private key (PEM). Required alongside `--cert`.
-        #[arg(long)]
-        key: Option<std::path::PathBuf>,
-        /// PEM bundle of the CA(s) that signed the server's certificate, for a
-        /// control plane on a private CA. When given, only these roots are
-        /// trusted (the public roots are not).
-        #[arg(long)]
-        ca_cert: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        tls: TlsArgs,
         /// Where downloaded content is written, mirroring each entry's
         /// manifest `path` underneath it (e.g. `rules/beacon.sigma`). Left
         /// unset, defaults to `content` under `storage.state_dir`. Given
@@ -243,44 +287,28 @@ enum Command {
         /// resolve under `storage.state_dir` or this agent refuses to run.
         #[arg(long)]
         state: Option<std::path::PathBuf>,
-        /// Acknowledge that this build verifies content against the public test key,
-        /// so anyone who can serve the content routes can weaken detection.
-        /// Exists only in a `test-key` build, for lab and development use.
-        #[cfg(feature = "test-key")]
-        #[arg(long)]
-        allow_test_key: bool,
+        #[command(flatten)]
+        test_key: TestKeyArgs,
     },
     /// Fetches the signed binary release the server offers, verifies it, stages it
     /// under `<state_dir>/versions/vN`, repoints `current` at it, and restarts the
     /// service onto it (issue #30). The new release starts on
     /// probation: the watchdog rolls it back and bans it if the agent never shows
     /// progress. Linux only.
+    #[command(mut_arg("cert", |cert| cert.requires("key")))]
+    #[command(mut_arg("key", |key| key.requires("cert")))]
     ApplyRelease {
         /// Control-plane base URL, e.g. `https://edr.example.com`.
         #[arg(long)]
         server: String,
-        /// PEM client certificate for mTLS.
-        #[arg(long, requires = "key")]
-        cert: Option<std::path::PathBuf>,
-        /// PEM client private key for mTLS.
-        #[arg(long, requires = "cert")]
-        key: Option<std::path::PathBuf>,
-        /// PEM bundle of the CA(s) that signed the server's certificate, for a
-        /// control plane on a private CA. When given, only these roots are
-        /// trusted (the public roots are not).
-        #[arg(long)]
-        ca_cert: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        tls: TlsArgs,
         /// Stage and promote only; do not restart the service. The release runs
         /// at the next service start.
         #[arg(long)]
         no_restart: bool,
-        /// Acknowledge that this build verifies releases against the public test
-        /// key, so anyone who can serve the release routes can get code run as
-        /// root. Exists only in a `test-key` build; for lab and
-        /// development use only.
-        #[cfg(feature = "test-key")]
-        #[arg(long)]
-        allow_test_key: bool,
+        #[command(flatten)]
+        test_key: TestKeyArgs,
     },
     /// Fetches the key rotation the control plane offers (or reads one with `--file`), verifies
     /// it against the embedded `recovery` key and the keys this install trusts now, and records
@@ -296,23 +324,10 @@ enum Command {
         /// `server.control_plane_url` and the `server.mtls_cert`/`mtls_key` pair from `agent.toml`.
         #[arg(long)]
         server: Option<String>,
-        /// Path to the client mTLS certificate (PEM), overriding the config's.
-        #[arg(long)]
-        cert: Option<std::path::PathBuf>,
-        /// Path to the client mTLS private key (PEM). Required alongside `--cert`.
-        #[arg(long)]
-        key: Option<std::path::PathBuf>,
-        /// PEM bundle of the CA(s) that signed the server's certificate, for a control plane on
-        /// a private CA.
-        #[arg(long)]
-        ca_cert: Option<std::path::PathBuf>,
-        /// Acknowledge that this build verifies rotations against the public test `recovery`
-        /// key, so anyone who can serve the rotation route could replace the keys releases are
-        /// verified against. Exists only in a `test-key` build, for lab and
-        /// development use.
-        #[cfg(feature = "test-key")]
-        #[arg(long)]
-        allow_test_key: bool,
+        #[command(flatten)]
+        tls: TlsArgs,
+        #[command(flatten)]
+        test_key: TestKeyArgs,
     },
     /// Replays a recorded `events.jsonl` through the detection pipeline offline and
     /// writes one case per entity: the fused verdict, with its techniques, engines and
@@ -425,13 +440,10 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
             enable_dns_capture,
             server,
             standalone,
-            cert,
-            key,
-            ca_cert,
+            tls,
             content_dir,
         } => {
-            let target =
-                upload::resolve_run_target(server, standalone, cert, key, ca_cert, &cfg.server);
+            let endpoint = (!standalone).then(|| tls.resolve(server, &cfg.server));
             let content_dir =
                 content_dir.unwrap_or_else(|| content::default_content_dir(&cfg.storage.state_dir));
             commands::cmd_run(commands::RunOptions {
@@ -444,7 +456,10 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
                 enable_tls_capture,
                 enable_readline_capture,
                 enable_dns_capture,
-                server: target.as_ref().map(upload::RunTarget::control_plane),
+                server: endpoint.as_ref().map(|endpoint| upload::ControlPlane {
+                    endpoint,
+                    offline_fallback: cfg.server.offline_fallback,
+                }),
                 ipc_endpoint: &cfg.ipc.endpoint,
                 log_sources: &cfg.logs.sources,
                 deception: &cfg.deception,
@@ -458,44 +473,28 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
         Command::CheckContentManifest {
             server,
             ring,
-            cert,
-            key,
-            ca_cert,
+            tls,
             state,
         } => content::cmd_check_content_manifest(
-            &server,
+            &tls.resolve(Some(server), &cfg.server),
             &ring,
-            cert.as_deref(),
-            key.as_deref(),
-            content::resolve_ca_cert(ca_cert, &cfg.server).as_deref(),
             &cfg.storage.state_dir,
             &state,
         ),
         Command::ApplyContentManifest {
             server,
             ring,
-            cert,
-            key,
-            ca_cert,
+            tls,
             content_dir,
             state,
-            #[cfg(feature = "test-key")]
-            allow_test_key,
+            test_key,
         } => {
-            #[cfg(not(feature = "test-key"))]
-            let allow_test_key = false;
             // Before any path, config or network work, as for `apply-release`.
-            trust::ensure_content_key_trusted(&cfg.storage.state_dir, allow_test_key)?;
+            trust::ensure_content_key_trusted(&cfg.storage.state_dir, test_key.acknowledged())?;
             let (content_dir, state) =
                 content::resolve_content_paths(&cfg.storage.state_dir, content_dir, state)?;
             let ring = content::resolve_ring(ring, &cfg.updates)?;
-            let endpoint = content::resolve_endpoint(
-                server,
-                cert,
-                key,
-                content::resolve_ca_cert(ca_cert, &cfg.server),
-                &cfg.server,
-            );
+            let endpoint = tls.resolve(server, &cfg.server);
             let outcome = content::cmd_apply_content_manifest(
                 &endpoint,
                 &ring,
@@ -512,27 +511,20 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
         Command::ApplyKeyRotation {
             file,
             server,
-            cert,
-            key,
-            ca_cert,
-            #[cfg(feature = "test-key")]
-            allow_test_key,
+            tls,
+            test_key,
         } => {
-            #[cfg(not(feature = "test-key"))]
-            let allow_test_key = false;
-            let endpoint = content::resolve_endpoint(
-                server,
-                cert,
-                key,
-                content::resolve_ca_cert(ca_cert, &cfg.server),
-                &cfg.server,
-            );
+            let endpoint = tls.resolve(server, &cfg.server);
             let source = match &file {
                 Some(path) => rotation::Source::File(path),
                 None => rotation::Source::Server(&endpoint),
             };
-            rotation::cmd_apply_key_rotation(&source, &cfg.storage.state_dir, allow_test_key)
-                .map(|_| ())
+            rotation::cmd_apply_key_rotation(
+                &source,
+                &cfg.storage.state_dir,
+                test_key.acknowledged(),
+            )
+            .map(|_| ())
         }
         Command::Replay {
             events,
@@ -562,26 +554,14 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
         },
         Command::ApplyRelease {
             server,
-            cert,
-            key,
-            ca_cert,
+            tls,
             no_restart,
-            #[cfg(feature = "test-key")]
-            allow_test_key,
+            test_key,
         } => cmd_apply_release(
-            &server,
-            cert.as_deref(),
-            key.as_deref(),
-            content::resolve_ca_cert(ca_cert, &cfg.server).as_deref(),
+            &tls.resolve(Some(server), &cfg.server),
             &cfg.storage.state_dir,
             !no_restart,
-            {
-                #[cfg(feature = "test-key")]
-                let acknowledged = allow_test_key;
-                #[cfg(not(feature = "test-key"))]
-                let acknowledged = false;
-                acknowledged
-            },
+            test_key.acknowledged(),
         ),
     };
     result?;
@@ -604,5 +584,166 @@ mod exit_code_tests {
     fn a_halted_content_ring_returns_exit_status_75() {
         assert_eq!(apply_exit_status(content::ApplyOutcome::RingHalted), 75);
         assert_eq!(apply_exit_status(content::ApplyOutcome::Done), 0);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("agent").chain(args.iter().copied()))
+    }
+
+    fn rejection(args: &[&str]) -> ErrorKind {
+        match parse(args) {
+            Ok(_) => panic!("{args:?} parsed"),
+            Err(error) => error.kind(),
+        }
+    }
+
+    const ENDPOINT_FLAGS: [&str; 8] = [
+        "--server",
+        "https://cp.example",
+        "--cert",
+        "/pki/c.crt",
+        "--key",
+        "/pki/c.key",
+        "--ca-cert",
+        "/pki/ca.pem",
+    ];
+
+    fn with_endpoint_flags<'a>(leading: &[&'a str]) -> Vec<&'a str> {
+        leading.iter().copied().chain(ENDPOINT_FLAGS).collect()
+    }
+
+    #[test]
+    fn every_control_plane_subcommand_takes_the_four_endpoint_flags() {
+        for leading in [
+            &["run"][..],
+            &["check-content-manifest", "--ring", "prod"],
+            &["apply-content-manifest"],
+            &["apply-release"],
+            &["apply-key-rotation"],
+        ] {
+            let args = with_endpoint_flags(leading);
+            assert!(parse(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn check_content_manifest_and_apply_release_require_a_server() {
+        assert_eq!(
+            rejection(&["check-content-manifest", "--ring", "prod"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            rejection(&["apply-release"]),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn the_other_control_plane_subcommands_fall_back_to_the_configured_server() {
+        for args in [
+            &["run"][..],
+            &["apply-content-manifest"],
+            &["apply-key-rotation"],
+        ] {
+            assert!(parse(args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn run_and_apply_release_refuse_a_certificate_without_its_key_and_the_reverse() {
+        for subcommand in ["run", "apply-release"] {
+            let server = ["--server", "https://cp.example"];
+            for flag in [["--cert", "/pki/c.crt"], ["--key", "/pki/c.key"]] {
+                let args: Vec<&str> = [subcommand].into_iter().chain(server).chain(flag).collect();
+                assert_eq!(
+                    rejection(&args),
+                    ErrorKind::MissingRequiredArgument,
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_content_and_rotation_subcommands_take_a_certificate_or_a_key_alone() {
+        for leading in [
+            &[
+                "check-content-manifest",
+                "--server",
+                "https://cp.example",
+                "--ring",
+                "prod",
+            ][..],
+            &["apply-content-manifest"],
+            &["apply-key-rotation"],
+        ] {
+            for flag in [["--cert", "/pki/c.crt"], ["--key", "/pki/c.key"]] {
+                let args: Vec<&str> = leading.iter().copied().chain(flag).collect();
+                assert!(parse(&args).is_ok(), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn run_refuses_a_server_when_standalone() {
+        assert_eq!(
+            rejection(&["run", "--standalone", "--server", "https://cp.example"]),
+            ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
+    fn a_rotation_file_excludes_the_server_and_the_client_certificate_but_not_the_ca() {
+        for flag in [
+            ["--server", "https://cp.example"],
+            ["--cert", "/pki/c.crt"],
+            ["--key", "/pki/c.key"],
+        ] {
+            let args: Vec<&str> = ["apply-key-rotation", "--file", "rotation.json"]
+                .into_iter()
+                .chain(flag)
+                .collect();
+            assert_eq!(rejection(&args), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+        assert!(
+            parse(&[
+                "apply-key-rotation",
+                "--file",
+                "rotation.json",
+                "--ca-cert",
+                "/pki/ca.pem"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[cfg(feature = "test-key")]
+    #[test]
+    fn the_signed_manifest_subcommands_take_the_test_key_acknowledgement() {
+        for args in [
+            &["apply-content-manifest", "--allow-test-key"][..],
+            &[
+                "apply-release",
+                "--server",
+                "https://cp.example",
+                "--allow-test-key",
+            ],
+            &["apply-key-rotation", "--allow-test-key"],
+        ] {
+            assert!(parse(args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_cli_definition_is_consistent() {
+        use clap::CommandFactory as _;
+        Cli::command().debug_assert();
     }
 }

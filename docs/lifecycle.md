@@ -158,7 +158,7 @@ Common to every OS ([`try_main`](../apps/agent/src/main.rs)):
 
 1. Parse the CLI and load the config. A failure here stops the binary.
 2. Set up `tracing` from `log.level`, unless `RUST_LOG` overrides it.
-3. Resolve the upload target ([`resolve_run_target`](../crates/delivery/src/upload.rs)):
+3. Resolve the upload target ([`ControlPlaneEndpoint::resolve`](../crates/delivery/src/control_plane.rs)):
    - `--standalone` uploads nothing.
    - `--server` uploads only to that server, which never receives the configured client certificate (pass `--cert`/`--key` explicitly).
    - With neither flag, the agent uploads to `server.control_plane_url` with the configured mTLS pair.
