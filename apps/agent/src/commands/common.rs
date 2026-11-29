@@ -249,10 +249,10 @@ fn wire_run_pipeline(
     // The agent's own control-plane traffic is not an IOC finding (https://github.com/synthaea-lab/agent/issues/47), and only that
     // destination is: the agent's binary pointed anywhere else still raises.
     if let Some(control_plane) = &server
-        && !sink.set_control_plane(control_plane.url)
+        && !sink.set_control_plane(&control_plane.endpoint.url)
     {
         tracing::warn!(
-            url = control_plane.url,
+            url = control_plane.endpoint.url.as_str(),
             "ioc: the control-plane URL names no host; the agent's own traffic to it will raise"
         );
     }
@@ -279,7 +279,7 @@ fn wire_run_pipeline(
         events.map_or_else(|| "off".to_string(), |p| p.display().to_string())
     );
     if let (Some(control_plane), true) = (server, transport.is_some()) {
-        let url = control_plane.url;
+        let url = &control_plane.endpoint.url;
         eprintln!(
             "server: {url} · event spool: {} · detection spool: {} (store-and-forward, at-least-once)",
             alerts.with_file_name("spool").display(),
@@ -753,10 +753,13 @@ mod tests {
         let _tz = super::localzone::TzGuard::new();
         let fixture = PreludeFixture::new();
         let missing_ca = fixture.dir.path().join("no-such-ca.pem");
-        let server = delivery::upload::ControlPlane {
-            url: "https://127.0.0.1:1",
-            ca_cert: Some(&missing_ca),
+        let endpoint = delivery::control_plane::ControlPlaneEndpoint {
+            url: "https://127.0.0.1:1".to_string(),
+            ca_cert: Some(missing_ca),
             client_cert: None,
+        };
+        let server = delivery::upload::ControlPlane {
+            endpoint: &endpoint,
             offline_fallback: true,
         };
         let pipeline = start_pipeline(&fixture.options(Some(server)), rules::RuleState::new())

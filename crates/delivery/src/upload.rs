@@ -9,7 +9,7 @@
 
 use std::{
     fmt::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,6 +24,8 @@ use transport::{
     TransportConfig, UploadLoop,
 };
 use workers::{shutdown::ShutdownPlan, sync::LockExt};
+
+use crate::control_plane::ControlPlaneEndpoint;
 
 /// The spool's on-disk cap in bytes, from `storage.spool_max_mb` (mebibytes, as the
 /// configuration documents; 4096 by default). Beyond it the spool sheds oldest and
@@ -152,17 +154,12 @@ impl TransportHandle {
     }
 }
 
-/// The control plane `run` uploads to: its URL, for one on a private CA the PEM bundle that
-/// is the only trust root (#658), and for one that requires mTLS the client certificate and
-/// key it presents.
+/// The control plane `run` uploads to, and whether a failure to set the upload up lets `run`
+/// go on without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlPlane<'a> {
-    /// The control plane's base URL.
-    pub url: &'a str,
-    /// PEM bundle of the only CA(s) trusted for the server's certificate.
-    pub ca_cert: Option<&'a Path>,
-    /// `(certificate, key)`, both PEM.
-    pub client_cert: Option<(&'a Path, &'a Path)>,
+    /// Where the uploads go and with which certificates.
+    pub endpoint: &'a ControlPlaneEndpoint,
     /// `server.offline_fallback`: whether a failure to set the upload up (an unreadable
     /// client certificate, a missing CA) lets `run` start without it (see
     /// [`start_or_disable`]) or stops it.
@@ -179,91 +176,6 @@ pub fn transport_config_for(url: &str) -> TransportConfig {
         config::identity::PRODUCT_TOKEN,
         env!("CARGO_PKG_VERSION")
     ))
-}
-
-impl ControlPlane<'_> {
-    fn transport_config(&self) -> TransportConfig {
-        let mut config = transport_config_for(self.url);
-        if let Some(ca_cert) = self.ca_cert {
-            config = config.with_ca_cert(ca_cert.to_path_buf());
-        }
-        if let Some((cert, key)) = self.client_cert {
-            config = config.with_client_cert(cert.to_path_buf(), key.to_path_buf());
-        }
-        config
-    }
-}
-
-/// Where `run` uploads, resolved from the command line and `agent.toml` and owned, so the
-/// borrowed [`ControlPlane`] can be taken from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunTarget {
-    url: String,
-    ca_cert: Option<PathBuf>,
-    client_cert: Option<(PathBuf, PathBuf)>,
-    offline_fallback: bool,
-}
-
-impl RunTarget {
-    /// The borrowed form `start` takes.
-    #[must_use]
-    pub fn control_plane(&self) -> ControlPlane<'_> {
-        ControlPlane {
-            url: &self.url,
-            ca_cert: self.ca_cert.as_deref(),
-            client_cert: self
-                .client_cert
-                .as_ref()
-                .map(|(cert, key)| (cert.as_path(), key.as_path())),
-            offline_fallback: self.offline_fallback,
-        }
-    }
-}
-
-/// Picks what `agent run` uploads to (#658), or `None` for a standalone agent.
-///
-/// - `--standalone`: nothing is uploaded, whatever the config says.
-/// - `--server` given: exactly that server. It never receives the client certificate from
-///   `agent.toml` (the same rule as `apply-content-manifest`: a certificate is a credential
-///   and is not handed to a server the operator named by hand); `--cert`/`--key` present one
-///   explicitly.
-/// - Neither: this install's own control plane, `server.control_plane_url`, with the
-///   configured `mtls_cert`/`mtls_key` pair (`--cert`/`--key` override it).
-///
-/// The CA is a trust anchor and not a credential, so `--ca-cert`, else `server.ca_cert`,
-/// applies to either server.
-#[must_use]
-pub fn resolve_run_target(
-    server: Option<String>,
-    standalone: bool,
-    cert: Option<PathBuf>,
-    key: Option<PathBuf>,
-    ca_cert: Option<PathBuf>,
-    configured: &config::ServerConfig,
-) -> Option<RunTarget> {
-    if standalone {
-        return None;
-    }
-    let ca_cert = crate::content::resolve_ca_cert(ca_cert, configured);
-    let flagged = cert.zip(key);
-    let offline_fallback = configured.offline_fallback;
-    Some(match server {
-        Some(url) => RunTarget {
-            url,
-            ca_cert,
-            client_cert: flagged,
-            offline_fallback,
-        },
-        None => RunTarget {
-            url: configured.control_plane_url.clone(),
-            ca_cert,
-            offline_fallback,
-            client_cert: Some(
-                flagged
-                    .unwrap_or_else(|| (configured.mtls_cert.clone(), configured.mtls_key.clone())),
-            ),
-        },
-    })
 }
 
 /// Opens the spool (next to the alerts file — the same "derived, no separate
@@ -293,7 +205,7 @@ pub fn start(
 
     // Two clients on one config: `EventUploader` consumes its client, and the
     // health beacon needs one of its own for heartbeats.
-    let config = control_plane.transport_config();
+    let config = control_plane.endpoint.transport_config();
     let upload_client = TransportClient::new(config.clone())
         .map_err(|e| anyhow::anyhow!("transport client: {e}"))?;
     let detection_client = TransportClient::new(config.clone())
@@ -380,7 +292,7 @@ pub fn start_or_disable(
         Ok(handle) => Ok(UploadStart::Running(handle)),
         Err(error) if control_plane.offline_fallback => Ok(UploadStart::Disabled(format!(
             "not uploading to {}: {error:#}",
-            control_plane.url
+            control_plane.endpoint.url
         ))),
         Err(error) => Err(error),
     }
@@ -388,6 +300,8 @@ pub fn start_or_disable(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use schema::{
         Event, ExecEvent,
         detection::{Detection, DetectionSource, Severity},
@@ -400,12 +314,15 @@ mod tests {
     #[test]
     fn register_shutdown_registers_both_upload_threads_and_the_plan_joins_them() {
         let dir = tempfile::tempdir().unwrap();
+        let idle = ControlPlaneEndpoint {
+            // Nothing listens: the loops only idle until they are told to stop.
+            url: "http://127.0.0.1:9".to_string(),
+            ca_cert: None,
+            client_cert: None,
+        };
         let handle = start(
             &ControlPlane {
-                // Nothing listens: the loops only idle until they are told to stop.
-                url: "http://127.0.0.1:9",
-                ca_cert: None,
-                client_cert: None,
+                endpoint: &idle,
                 offline_fallback: true,
             },
             &dir.path().join("alerts.ndjson"),
@@ -418,129 +335,6 @@ mod tests {
         assert_eq!(plan.names(), ["transport-upload", "detection-upload"]);
         let stragglers = plan.execute(std::time::Duration::from_secs(5));
         assert!(stragglers.is_empty(), "{stragglers:?}");
-    }
-
-    #[test]
-    fn the_ca_and_the_client_certificate_reach_the_transport_config() {
-        let ca = Path::new("/etc/synthaea/certs/ca.pem");
-        let (cert, key) = (
-            Path::new("/etc/synthaea/certs/client.crt"),
-            Path::new("/etc/synthaea/certs/client.key"),
-        );
-        let full = ControlPlane {
-            url: "https://cp.example",
-            ca_cert: Some(ca),
-            client_cert: Some((cert, key)),
-            offline_fallback: true,
-        }
-        .transport_config();
-        assert_eq!(full.ca_cert_path.as_deref(), Some(ca));
-        assert_eq!(full.client_cert_path.as_deref(), Some(cert));
-        assert_eq!(full.client_key_path.as_deref(), Some(key));
-
-        let bare = ControlPlane {
-            url: "https://cp.example",
-            ca_cert: None,
-            client_cert: None,
-            offline_fallback: true,
-        }
-        .transport_config();
-        assert_eq!(bare.ca_cert_path, None);
-        assert!(!bare.has_client_cert());
-    }
-
-    fn configured() -> config::ServerConfig {
-        config::ServerConfig {
-            control_plane_url: "https://cp.example".to_string(),
-            mtls_cert: PathBuf::from("/etc/synthaea/certs/client.crt"),
-            mtls_key: PathBuf::from("/etc/synthaea/certs/client.key"),
-            mtls_passphrase: config::SecretRef::EnvVar("SYNTHAEA_MTLS_PASSPHRASE".to_string()),
-            ca_cert: Some(PathBuf::from("/etc/synthaea/certs/ca.pem")),
-            offline_fallback: true,
-        }
-    }
-
-    fn pair(cert: &str, key: &str) -> Option<(PathBuf, PathBuf)> {
-        Some((PathBuf::from(cert), PathBuf::from(key)))
-    }
-
-    #[test]
-    fn with_no_flags_run_uploads_to_the_configured_control_plane_with_its_certificates() {
-        let target = resolve_run_target(None, false, None, None, None, &configured()).unwrap();
-        assert_eq!(target.url, "https://cp.example");
-        assert_eq!(
-            target.client_cert,
-            pair(
-                "/etc/synthaea/certs/client.crt",
-                "/etc/synthaea/certs/client.key"
-            )
-        );
-        assert_eq!(
-            target.ca_cert,
-            Some(PathBuf::from("/etc/synthaea/certs/ca.pem"))
-        );
-    }
-
-    #[test]
-    fn standalone_uploads_nothing_whatever_the_config_says() {
-        assert_eq!(
-            resolve_run_target(None, true, None, None, None, &configured()),
-            None
-        );
-    }
-
-    #[test]
-    fn a_server_named_by_hand_never_receives_the_configured_client_certificate() {
-        let target = resolve_run_target(
-            Some("http://127.0.0.1:8080".into()),
-            false,
-            None,
-            None,
-            None,
-            &configured(),
-        )
-        .unwrap();
-        assert_eq!(target.url, "http://127.0.0.1:8080");
-        assert_eq!(target.client_cert, None);
-        // The CA is a trust anchor, not a credential: it still applies.
-        assert_eq!(
-            target.ca_cert,
-            Some(PathBuf::from("/etc/synthaea/certs/ca.pem"))
-        );
-    }
-
-    #[test]
-    fn explicit_certificate_flags_win_for_either_server() {
-        let flags = (
-            Some(PathBuf::from("/pki/c.crt")),
-            Some(PathBuf::from("/pki/c.key")),
-        );
-        let named = resolve_run_target(
-            Some("https://lab".into()),
-            false,
-            flags.0.clone(),
-            flags.1.clone(),
-            None,
-            &configured(),
-        )
-        .unwrap();
-        assert_eq!(named.client_cert, pair("/pki/c.crt", "/pki/c.key"));
-        let own = resolve_run_target(None, false, flags.0, flags.1, None, &configured()).unwrap();
-        assert_eq!(own.client_cert, pair("/pki/c.crt", "/pki/c.key"));
-    }
-
-    #[test]
-    fn the_ca_flag_wins_over_the_configured_ca() {
-        let target = resolve_run_target(
-            None,
-            false,
-            None,
-            None,
-            Some(PathBuf::from("/pki/ca.pem")),
-            &configured(),
-        )
-        .unwrap();
-        assert_eq!(target.ca_cert, Some(PathBuf::from("/pki/ca.pem")));
     }
 
     #[test]
@@ -701,15 +495,14 @@ mod tests {
     }
 
     /// A control plane whose client certificate does not exist: setting the upload up fails.
-    fn control_plane_with_a_missing_certificate(offline_fallback: bool) -> ControlPlane<'static> {
-        ControlPlane {
-            url: "https://cp.example",
+    fn endpoint_with_a_missing_certificate() -> ControlPlaneEndpoint {
+        ControlPlaneEndpoint {
+            url: "https://cp.example".to_string(),
             ca_cert: None,
             client_cert: Some((
-                Path::new("/nonexistent/client.crt"),
-                Path::new("/nonexistent/client.key"),
+                PathBuf::from("/nonexistent/client.crt"),
+                PathBuf::from("/nonexistent/client.key"),
             )),
-            offline_fallback,
         }
     }
 
@@ -720,7 +513,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let started = start_or_disable(
-            &control_plane_with_a_missing_certificate(true),
+            &ControlPlane {
+                endpoint: &endpoint_with_a_missing_certificate(),
+                offline_fallback: true,
+            },
             &dir.join("alerts.ndjson"),
             1 << 20,
         )
@@ -743,25 +539,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let result = start_or_disable(
-            &control_plane_with_a_missing_certificate(false),
+            &ControlPlane {
+                endpoint: &endpoint_with_a_missing_certificate(),
+                offline_fallback: false,
+            },
             &dir.join("alerts.ndjson"),
             1 << 20,
         );
 
         assert!(result.is_err(), "offline_fallback = false keeps it fatal");
-    }
-
-    #[test]
-    fn offline_fallback_comes_from_the_configuration_for_either_server() {
-        let mut server = configured();
-        server.offline_fallback = false;
-        for named in [None, Some("https://lab".to_string())] {
-            let target = resolve_run_target(named, false, None, None, None, &server).unwrap();
-            assert!(!target.control_plane().offline_fallback);
-        }
-        server.offline_fallback = true;
-        let target = resolve_run_target(None, false, None, None, None, &server).unwrap();
-        assert!(target.control_plane().offline_fallback);
     }
 
     #[test]

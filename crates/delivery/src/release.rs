@@ -28,6 +28,8 @@ use updater::{
     hash::hash_bytes, layout::Layout,
 };
 
+use crate::control_plane::ControlPlaneEndpoint;
+
 /// Hard ceiling on one release artifact. `ReleaseManifest` (unlike a content
 /// manifest) has no signed `size` per entry to bound a download with, so the
 /// bound is a constant: a statically linked agent with onnxruntime is on the
@@ -327,10 +329,7 @@ fn remove_leftover(stage_dir: &Path) -> std::io::Result<()> {
 /// As [`apply_release`]; a failed restart is reported but is not an error —
 /// the release is promoted either way and starts at the next service start.
 pub fn cmd_apply_release(
-    server: &str,
-    cert: Option<&Path>,
-    key: Option<&Path>,
-    ca_cert: Option<&Path>,
+    endpoint: &ControlPlaneEndpoint,
     base_dir: &Path,
     restart: bool,
     allow_test_key: bool,
@@ -338,14 +337,7 @@ pub fn cmd_apply_release(
     // Before any network or filesystem work: an unacknowledged test-key
     // build must not even contact the server.
     crate::trust::ensure_release_key_trusted(base_dir, allow_test_key)?;
-    let mut config = crate::upload::transport_config_for(server);
-    if let (Some(cert), Some(key)) = (cert, key) {
-        config = config.with_client_cert(PathBuf::from(cert), PathBuf::from(key));
-    }
-    if let Some(ca_cert) = ca_cert {
-        config = config.with_ca_cert(PathBuf::from(ca_cert));
-    }
-    let client = transport::TransportClient::new(config)?;
+    let client = endpoint.client()?;
     let layout = Layout::new(base_dir);
 
     match apply_release(&client, &layout)? {
@@ -430,11 +422,13 @@ mod tests {
     fn cmd_apply_release_refuses_before_touching_the_network_or_disk() {
         // An unroutable server and a missing base dir: reaching either would
         // fail differently, so the flag error proves the guard runs first.
+        let unroutable = ControlPlaneEndpoint {
+            url: "http://127.0.0.1:1".to_string(),
+            ca_cert: None,
+            client_cert: None,
+        };
         let err = cmd_apply_release(
-            "http://127.0.0.1:1",
-            None,
-            None,
-            None,
+            &unroutable,
             Path::new("/nonexistent/synthaea"),
             false,
             false,

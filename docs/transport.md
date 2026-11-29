@@ -113,8 +113,11 @@ built-in public roots apply.
   [`transport_config_for`](../crates/delivery/src/upload.rs), which names the product and the agent
   version.
 
-Which certificate goes to which server is decided once, in
-[`resolve_run_target`](../crates/delivery/src/upload.rs):
+Which certificate goes to which server is decided once, for every subcommand that talks to the
+control plane (`run`, `check-content-manifest`, `apply-content-manifest`, `apply-key-rotation`,
+`apply-release`), in
+[`ControlPlaneEndpoint::resolve`](../crates/delivery/src/control_plane.rs); `run --standalone`
+skips it. For `run`:
 
 | Invocation | Server | Client certificate | CA |
 | --- | --- | --- | --- |
