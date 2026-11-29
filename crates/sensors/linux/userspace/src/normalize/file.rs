@@ -541,7 +541,8 @@ mod tests {
         assert_eq!(set_time_path(&set_time_event(&[], 0)), "/");
         let mut deep = set_time_event(&["a"], 0);
         deep.depth = 200;
-        assert!(set_time_path(&deep).ends_with("/a") || set_time_path(&deep) == "/a");
+        // The "/..." marker comes from the probe's truncation flag only, not from the depth.
+        assert_eq!(set_time_path(&deep), "/a");
     }
 
     #[test]
