@@ -149,7 +149,7 @@ Totals: 272 capabilities, 152 built, 81 partial, 39 planned.
 
 | Capability | Status | Evidence | Tracking issue | Docs |
 | --- | --- | --- | --- | --- |
-| Timestomp detection via BPF-LSM inode_setattr (caller-chosen atime/mtime) | built | ebpf lsm/inode_setattr.rs inode_setattr, userspace ebpf.rs attach_inode_setattr, btf.rs parse_inode_setattr_offsets tests, normalize file_set_time tests; requires kernel 6.3+ hook signature and lsm=bpf |  | [sensors/linux/lsm.md#inode_setattr](sensors/linux/lsm.md#inode_setattr) |
+| Timestomp detection via BPF-LSM inode_setattr (caller-chosen atime/mtime) | built | ebpf lsm/inode_setattr.rs inode_setattr, userspace ebpf.rs attach_inode_setattr, btf.rs parse_inode_setattr_offsets tests, normalize file_set_time tests; both hook shapes ((idmap, dentry, attr) from kernel 6.3, (dentry, attr) before: lab-run on RHEL 9's 5.14), requires lsm=bpf |  | [sensors/linux/lsm.md#inode_setattr](sensors/linux/lsm.md#inode_setattr) |
 | BPF-LSM file_open observation (fires for io_uring) | partial | ebpf lsm/file_open.rs file_open, crates/sensors/linux/lsm/src/attach.rs, apps/agent/tests/lsm_io_uring_evasion.rs; counter only, no event emitted | [#88](https://github.com/synthaea-lab/agent/issues/88) | [sensors/linux/lsm.md#file_open](sensors/linux/lsm.md#file_open) |
 | Inline blocking (deny open/exec/connect on a verdict) via BPF-LSM | planned | Not built: file_open never denies on its own; no verdict source wired; bprm_check/socket_connect hooks absent | [#90](https://github.com/synthaea-lab/agent/issues/90) | [sensors/linux/lsm.md#not-built](sensors/linux/lsm.md#not-built) |
 

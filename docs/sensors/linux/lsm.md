@@ -72,10 +72,16 @@ passes for an absolute path. A file on a mount other than `/` lacks its mount pr
 
 ### Kernel requirements
 
-- The probe reads arguments by position for the `(idmap, dentry, attr)` signature of kernel 6.3 and
-  later. [`parse_inode_setattr_offsets`](../../../crates/sensors/linux/userspace/src/btf.rs) checks
-  `bpf_lsm_inode_setattr`'s parameter names in the BTF and leaves the hook disabled on any other
-  shape, because reading an older layout by this one would take the wrong pointers.
+- The probes read the hook's arguments by position, and the hook has two shapes:
+  `(idmap, dentry, attr)` from kernel 6.3, and `(dentry, attr)` before. There is one program per
+  shape, `inode_setattr` and `inode_setattr_legacy`, over one shared body.
+  [`parse_inode_setattr_offsets`](../../../crates/sensors/linux/userspace/src/btf.rs) reads
+  `bpf_lsm_inode_setattr`'s parameter names from the BTF, and
+  [`attach_inode_setattr`](../../../crates/sensors/linux/userspace/src/ebpf.rs) attaches the program
+  that matches. Any other shape leaves the hook disabled, because reading a layout by another
+  would take the wrong pointers. The older shape is lab-run on RHEL 9's 5.14 (Rocky 9.7), where
+  the hook used to be disabled; the verifier tool's note names 5.15 and 6.1 as the same shape,
+  which this change did not run.
 - The `iattr`, `dentry` and `qstr` offsets come from BTF; `INODE_SETATTR_ENABLED` stays 0 unless
   all resolved.
 - Its ring, `FILE_SET_TIME_EVENTS`, is 1 MiB because unpacking an archive emits one event per file
@@ -87,5 +93,5 @@ passes for an absolute path. A file on a mount other than `/` lacks its mount pr
   rejected) and the live [`lsm_io_uring_evasion.rs`](../../../apps/agent/tests/lsm_io_uring_evasion.rs)
   for `file_open`. The live test needs root, a BPF-LSM kernel and `fio`, and skips itself otherwise.
 - BTF parser tests in [`btf.rs`](../../../crates/sensors/linux/userspace/src/btf.rs): a hook with
-  another signature is disabled, offsets through an anonymous union, missing structs refused, and
+  neither signature is disabled, `(dentry, attr)` is the legacy shape, offsets through an anonymous union, missing structs refused, and
   the running kernel's BTF when available.

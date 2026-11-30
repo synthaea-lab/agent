@@ -261,6 +261,42 @@ fn systemd_stamping_a_persistent_timer_does_not_alert() {
     }
 }
 
+/// `daemon-reload` makes systemd (pid 1) set the mtime of `/run/systemd/systemd-units-load`.
+#[test]
+fn systemd_recording_its_units_load_time_does_not_alert() {
+    for path in [
+        "/run/systemd/systemd-units-load",
+        // The hook's path stops at the mount root, and `/run` is a tmpfs of its own.
+        "/systemd/systemd-units-load",
+    ] {
+        assert!(set_time_by_init(path).is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn the_units_load_file_is_skipped_for_pid_1_only() {
+    let mut event = linux_event("systemd");
+    event.meta.pid = 4242;
+    event.path = "/run/systemd/systemd-units-load".into();
+    assert_eq!(
+        crate::RuleState::new().on_file_set_time(&event).len(),
+        1,
+        "a process that merely calls itself systemd is not init"
+    );
+}
+
+#[test]
+fn init_setting_a_time_on_another_file_under_run_systemd_still_alerts() {
+    for path in [
+        "/run/systemd/other-file",
+        "/run/systemd/units-load",
+        "/run/other/systemd-units-load",
+        "/systemd-units-load",
+    ] {
+        assert_eq!(set_time_by_init(path).len(), 1, "{path}");
+    }
+}
+
 #[test]
 fn a_timer_stamp_on_a_separate_var_mount_does_not_alert() {
     // The hook's path stops at the mount root: `/var` mounted apart gives `/lib/systemd/...`.

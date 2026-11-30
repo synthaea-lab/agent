@@ -62,7 +62,7 @@ pub(crate) enum BtfError {
     },
     #[error("kernel has no BPF-LSM inode_setattr hook")]
     NoInodeSetattrHook,
-    #[error("inode_setattr hook arguments are not (idmap, dentry, attr)")]
+    #[error("inode_setattr hook arguments are neither (idmap, dentry, attr) nor (dentry, attr)")]
     UnexpectedInodeSetattrArguments,
 }
 
@@ -135,11 +135,23 @@ fn syscall_arg_offsets(table: &TypeTable<'_>) -> Result<[u32; 6], BtfError> {
     Ok(std::array::from_fn(|index| regs + index as u32 * 8))
 }
 
+/// How the kernel's `inode_setattr` LSM hook passes its arguments. The probe reads them by
+/// position, so each shape has its own program (`inode_setattr`, `inode_setattr_legacy`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InodeSetattrHook {
+    /// `(idmap, dentry, attr)`: kernel 6.3 and later.
+    WithIdmap,
+    /// `(dentry, attr)`: before the idmap argument. Seen on RHEL 9's 5.14.
+    Legacy,
+}
+
 /// Byte offsets the `inode_setattr` LSM hook needs (#1044): where `struct iattr` keeps the
 /// validity mask and the two times, and where a dentry keeps its parent and the name pointer of
 /// its `d_name` (`d_name`'s offset plus `qstr.name`'s, so the probe does one read).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InodeSetattrOffsets {
+    /// Which program reads this kernel's hook arguments right.
+    pub(crate) hook: InodeSetattrHook,
     pub(crate) ia_valid: u32,
     pub(crate) ia_atime: u32,
     pub(crate) ia_mtime: u32,
@@ -155,16 +167,20 @@ pub(crate) fn read_inode_setattr_offsets()
 
 fn parse_inode_setattr_offsets(data: &[u8]) -> Result<InodeSetattrOffsets, BtfError> {
     let table = TypeTable::parse(data)?;
-    // The probe reads the hook's arguments by position, for `(idmap, dentry, attr)` (kernel
-    // 6.3 and later). Before that the first argument was the dentry: reading by this layout
-    // there would take the wrong pointers, so the hook stays disabled unless the kernel's own
-    // BTF says it has this shape.
-    match table.function_params("bpf_lsm_inode_setattr")? {
-        Some(params) if params == [&b"idmap"[..], b"dentry", b"attr"] => {}
+    // The probes read the hook's arguments by position: `(idmap, dentry, attr)` from kernel 6.3,
+    // `(dentry, attr)` before. A program reading by the wrong layout would take the wrong
+    // pointers, so the hook stays disabled unless the kernel's own BTF says it has one of the
+    // two shapes, and the shape picks the program.
+    let hook = match table.function_params("bpf_lsm_inode_setattr")? {
+        Some(params) if params == [&b"idmap"[..], b"dentry", b"attr"] => {
+            InodeSetattrHook::WithIdmap
+        }
+        Some(params) if params == [&b"dentry"[..], b"attr"] => InodeSetattrHook::Legacy,
         Some(_) => return Err(BtfError::UnexpectedInodeSetattrArguments),
         None => return Err(BtfError::NoInodeSetattrHook),
-    }
+    };
     Ok(InodeSetattrOffsets {
+        hook,
         ia_valid: table.required_member_offset("iattr", "ia_valid")?,
         ia_atime: table.required_member_offset("iattr", "ia_atime")?,
         ia_mtime: table.required_member_offset("iattr", "ia_mtime")?,
@@ -699,9 +715,12 @@ mod tests {
 
     #[test]
     fn inode_setattr_is_disabled_when_the_hook_has_another_shape() {
-        // Before kernel 6.3: no idmap, the dentry is the first argument.
         assert_eq!(
-            parse_inode_setattr_offsets(&setattr_btf(&["dentry", "attr"])),
+            parse_inode_setattr_offsets(&setattr_btf(&["attr", "dentry"])),
+            Err(BtfError::UnexpectedInodeSetattrArguments)
+        );
+        assert_eq!(
+            parse_inode_setattr_offsets(&setattr_btf(&["dentry"])),
             Err(BtfError::UnexpectedInodeSetattrArguments)
         );
         assert!(parse_inode_setattr_offsets(&setattr_btf(&["idmap", "dentry", "iattr"])).is_err());
@@ -716,6 +735,7 @@ mod tests {
         assert_eq!(
             parse_inode_setattr_offsets(&setattr_btf(&CURRENT_HOOK)).unwrap(),
             InodeSetattrOffsets {
+                hook: InodeSetattrHook::WithIdmap,
                 ia_valid: 0,
                 ia_atime: 32,
                 ia_mtime: 48,
@@ -723,6 +743,23 @@ mod tests {
                 // d_name's union at 24 + d_name at 0 inside it + qstr.name at 8.
                 dentry_name_ptr: 32,
             }
+        );
+    }
+
+    /// RHEL 9's 5.14: the hook has no idmap, the dentry is the first argument. The structs the
+    /// probe reads are the same, so only the program that is attached differs.
+    #[test]
+    fn a_hook_without_the_idmap_argument_is_the_legacy_shape() {
+        let legacy = parse_inode_setattr_offsets(&setattr_btf(&["dentry", "attr"])).unwrap();
+        let current = parse_inode_setattr_offsets(&setattr_btf(&CURRENT_HOOK)).unwrap();
+        assert_eq!(legacy.hook, InodeSetattrHook::Legacy);
+        assert_eq!(current.hook, InodeSetattrHook::WithIdmap);
+        assert_eq!(
+            InodeSetattrOffsets {
+                hook: InodeSetattrHook::WithIdmap,
+                ..legacy
+            },
+            current
         );
     }
 

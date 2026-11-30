@@ -487,23 +487,50 @@ pub(crate) fn attach_raw_tracepoint(
     Ok(())
 }
 
+/// The `inode_setattr` program that matches this kernel's hook. The two read the hook's arguments
+/// at different positions, so the kernel's own BTF decides which one is attached: the other would
+/// take the wrong pointers.
+#[cfg(ebpf_embedded)]
+fn inode_setattr_program() -> Result<&'static str, SensorError> {
+    let hook = crate::btf::read_inode_setattr_offsets()
+        .map_err(|e| err(format!("inode_setattr hook shape unknown: {e}")))?
+        .hook;
+    Ok(match hook {
+        crate::btf::InodeSetattrHook::WithIdmap => "inode_setattr",
+        crate::btf::InodeSetattrHook::Legacy => "inode_setattr_legacy",
+    })
+}
+
+/// Without the embedded probes there is no kernel BTF reader and no program to attach: the
+/// run never gets this far (`load_ebpf_for_run` refuses first).
+#[cfg(not(ebpf_embedded))]
+fn inode_setattr_program() -> Result<&'static str, SensorError> {
+    Err(err(
+        "the eBPF probes are not embedded in this build".to_string()
+    ))
+}
+
 /// Attaches the `inode_setattr` BPF-LSM hook (#1044) in this object, so its ring buffer is
 /// the one the sensor drains. `Err` is the ordinary "this kernel cannot" outcome (no
 /// BPF-LSM BTF, `bpf` not in the active `lsm=` list, verifier refusal): the caller logs it
 /// and runs without the hook.
 pub(crate) fn attach_inode_setattr(ebpf: &mut aya::Ebpf) -> Result<(), SensorError> {
+    let name = inode_setattr_program()?;
     let btf = aya::Btf::from_sys_fs().map_err(|e| err(format!("no kernel BTF: {e}")))?;
     let program: &mut aya::programs::Lsm = ebpf
-        .program_mut("inode_setattr")
-        .ok_or_else(|| err("program `inode_setattr` not found in eBPF object".to_string()))?
+        .program_mut(name)
+        .ok_or_else(|| err(format!("program `{name}` not found in eBPF object")))?
         .try_into()
-        .map_err(|e| err(format!("`inode_setattr` is not an LSM program: {e}")))?;
+        .map_err(|e| err(format!("`{name}` is not an LSM program: {e}")))?;
+    // The LSM hook is `inode_setattr` for both programs.
     program
         .load("inode_setattr", &btf)
-        .map_err(|e| err(format!("kernel verifier rejected `inode_setattr`: {e}")))?;
-    program
-        .attach()
-        .map_err(|e| err(format!("failed to attach LSM hook `inode_setattr`: {e}")))?;
+        .map_err(|e| err(format!("kernel verifier rejected `{name}`: {e}")))?;
+    program.attach().map_err(|e| {
+        err(format!(
+            "failed to attach LSM hook `inode_setattr` ({name}): {e}"
+        ))
+    })?;
     Ok(())
 }
 
