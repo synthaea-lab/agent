@@ -15,8 +15,8 @@ use crate::{
     mount_signal::signal::is_agent_own_pid,
 };
 
-/// Ring buffer shared with userspace for `open` events. One record is 336 bytes (a 328-byte
-/// `FileOpenEvent` plus the ring's 8-byte header), so 256 KiB held about 780. systemd's device
+/// Ring buffer shared with userspace for `open` events. One record is 344 bytes (a 336-byte
+/// `FileOpenEvent` plus the ring's 8-byte header), so 256 KiB held about 760. systemd's device
 /// enumeration reads `uevent` and friends under `/sys` with relative `openat`, which the read
 /// filter cannot see (#334), in bursts of a few thousand opens. In the lab (2 vCPU, release
 /// agent, 2026-11-24) 256 KiB lost 6,355 of 10,000 opens sent in bursts of 2,000 and 3,000;
@@ -35,9 +35,9 @@ static OPEN_SCRATCH: PerCpuArray<FileOpenEvent> = PerCpuArray::with_max_entries(
 /// Verified on 2026-09-16 on Alpine (kernel 6.18.50-0-virt, `x86_64`) via
 /// `/sys/kernel/tracing/events/syscalls/sys_enter_openat/format`.
 ///
-/// Known limit: `filename` is the raw path passed by the caller, not resolved against `dfd` —
-/// a path relative to a non-standard directory descriptor will appear as-is, without the
-/// absolute prefix. Known accepted limitation; conformance reports it.
+/// `filename` is the raw path passed by the caller, not resolved in the kernel. `dfd` travels
+/// with it in the event (wire v30), and the userspace normalizer resolves a relative path
+/// against it; a process that has exited by then leaves the raw path, as before.
 ///
 /// On i686, no padding between arguments (all 4-byte `int`s/pointers, packed
 /// consecutively): `dfd`(12), `filename`(16), `flags`(20), `mode`(24) — verified on
@@ -45,6 +45,7 @@ static OPEN_SCRATCH: PerCpuArray<FileOpenEvent> = PerCpuArray::with_max_entries(
 /// target i686 kernel (Debian 12 Bookworm, `6.1.0-52-686-pae`). Unlike `x86_64` above, the raw
 /// value at this offset occupies 4 bytes, not 8: `arch::CULong` is `u32` there, and
 /// `read_ulong_arg` widens it.
+const OPENAT_DFD_OFFSET: usize = arg_offset(0);
 const OPENAT_FILENAME_PTR_OFFSET: usize = arg_offset(1);
 const OPENAT_FLAGS_OFFSET: usize = arg_offset(2);
 
@@ -63,6 +64,9 @@ const OPENAT_FLAGS_OFFSET: usize = arg_offset(2);
 const OPEN_FILENAME_PTR_OFFSET: usize = arg_offset(0);
 const OPEN_FLAGS_OFFSET: usize = arg_offset(1);
 
+/// The "directory fd" of a path that is relative to the working directory (`fcntl.h`).
+const AT_FDCWD: i32 = -100;
+
 #[inline(always)]
 pub fn sys_enter_openat<const TC: bool>(raw: &RawTracePointContext, ctx: TracePointContext) -> u32 {
     into_ret(try_sys_enter_openat::<TC>(raw, ctx))
@@ -80,7 +84,11 @@ fn try_sys_enter_openat<const TC: bool>(
 
     let flags: i64 = unsafe { ctx.read_long_arg(OPENAT_FLAGS_OFFSET).map_err(|_| 1u32)? };
 
-    emit_file_open_event::<TC>(raw, filename_ptr, flags)
+    // The first argument is an `int`: the kernel sign-extends it into the 8-byte slot, so the
+    // low 32 bits are the value (`AT_FDCWD` is -100).
+    let dfd = unsafe { ctx.read_long_arg(OPENAT_DFD_OFFSET).map_err(|_| 1u32)? } as i32;
+
+    emit_file_open_event::<TC>(raw, filename_ptr, flags, dfd)
 }
 
 #[inline(always)]
@@ -100,7 +108,8 @@ fn try_sys_enter_open<const TC: bool>(
 
     let flags: i64 = unsafe { ctx.read_long_arg(OPEN_FLAGS_OFFSET).map_err(|_| 1u32)? };
 
-    emit_file_open_event::<TC>(raw, filename_ptr, flags)
+    // `open(2)` has no directory fd: the path is relative to the working directory.
+    emit_file_open_event::<TC>(raw, filename_ptr, flags, AT_FDCWD)
 }
 
 /// Shared by `sys_enter_openat` and `sys_enter_open` above: both land on the same
@@ -114,11 +123,12 @@ fn emit_file_open_event<const TC: bool>(
     raw: &RawTracePointContext,
     filename_ptr: u64,
     flags: i64,
+    dfd: i32,
 ) -> Result<u32, u32> {
     if TC {
-        build_file_open_event::<true>(raw, filename_ptr, flags)
+        build_file_open_event::<true>(raw, filename_ptr, flags, dfd)
     } else {
-        emit_file_open_event_inline(raw, filename_ptr, flags)
+        emit_file_open_event_inline(raw, filename_ptr, flags, dfd)
     }
 }
 
@@ -130,8 +140,9 @@ fn emit_file_open_event_inline(
     raw: &RawTracePointContext,
     filename_ptr: u64,
     flags: i64,
+    dfd: i32,
 ) -> Result<u32, u32> {
-    build_file_open_event::<false>(raw, filename_ptr, flags)
+    build_file_open_event::<false>(raw, filename_ptr, flags, dfd)
 }
 
 /// The body of `emit_file_open_event`, for both routers.
@@ -140,6 +151,7 @@ fn build_file_open_event<const TC: bool>(
     raw: &RawTracePointContext,
     filename_ptr: u64,
     flags: i64,
+    dfd: i32,
 ) -> Result<u32, u32> {
     let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
     if is_agent_own_pid(pid) {
@@ -158,6 +170,7 @@ fn build_file_open_event<const TC: bool>(
 
         fill_event_meta(&mut (*e).meta, pid, uid_gid, &comm);
         (*e).flags = flags as u32;
+        (*e).dfd = dfd;
 
         if filename_ptr != 0
             && let Ok(path) =

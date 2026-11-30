@@ -40,7 +40,11 @@ const _: () = {
     }
 };
 
-/// Maps a `wire::FileOpenEvent` to `Event::FileOpen`. The path is the raw argument (not resolved), and `flags`
+/// Maps a `wire::FileOpenEvent` to `Event::FileOpen`. A relative path is made absolute against the
+/// directory the call named (`dfd`: the working directory for `AT_FDCWD`), read from `/proc` by
+/// [`resolve_dirfd_path`], so a path-prefix rule sees `/etc/cron.d/x` and not the bare `x` of a
+/// write made after a `cd`. When `/proc` cannot answer (the process has exited, the fd is closed
+/// or not a directory) the raw argument is kept, as before. `flags`
 /// is masked with `OPEN_FLAGS_MASK` so a process cannot forge the synthetic `schema::FLAG_*` bits (#1129).
 /// `boot_epoch_offset_ns` converts the boot-relative timestamp to wall-clock; `container` is caller-resolved.
 #[must_use]
@@ -53,7 +57,7 @@ pub fn file_open(
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     Event::FileOpen(FileOpenEvent {
         meta: meta(&event.meta, boot_epoch_offset_ns, container),
-        path: String::from_utf8_lossy(&raw[..end]).into_owned(),
+        path: resolve_dirfd_path(event.meta.pid, event.dfd, &raw[..end]),
         flags: event.flags & OPEN_FLAGS_MASK,
     })
 }
@@ -348,6 +352,8 @@ mod tests {
             path,
             path_len: raw.len() as u16,
             flags: 0o101,
+            dfd: AT_FDCWD,
+            reserved: 0,
         };
         let Event::FileOpen(e) = file_open(&event, 0, None) else {
             panic!("wrong variant")
@@ -370,6 +376,8 @@ mod tests {
                 path,
                 path_len: 11,
                 flags,
+                dfd: AT_FDCWD,
+                reserved: 0,
             };
             let Event::FileOpen(e) = file_open(&event, 0, None) else {
                 panic!("wrong variant")
@@ -401,6 +409,8 @@ mod tests {
             path: [0; wire::MAX_PATH_LEN],
             path_len: 0,
             flags: 0,
+            dfd: AT_FDCWD,
+            reserved: 0,
         };
         let Event::FileOpen(e) = file_open(&event, 0, None) else {
             panic!("wrong variant")
@@ -787,6 +797,81 @@ mod tests {
 
         assert_eq!(resolved, format!("{}/usr/bin/x", canonical.display()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open event for `path` made by `pid`, relative to `dfd`.
+    fn open_of(pid: u32, dfd: i32, path: &[u8]) -> String {
+        let mut raw = [0u8; wire::MAX_PATH_LEN];
+        raw[..path.len()].copy_from_slice(path);
+        let mut meta = wire_meta(b"sh");
+        meta.pid = pid;
+        let event = wire::FileOpenEvent {
+            meta,
+            path: raw,
+            path_len: path.len() as u16,
+            flags: 0o101,
+            dfd,
+            reserved: 0,
+        };
+        let Event::FileOpen(e) = file_open(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        e.path
+    }
+
+    /// A write to `cron.d/x` after `cd /etc/cron.d` reached the rules as the bare `x`, which no
+    /// path-prefix rule matches.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_relative_open_is_made_absolute_against_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            open_of(std::process::id(), AT_FDCWD, b"cronhyp.marker"),
+            format!("{}/cronhyp.marker", cwd.display())
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_relative_open_is_made_absolute_against_a_real_directory_fd() {
+        use std::os::fd::AsRawFd as _;
+        let dir = std::env::temp_dir().join(format!("open-dfd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = std::fs::File::open(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            open_of(std::process::id(), handle.as_raw_fd(), b"job"),
+            format!("{}/job", canonical.display())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_absolute_open_is_left_as_it_is() {
+        assert_eq!(
+            open_of(std::process::id(), AT_FDCWD, b"/etc/cron.d/job"),
+            "/etc/cron.d/job"
+        );
+        // The kernel ignores the fd for an absolute path, so a made-up one changes nothing.
+        assert_eq!(
+            open_of(std::process::id(), 3, b"/etc/crontab"),
+            "/etc/crontab"
+        );
+    }
+
+    /// A short-lived `sh` has exited by the time the event is normalized: the raw path is kept,
+    /// never a guessed directory.
+    #[test]
+    fn a_relative_open_of_a_process_that_is_gone_keeps_the_raw_path() {
+        assert_eq!(
+            open_of(u32::MAX, AT_FDCWD, b"cronhyp.marker"),
+            "cronhyp.marker"
+        );
+    }
+
+    #[test]
+    fn a_relative_open_with_a_negative_dirfd_other_than_the_cwd_keeps_the_raw_path() {
+        assert_eq!(open_of(std::process::id(), -1, b"x"), "x");
     }
 
     #[test]

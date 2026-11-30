@@ -20,7 +20,7 @@ use core::mem::{align_of, offset_of, size_of};
 use crate::*;
 
 /// The [`WIRE_VERSION`] this table was last checked against. Bump both together.
-const PINNED_WIRE_VERSION: u32 = 29;
+const PINNED_WIRE_VERSION: u32 = 30;
 
 const _: () = assert!(
     PINNED_WIRE_VERSION == WIRE_VERSION,
@@ -92,12 +92,14 @@ pin_layout!(LineageEntry {
 });
 
 pin_layout!(FileOpenEvent {
-    size: 328,
+    size: 336,
     align: 8,
     meta: 0,
     path: 64,
     path_len: 320,
     flags: 324,
+    dfd: 328,
+    reserved: 332,
 });
 
 pin_layout!(FileWriteEvent {

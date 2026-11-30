@@ -298,7 +298,13 @@ pub const fn syscall_nr_from_i32(syscall_nr: i32) -> Option<u32> {
 ///   The lab showed ordinary programs over 1 KiB (`collect2` and `ld` on every link), each
 ///   raising the "command line not captured whole" alert; no command line in the samples the
 ///   windows were sized on exceeded 4 KiB. No field changed, only the bounds of the lengths.
-pub const WIRE_VERSION: u32 = 29;
+/// - v30: `FileOpenEvent` gains `dfd` and an explicit `reserved`, as v21 did for renames: the
+///   directory fd the path is relative to (`openat`'s first argument, `AT_FDCWD` for `open`).
+///   A write to `cron.d/x` after `cd /etc && cd cron.d` reached the rules as the bare `x`, and
+///   no path-prefix rule matched it. The path stays the raw caller-supplied string; the
+///   userspace normalizer resolves a relative one against `/proc/<pid>/cwd` or
+///   `/proc/<pid>/fd/<dfd>`, and keeps the raw path when that cannot be read.
+pub const WIRE_VERSION: u32 = 30;
 
 /// Size of a kernel `comm` buffer (`TASK_COMM_LEN`): 15 bytes of process name plus the NUL.
 pub const TASK_COMM_LEN: usize = 16;
@@ -766,7 +772,8 @@ pub struct LineageEntry {
 pub const PRIMED_GENERATION_BIT: u64 = 1 << 63;
 
 /// File open (`syscalls:sys_enter_openat`). `path` is the raw path passed by the
-/// caller, not resolved against `dfd` (known limitation, documented in the probe).
+/// caller; the kernel does not resolve it. `dfd` says what it is relative to, and the
+/// userspace normalizer resolves it (v30).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FileOpenEvent {
@@ -778,6 +785,13 @@ pub struct FileOpenEvent {
     pub path_len: u16,
     /// The `open(2)` flags (`O_RDONLY`, `O_CREAT`, ...), raw.
     pub flags: u32,
+    /// The directory fd `path` is relative to: `openat(2)`'s first argument, or `AT_FDCWD`
+    /// (-100) for `open(2)`, which has none. The kernel ignores it for an absolute path. The
+    /// userspace normalizer uses it to turn a relative path into an absolute one (v30).
+    pub dfd: i32,
+    /// Explicit so the `i32` above leaves no implicit trailing padding for the `aya::Pod`
+    /// impl to hide. Always zero.
+    pub reserved: u32,
 }
 
 /// File write (`syscalls:sys_enter_write`/`sys_enter_pwrite64`). No path: `write(2)`

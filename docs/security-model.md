@@ -438,15 +438,17 @@ They must fail closed when the target is wrong.
   the rule cannot map to a unit, or a binary that calls `prlimit64(2)` / `setrlimit` directly: there is no
   `prlimit64` tracepoint) are not seen either. The path case includes a
   bare file name after a `cd` into the unit's cgroup (`cd <cgroup> && echo 1 > cgroup.freeze`): the
-  open reaches the event stream but carries no unit, and the event has no working directory
-  (lab-run on kernels 5.14 and 7.2). These limits stay documented rather than built away: closing
-  the path case means capturing the working directory or the resolved path in the probe, a
-  wire-format and verifier change (a field in `sensor-linux-wire`'s `FileOpenEvent`, so a
-  `WIRE_VERSION` bump) for a tripwire that reads how a limit is set, not a barrier. A userspace
-  fallback that reads `/proc/<pid>/cwd` on the drain task, as `resolve_dirfd_path` does for
-  relative rename paths, was rejected: the open event has no `dfd`, so an `openat` relative to a
-  directory fd would resolve against the cwd into a wrong absolute path, which is worse than a
-  relative one by that function's own rule, and a short-lived `sh` exits before the readlink. The
+  open reached the event stream but carried no unit, and the event had no working directory
+  (lab-run on kernels 5.14 and 7.2). Since `WIRE_VERSION` 30 the open event carries the directory
+  fd the path is relative to (`dfd`, `AT_FDCWD` for `open(2)`), and the userspace normalizer
+  makes a relative path absolute with `resolve_dirfd_path`, as it does for rename paths, so the
+  rule receives the full path. An earlier decision had rejected a userspace readlink because the
+  event had no `dfd`: an `openat` relative to a directory fd would have resolved against the cwd
+  into a wrong absolute path, worse than a relative one by that function's own rule. The `dfd`
+  removes that objection; the other one stays: `/proc` is read when the event is normalized, so a
+  short-lived `sh` that has already exited leaves the raw relative path, and a process that
+  changed directory in between yields the path of its new directory. Walking the working
+  directory in the probe would close both, at the cost of a verifier change. The
   kernel's own kill (OOM or CPU rlimit) has no sender to attribute, and a probe on its victim is unverified across the
   supported kernels. A lab capture that shows either is usable on all supported kernels is the
   reason to reopen them.
