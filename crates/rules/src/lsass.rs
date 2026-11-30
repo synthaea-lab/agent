@@ -20,12 +20,19 @@
 //! grants it with a reduced mask, without `PROCESS_VM_READ`), and a caller whose image is
 //! unknown but whose name is an expected reader's.
 //!
+//! A denied open steps down again, to Low, when the caller's token could never have been
+//! granted: below High integrity (not an administrator's token) or a service account no
+//! default policy gives `SeDebugPrivilege`. That is the shape of a process-enumeration sweep
+//! (WMI's `Win32_Process` provider opens every process with `0x410`), and an unprivileged
+//! dumper that fails the same way has learned nothing. It is graded on the token, never on
+//! the name, so a renamed binary cannot claim it.
+//!
 //! Not calibrated: no capture of who opens LSASS on a real fleet exists yet (#715 measured
 //! volumes, not callers), so the reader list below is the documented one, kept short on
 //! purpose, and is where an operator's measurement will add to it. Neither is
 //! LSASS-REMOTE-THREAD: whether Defender ever starts a thread inside LSASS is unmeasured.
 
-use schema::{ProcessAccessEvent, RemoteThreadEvent, detection::Severity};
+use schema::{ProcessAccessEvent, RemoteThreadEvent, User, detection::Severity};
 
 use crate::Alert;
 
@@ -92,6 +99,28 @@ const LSASS_READERS: &[(&str, &[&[&str]])] = &[
         ]],
     ),
 ];
+
+/// `LocalService` and `NetworkService`: no default policy grants them `SeDebugPrivilege`, and
+/// LSASS's DACL admits only SYSTEM and Administrators.
+const SERVICE_SIDS_WITHOUT_DEBUG_PRIVILEGE: &[&str] = &["S-1-5-19", "S-1-5-20"];
+
+/// The High mandatory level RID: below it UAC has filtered the administrator rights out.
+const HIGH_INTEGRITY_RID: u32 = 0x3000;
+
+/// Whether a token like `user`'s is refused a memory right on LSASS whatever protection
+/// LSASS runs with. An unknown identity or integrity level is never assumed harmless.
+fn token_cannot_read_lsass(user: &User) -> bool {
+    match user {
+        User::Windows {
+            sid,
+            integrity_level,
+        } => {
+            SERVICE_SIDS_WITHOUT_DEBUG_PRIVILEGE.contains(&sid.as_str())
+                || integrity_level.is_some_and(|level| level < HIGH_INTEGRITY_RID)
+        }
+        User::Unix { .. } | User::Unknown => false,
+    }
+}
 
 /// LSASS's location below the drive root.
 const LSASS_HOME: &[&str] = &["windows", "system32", "lsass.exe"];
@@ -229,6 +258,9 @@ pub(crate) fn lsass_access_alert(event: &ProcessAccessEvent, image: Option<&str>
     let severity = if image.is_none() && is_reader_name(comm) {
         notes.push("caller image unknown, name of an expected reader");
         Severity::Medium
+    } else if !granted && token_cannot_read_lsass(&event.meta.user) {
+        notes.push("the caller's token cannot read LSASS memory");
+        Severity::Low
     } else if !granted {
         Severity::Medium
     } else if only_maximum_allowed(event.desired_access) {

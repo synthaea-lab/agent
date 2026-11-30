@@ -78,6 +78,79 @@ fn a_denied_open_of_a_protected_lsass_alerts_medium_with_its_status() {
     );
 }
 
+/// `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`: the mask of a process-enumeration sweep.
+const ENUMERATION_MASK: u32 = 0x410;
+const LOCAL_SYSTEM: &str = "S-1-5-18";
+const NETWORK_SERVICE: &str = "S-1-5-20";
+const INTERACTIVE_USER: &str = "S-1-5-21-1-2-3-1001";
+const MEDIUM_INTEGRITY: u32 = 0x2000;
+const SYSTEM_INTEGRITY: u32 = 0x4000;
+
+/// An enumeration-mask open of LSASS by a Windows token.
+fn windows_open_of_lsass(
+    sid: &str,
+    integrity_level: Option<u32>,
+    status: u32,
+) -> ProcessAccessEvent {
+    let mut event = open_of_lsass(4242, "WmiPrvSE.exe", status, 0);
+    event.meta.user = schema::User::Windows {
+        sid: sid.to_string(),
+        integrity_level,
+    };
+    event.desired_access = ENUMERATION_MASK;
+    event
+}
+
+fn severity_of(event: &ProcessAccessEvent) -> Severity {
+    let alerts = RuleState::new().on_process_access(event);
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    alerts[0].severity
+}
+
+#[test]
+fn a_denied_open_from_network_service_alerts_low() {
+    let event = windows_open_of_lsass(
+        NETWORK_SERVICE,
+        Some(SYSTEM_INTEGRITY),
+        STATUS_ACCESS_DENIED,
+    );
+    assert_eq!(severity_of(&event), Severity::Low);
+}
+
+#[test]
+fn a_denied_open_from_a_medium_integrity_token_alerts_low_and_says_why() {
+    let event = windows_open_of_lsass(
+        INTERACTIVE_USER,
+        Some(MEDIUM_INTEGRITY),
+        STATUS_ACCESS_DENIED,
+    );
+    let alerts = RuleState::new().on_process_access(&event);
+    assert_eq!(alerts[0].severity, Severity::Low);
+    assert!(
+        alerts[0].message.contains("token cannot read LSASS memory"),
+        "{}",
+        alerts[0].message
+    );
+}
+
+#[test]
+fn a_denied_open_from_local_system_stays_medium() {
+    let event = windows_open_of_lsass(LOCAL_SYSTEM, Some(SYSTEM_INTEGRITY), STATUS_ACCESS_DENIED);
+    assert_eq!(severity_of(&event), Severity::Medium);
+}
+
+#[test]
+fn a_denied_open_from_an_unknown_integrity_level_stays_medium() {
+    let event = windows_open_of_lsass(INTERACTIVE_USER, None, STATUS_ACCESS_DENIED);
+    assert_eq!(severity_of(&event), Severity::Medium);
+}
+
+#[test]
+fn a_granted_open_stays_high_whatever_the_token() {
+    let event = windows_open_of_lsass(NETWORK_SERVICE, Some(MEDIUM_INTEGRITY), 0);
+    assert_eq!(severity_of(&event), Severity::High);
+}
+
 #[test]
 fn an_expected_reader_at_its_system_path_is_silent() {
     let mut state = state_with_exec(700, "wininit.exe", r"C:\Windows\System32\wininit.exe");
