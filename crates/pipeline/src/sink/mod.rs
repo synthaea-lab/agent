@@ -911,6 +911,9 @@ impl EventSink for DetectionSink {
             Event::ProcessAccess(e) => {
                 self.rule_alerts(&event, |state| state.on_process_access(e));
             }
+            Event::Ptrace(e) => {
+                self.rule_alerts(&event, |state| state.on_ptrace(e));
+            }
             Event::RemoteThread(e) => {
                 self.rule_alerts(&event, |state| state.on_remote_thread(e));
             }
