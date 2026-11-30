@@ -188,3 +188,185 @@ pub(crate) fn read_task_definition(tasks_dir: &Path, task_name: &str) -> Option<
     }
     Some(xml::decode_task_definition(&bytes))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use schema::{Event, FLAG_PERSISTENCE_TASK_ARTIFACT, FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT};
+
+    use super::*;
+    use crate::{
+        targets::{BlockOutcome, persistence::normalize_task_registered_from},
+        xml::{self},
+    };
+
+    /// Minimal 4698 block: only the fields `parse_scheduled_task_block` reads.
+    fn block_4698(task_content_escaped: &str) -> String {
+        format!(
+            "<Event><System><EventID>4698</EventID><EventRecordID>42</EventRecordID></System><EventData><Data Name='TaskName'>\\HiddenTask</Data><Data Name='TaskContent'>{task_content_escaped}</Data><Data Name='ClientProcessId'>1234</Data></EventData></Event>"
+        )
+    }
+
+    #[test]
+    fn task_with_no_readable_action_is_still_reported() {
+        let block = block_4698(
+            "&lt;Task&gt;&lt;Actions&gt;&lt;ComHandler/&gt;&lt;/Actions&gt;&lt;/Task&gt;",
+        );
+        let BlockOutcome::Event {
+            record_id: 42,
+            event: Event::FileOpen(event),
+        } = normalize_scheduled_task(&block)
+        else {
+            panic!("a 4698 must never be dropped (#422)");
+        };
+        assert_eq!(event.path, xml::TASK_ACTION_UNKNOWN);
+        assert_eq!(
+            event.flags,
+            FLAG_PERSISTENCE_TASK_ARTIFACT | schema::FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN
+        );
+        assert_eq!(event.meta.comm, "HiddenTask");
+        assert_eq!(event.meta.pid, 1234);
+    }
+
+    #[test]
+    fn task_with_several_actions_reports_all_of_them() {
+        let block = block_4698(
+            "&lt;Actions&gt;&lt;Exec&gt;&lt;Command&gt;a.exe&lt;/Command&gt;&lt;/Exec&gt;&lt;ComHandler&gt;&lt;ClassId&gt;{X}&lt;/ClassId&gt;&lt;/ComHandler&gt;&lt;/Actions&gt;",
+        );
+        let BlockOutcome::Event {
+            record_id: 42,
+            event: Event::FileOpen(event),
+        } = normalize_scheduled_task(&block)
+        else {
+            panic!("expected a FileOpen event");
+        };
+        assert_eq!(event.path, "a.exe | com:{X}");
+        assert_eq!(event.flags, FLAG_PERSISTENCE_TASK_ARTIFACT);
+    }
+
+    /// Minimal 4702 block: same fields as [`block_4698`], content in `TaskContentNew`.
+    fn block_4702(task_content_escaped: &str) -> String {
+        format!(
+            "<Event><System><EventID>4702</EventID><EventRecordID>43</EventRecordID></System><EventData><Data Name='TaskName'>\\BackupTask</Data><Data Name='TaskContentNew'>{task_content_escaped}</Data><Data Name='ClientProcessId'>1234</Data></EventData></Event>"
+        )
+    }
+
+    #[test]
+    fn task_update_reports_every_action_not_only_the_first() {
+        let block = block_4702(
+            "&lt;Actions&gt;&lt;Exec&gt;&lt;Command&gt;C:\\legit\\backup.exe&lt;/Command&gt;&lt;/Exec&gt;&lt;Exec&gt;&lt;Command&gt;C:\\Users\\Public\\evil.exe&lt;/Command&gt;&lt;/Exec&gt;&lt;/Actions&gt;",
+        );
+        let BlockOutcome::Event {
+            record_id: 43,
+            event: Event::FileOpen(event),
+        } = normalize_scheduled_task_update(&block)
+        else {
+            panic!("expected a FileOpen event");
+        };
+        assert_eq!(
+            event.path,
+            r"C:\legit\backup.exe | C:\Users\Public\evil.exe"
+        );
+        assert_eq!(event.flags, FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT);
+        assert_eq!(event.meta.comm, "BackupTask");
+    }
+
+    #[test]
+    fn task_update_with_no_readable_action_is_still_reported() {
+        let block = block_4702(
+            "&lt;Task&gt;&lt;Actions&gt;&lt;ComHandler/&gt;&lt;/Actions&gt;&lt;/Task&gt;",
+        );
+        let BlockOutcome::Event {
+            record_id: 43,
+            event: Event::FileOpen(event),
+        } = normalize_scheduled_task_update(&block)
+        else {
+            panic!("an unreadable 4702 must be reported, not dropped");
+        };
+        assert_eq!(event.path, xml::TASK_ACTION_UNKNOWN);
+        assert_eq!(
+            event.flags,
+            FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT | schema::FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN
+        );
+    }
+
+    /// Minimal TaskScheduler/Operational 106 block for task `task_name`.
+    fn block_106(task_name: &str) -> String {
+        format!(
+            "<Event><System><EventID>106</EventID><EventRecordID>44</EventRecordID><Execution ProcessID='2124' ThreadID='1'/></System><EventData><Data Name='TaskName'>{task_name}</Data><Data Name='UserContext'>LAB\\victim</Data></EventData></Event>"
+        )
+    }
+
+    /// Writes `content` as Task Scheduler does: UTF-16LE with a BOM.
+    fn write_task_file(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().expect("has a parent")).expect("mkdir");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(content.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(path, bytes).expect("write task file");
+    }
+
+    // Windows only: the task name's `\` separators are path separators only there.
+    #[cfg(windows)]
+    #[test]
+    fn task_registration_106_reports_the_actions_read_back_from_the_task_file() {
+        let tasks = tempfile::tempdir().expect("tempdir");
+        write_task_file(
+            &tasks.path().join("Folder").join("EvilTask"),
+            r"<Task><Actions><Exec><Command>C:\Users\Public\evil.exe</Command><Arguments>-q</Arguments></Exec></Actions></Task>",
+        );
+        let block = block_106(r"\Folder\EvilTask");
+        let BlockOutcome::Event {
+            record_id: 44,
+            event: Event::FileOpen(event),
+        } = normalize_task_registered_from(&block, Some(tasks.path()))
+        else {
+            panic!("expected a FileOpen event");
+        };
+        assert_eq!(event.path, r"C:\Users\Public\evil.exe -q");
+        assert_eq!(event.flags, FLAG_PERSISTENCE_TASK_ARTIFACT);
+        assert_eq!(event.meta.comm, "EvilTask");
+    }
+
+    #[test]
+    fn task_registration_106_never_reports_the_task_name_as_an_action_path() {
+        // Regression (#422): with no readable definition (task already deleted,
+        // or an unsafe name) the path was the task name, printed as an executable.
+        let tasks = tempfile::tempdir().expect("tempdir");
+        for name in [r"\GoneTask", r"\..\outside"] {
+            let block = block_106(name);
+            let BlockOutcome::Event {
+                record_id: 44,
+                event: Event::FileOpen(event),
+            } = normalize_task_registered_from(&block, Some(tasks.path()))
+            else {
+                panic!("a 106 must be reported, not dropped: {name}");
+            };
+            assert_eq!(event.path, xml::TASK_ACTION_UNKNOWN, "{name}");
+            assert_eq!(
+                event.flags,
+                FLAG_PERSISTENCE_TASK_ARTIFACT | schema::FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN
+            );
+        }
+    }
+
+    #[test]
+    fn task_registration_106_over_the_size_cap_is_not_parsed() {
+        let tasks = tempfile::tempdir().expect("tempdir");
+        let padding = " ".repeat(usize::try_from(xml::MAX_TASK_DEFINITION_BYTES).unwrap());
+        write_task_file(
+            &tasks.path().join("Huge"),
+            &format!(
+                "<Task><Actions><Exec><Command>a.exe</Command></Exec></Actions>{padding}</Task>"
+            ),
+        );
+        let BlockOutcome::Event {
+            record_id: 44,
+            event: Event::FileOpen(event),
+        } = normalize_task_registered_from(&block_106(r"\Huge"), Some(tasks.path()))
+        else {
+            panic!("expected a FileOpen event");
+        };
+        assert_eq!(event.path, xml::TASK_ACTION_UNKNOWN);
+    }
+}

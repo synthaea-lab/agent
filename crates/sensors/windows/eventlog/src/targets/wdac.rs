@@ -63,3 +63,70 @@ pub(crate) fn normalize_wdac_block(block: &str) -> BlockOutcome {
     });
     BlockOutcome::Event { record_id, event }
 }
+
+#[cfg(test)]
+mod tests {
+    use schema::{Event, POLICY_MECHANISM_WDAC, PolicyDenialEvent};
+
+    use super::*;
+    use crate::targets::BlockOutcome;
+
+    fn wdac_block(event_id: u32, data: &str) -> String {
+        format!(
+            "<Event><System><EventID>{event_id}</EventID><EventRecordID>8</EventRecordID></System><EventData>{data}</EventData></Event>"
+        )
+    }
+    const WDAC_DATA: &str = r"<Data Name='File Name'>\Device\HarddiskVolume3\Users\Public\x.dll</Data><Data Name='Process Name'>\Device\HarddiskVolume3\Windows\System32\rundll32.exe</Data><Data Name='SI Signing Scenario'>1</Data>";
+    fn wdac_denial(event_id: u32, data: &str) -> PolicyDenialEvent {
+        match normalize_wdac_block(&wdac_block(event_id, data)) {
+            BlockOutcome::Event {
+                event: Event::PolicyDenial(e),
+                ..
+            } => e,
+            other => panic!("expected a PolicyDenialEvent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wdac_3077_is_an_enforced_denial_and_3076_an_audit_one() {
+        let blocked = wdac_denial(3077, WDAC_DATA);
+        assert_eq!(blocked.mechanism, POLICY_MECHANISM_WDAC);
+        assert!(blocked.enforced);
+        assert_eq!(
+            blocked.object_path.as_deref(),
+            Some(r"\Device\HarddiskVolume3\Users\Public\x.dll")
+        );
+        assert_eq!(
+            blocked.subject_context.as_deref(),
+            Some(r"\Device\HarddiskVolume3\Windows\System32\rundll32.exe")
+        );
+        assert_eq!(blocked.object_class.as_deref(), Some("user-mode"));
+        assert_eq!(blocked.action.as_deref(), Some("load"));
+        assert!(!wdac_denial(3076, WDAC_DATA).enforced);
+    }
+
+    #[test]
+    fn wdac_kernel_scenario_and_unknown_scenario() {
+        let kernel = wdac_denial(3077, &WDAC_DATA.replace(">1<", ">0<"));
+        assert_eq!(kernel.object_class.as_deref(), Some("kernel-mode"));
+        let unknown = wdac_denial(3077, &WDAC_DATA.replace(">1<", ">7<"));
+        assert_eq!(unknown.object_class, None);
+    }
+
+    #[test]
+    fn wdac_without_a_file_name_or_with_another_id_is_skipped() {
+        assert!(matches!(
+            normalize_wdac_block(&wdac_block(
+                3077,
+                "<Data Name='SI Signing Scenario'>1</Data>"
+            )),
+            BlockOutcome::Filtered { record_id: 8 }
+        ));
+        // 3033 (a DLL failed a signing level) is Chrome noise: not subscribed,
+        // and refused here if the filter ever let one through.
+        assert!(matches!(
+            normalize_wdac_block(&wdac_block(3033, WDAC_DATA)),
+            BlockOutcome::Filtered { record_id: 8 }
+        ));
+    }
+}
