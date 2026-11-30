@@ -344,9 +344,17 @@ fn on_process_start(
     let raw_image: String = parser
         .try_parse("ImageName")
         .unwrap_or_else(|_| String::from(UNKNOWN_IMAGE));
+    // `ParentProcessID` is attacker-controlled (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+    // T1134.004); the record header names the real creator. Trust the header for
+    // lineage and keep the claimed pid only when it is a proven spoof.
+    let lineage = kernel_process::ParentLineage::resolve(
+        parser.try_parse("ParentProcessID").unwrap_or(0),
+        record.process_id(),
+    );
     let process = ProcessStart {
         pid,
-        ppid: parser.try_parse("ParentProcessID").unwrap_or(0),
+        ppid: lineage.parent_pid,
+        spoofed_parent_pid: lineage.spoofed_parent_pid,
         image_path: state.normalize_path(&raw_image),
         timestamp_ns: normalize::filetime_to_ns(record.raw_timestamp()),
         generation: kernel_process::sequence_number(parser.try_parse("ProcessSequenceNumber").ok()),

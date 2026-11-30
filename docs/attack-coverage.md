@@ -45,6 +45,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
+| T1134.004 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 | T1548 | 3 | `sigma:rules/sigma/linux/lolbin_shell_breakout.yml`, `sigma:rules/sigma/linux/setcap_shell_uid.yml` |
 | T1548.001 | 3 | `rules:crates/rules/src/privesc.rs` |
 | T1611 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
@@ -68,6 +69,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1553.005 | 3 | `rules:crates/rules/src/download_state.rs` |
 | T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
 | T1562.004 | 3 | `sigma:rules/sigma/windows/firewall_allprofiles_disabled.yml` |
+| T1562.010 | 3 | `sigma:rules/sigma/windows/powershell_v2_downgrade.yml` |
 | T1574.006 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 | T1620 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/memfd_state.rs` |
 
