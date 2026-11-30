@@ -146,6 +146,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1027.010 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1046 | 3 | `rules:crates/rules/src/network_state.rs` |
 | T1048 | 3 | `rules:crates/rules/src/network_state.rs` |
+| T1055.008 | 3 | `rules:crates/rules/src/ptrace_state.rs` |
 | T1059.005 | 3 | `rules:crates/rules/src/amsi.rs` |
 | T1059.007 | 3 | `rules:crates/rules/src/amsi.rs` |
 | T1087.002 | 3 | `rules:crates/rules/src/ldap.rs` |

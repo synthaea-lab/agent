@@ -29,6 +29,7 @@ use crate::{
     memfd_state::MemfdState,
     network_state::NetworkState,
     privesc::IdentityRequests,
+    ptrace_state::PtraceState,
     signature_gate::SignatureGatedAlert,
     sliding::{SlidingCounter, SlidingDistinct},
     staging::StagingState,
@@ -178,6 +179,8 @@ pub struct RuleState {
     ld_trust_extra: Vec<String>,
     /// T1620, the memfd-exec correlation: see [`MemfdState`].
     memfd: MemfdState,
+    /// T1055.008, writes into a process after attaching to it: see [`PtraceState`].
+    ptrace: PtraceState,
 }
 /// Same bound as the correlator's entity table: the realistic live-pid space.
 pub(crate) const PID_COMM_CAP: usize = 65_536;
@@ -223,6 +226,7 @@ impl RuleState {
             own_pid: None,
             ld_trust_extra: Vec::new(),
             memfd: MemfdState::new(),
+            ptrace: PtraceState::new(),
         }
     }
 
@@ -1098,6 +1102,12 @@ impl RuleState {
             return Vec::new();
         }
         vec![alert]
+    }
+
+    /// To be called for every `PtraceEvent` in the stream (Linux): T1055.008, a write into
+    /// another process after attaching to it, see [`PtraceState::on_ptrace`].
+    pub fn on_ptrace(&mut self, event: &schema::PtraceEvent) -> Vec<Alert> {
+        self.ptrace.on_ptrace(event)
     }
 
     /// To be called for every `RemoteThreadEvent` in the stream (Windows, <https://github.com/synthaea-lab/agent/issues/41>):
