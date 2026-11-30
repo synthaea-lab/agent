@@ -165,7 +165,12 @@ the rules deterministic under replay and in tests.
 LISTENER-DRIFT and POLICY-DENIAL-DRIFT alert on a *new shape*, not on volume:
 
 - **Listeners** are keyed on `(local_addr, local_port, protocol)`. The protocol is part of the
-  key because a UDP and a TCP listener on the same port are different services.
+  key because a UDP and a TCP listener on the same port are different services. The two
+  wildcard addresses, `0.0.0.0` and `::`, are one address in the key: a program that listens
+  on every interface is one service even when the stack answers with an IPv4 and an IPv6
+  socket (`ncat`, and any server on a host with `bindv6only=0`), so it raises one alert, and a
+  baseline that holds one of the two covers the other. A specific address stays apart:
+  `127.0.0.1:p` and `0.0.0.0:p` are different exposures.
   `RuleState::seed_listen_ports` fills the baseline from one startup snapshot. Otherwise every
   service already listening when the agent starts would look like a planted backdoor on the
   first poll.

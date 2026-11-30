@@ -219,7 +219,7 @@ Live status and ordering are on the [project board](https://github.com/orgs/synt
 
 - UDP bound-socket snapshots (partial, Netlink). See [sensors/linux/netlink.md#listening-sockets](sensors/linux/netlink.md#listening-sockets).
 - UDP bound-socket snapshots (planned, Socket table). See [sensors/macos/sockets.md#gaps](sensors/macos/sockets.md#gaps).
-- LISTENER-DRIFT keyed on protocol, seeded from a startup snapshot (partial, Rule engine). See [detection/rules.md#first-seen-shapes](detection/rules.md#first-seen-shapes).
+- LISTENER-DRIFT keyed on protocol, with `0.0.0.0` and `::` as one wildcard address, seeded from a startup snapshot (partial, Rule engine). See [detection/rules.md#first-seen-shapes](detection/rules.md#first-seen-shapes).
 
 ### [#42](https://github.com/synthaea-lab/agent/issues/42) macOS: Endpoint Security system extension path for watchdog tamper resistance
 

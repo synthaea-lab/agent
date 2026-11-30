@@ -199,7 +199,7 @@ a systemd unit new on the host, and the macOS sensor for a BTM launch item:
 | `FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN` | set with the above when the task action could not be read |
 | `FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT` | Windows 4702 task updated (the rule also requires a suspicious action path) |
 | `FLAG_PERSISTENCE_ACCOUNT_ARTIFACT` | Windows 4720 local account created |
-| `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` | start of a systemd unit whose definition is new on the host: its files changed within a day, or no file defines it (an approximation of install) |
+| `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` | start of a systemd unit whose definition is new on the host: its files changed within a day, or no file defines it, except a `.scope` or `.slice` (an approximation of install) |
 | `FLAG_PERSISTENCE_BTM_ARTIFACT` | macOS Background Task Management launch-item registration |
 | `FLAG_APPLICATION_BLOCKED` | retired (AppLocker now emits `PolicyDenial`). The bit stays reserved so it is never reassigned. |
 

@@ -9,6 +9,13 @@
 //! changed within [`RECENTLY_DEFINED`] of the start, or it has no file at all (a transient
 //! unit). A unit the distribution installed long ago and a timer starts today is routine.
 //!
+//! A unit a `systemd --user` manager starts is looked up in the user unit directories, not the
+//! system ones: Rocky and Fedora ship `grub-boot-success.service` in `/usr/lib/systemd/user`,
+//! and read against the system directories it had no file and passed for a transient unit.
+//! `.scope` and `.slice` units are never reported: the manager builds them at run time, no unit
+//! file defines one and none survives a boot, so a login session (`session-14.scope`) is not
+//! persistence, however many a host opens.
+//!
 //! Until 2026-11-28 "new" meant "first start this agent process has seen", so every unit
 //! started once per agent lifetime alerted: Debian's `apt-daily.service`, started by its
 //! timer, did in the lab.
@@ -33,6 +40,14 @@ pub trait UnitDefinitions {
     /// Seconds since the Unix epoch at which the newest file defining `unit` last changed,
     /// or `None` when no file defines it.
     fn last_changed_secs(&self, unit: &str) -> Option<u64>;
+
+    /// The same for a unit started by the manager that `user_manager` names: a `systemd --user`
+    /// manager reads other directories than the system one. The default answers as the system
+    /// manager would, for a source that does not tell the two apart.
+    fn last_changed_secs_for(&self, unit: &str, user_manager: bool) -> Option<u64> {
+        let _ = user_manager;
+        self.last_changed_secs(unit)
+    }
 }
 
 /// Reports the first start of each unit whose definition is new on the host.
@@ -76,6 +91,9 @@ impl<D: UnitDefinitions> UnitPersistenceTracker<D> {
             return None;
         };
         let unit = unit.clone()?;
+        if is_runtime_cgroup_unit(&unit) {
+            return None;
+        }
         if self.reported.contains(&unit) || !self.is_new_on_the_host(&unit, record) {
             return None;
         }
@@ -112,14 +130,21 @@ impl<D: UnitDefinitions> UnitPersistenceTracker<D> {
     fn is_new_on_the_host(&self, unit: &str, record: &JournalRecord) -> bool {
         let started_secs = record.realtime_us / 1_000_000;
         self.definitions
-            .last_changed_secs(unit)
+            .last_changed_secs_for(unit, record.from_user_manager)
             .is_none_or(|changed_secs| {
                 started_secs.saturating_sub(changed_secs) <= RECENTLY_DEFINED_SECS
             })
     }
 }
 
-/// The unit files of this host's system manager.
+/// Whether `unit` is a cgroup container the manager builds at run time: a login session
+/// (`session-14.scope`), a user's slice (`user-1000.slice`). No unit file defines one, which is
+/// what would make [`UnitPersistenceTracker`] take it for a transient unit.
+fn is_runtime_cgroup_unit(unit: &str) -> bool {
+    unit.ends_with(".scope") || unit.ends_with(".slice")
+}
+
+/// The unit files of this host's system manager and of the `systemd --user` managers.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HostUnitDefinitions;
 
@@ -136,6 +161,19 @@ const UNIT_DIRECTORIES: &[&str] = &[
     "/run/systemd/generator.early",
     "/run/systemd/generator",
     "/run/systemd/generator.late",
+];
+
+/// Where a `systemd --user` manager reads unit files the distribution or the administrator
+/// installed. A user's own `~/.config/systemd/user` is left out on purpose: a unit there is
+/// the user's, written by the user or by whoever runs as them, so it has no file here and is
+/// reported when it starts.
+#[cfg(unix)]
+const USER_UNIT_DIRECTORIES: &[&str] = &[
+    "/etc/systemd/user",
+    "/run/systemd/user",
+    "/usr/local/lib/systemd/user",
+    "/usr/lib/systemd/user",
+    "/lib/systemd/user",
 ];
 
 /// The file names that can define `unit`: its own, and its template's for an instance
@@ -157,17 +195,34 @@ impl UnitDefinitions for HostUnitDefinitions {
     /// The newest inode change among the unit's files and its drop-ins, in every directory:
     /// the change time, not the modification time, which `touch` can set to the past.
     fn last_changed_secs(&self, unit: &str) -> Option<u64> {
-        let names = defining_names(unit);
-        UNIT_DIRECTORIES
-            .iter()
-            .flat_map(|directory| {
-                names
-                    .iter()
-                    .map(move |name| std::path::Path::new(directory).join(name))
-            })
-            .filter_map(|unit_file| newest_change_secs(&unit_file))
-            .max()
+        newest_change_in(UNIT_DIRECTORIES, unit)
     }
+
+    fn last_changed_secs_for(&self, unit: &str, user_manager: bool) -> Option<u64> {
+        newest_change_in(
+            if user_manager {
+                USER_UNIT_DIRECTORIES
+            } else {
+                UNIT_DIRECTORIES
+            },
+            unit,
+        )
+    }
+}
+
+/// The newest change among the files that define `unit` in any of `directories`.
+#[cfg(unix)]
+fn newest_change_in(directories: &[&str], unit: &str) -> Option<u64> {
+    let names = defining_names(unit);
+    directories
+        .iter()
+        .flat_map(|directory| {
+            names
+                .iter()
+                .map(move |name| std::path::Path::new(directory).join(name))
+        })
+        .filter_map(|unit_file| newest_change_secs(&unit_file))
+        .max()
 }
 
 #[cfg(not(unix))]
@@ -232,6 +287,20 @@ mod tests {
         }
     }
 
+    /// A unit file only the user manager's directories hold, as `grub-boot-success.service`
+    /// is on Rocky and Fedora: old, and absent from the system directories.
+    struct UserUnitOnly(u64);
+
+    impl UnitDefinitions for UserUnitOnly {
+        fn last_changed_secs(&self, _unit: &str) -> Option<u64> {
+            None
+        }
+
+        fn last_changed_secs_for(&self, _unit: &str, user_manager: bool) -> Option<u64> {
+            user_manager.then_some(self.0)
+        }
+    }
+
     const DAY_SECS: u64 = 24 * 60 * 60;
     /// A start a year after the epoch, so a definition can be older than it.
     const STARTED_SECS: u64 = 365 * DAY_SECS;
@@ -273,6 +342,88 @@ mod tests {
         let (record, event) = started("skewed.service");
         let mut tracker = UnitPersistenceTracker::reading(ChangedAt(STARTED_SECS + 60));
         assert!(tracker.observe(&record, &event).is_some());
+    }
+
+    #[test]
+    fn a_login_session_scope_and_a_slice_are_never_reported() {
+        // No file defines either, which would pass for a transient unit; every SSH login
+        // opens a session scope.
+        let record = record_with(&[]);
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
+        for unit in [
+            "session-14.scope",
+            "init.scope",
+            "user-1000.slice",
+            "background.slice",
+        ] {
+            let event = JournalEvent::UnitStarted {
+                unit: Some(unit.into()),
+            };
+            assert!(tracker.observe(&record, &event).is_none(), "{unit}");
+        }
+    }
+
+    #[test]
+    fn a_transient_service_is_still_reported() {
+        // `systemd-run` makes a `.service` with no file: that stays a finding.
+        let record = record_with(&[]);
+        let event = JournalEvent::UnitStarted {
+            unit: Some("run-r1234.service".into()),
+        };
+        let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
+        assert!(tracker.observe(&record, &event).is_some());
+    }
+
+    fn started_by_the_user_manager(unit: &str) -> (JournalRecord, JournalEvent) {
+        let realtime_us = (STARTED_SECS * 1_000_000).to_string();
+        let record = record_with(&[
+            ("__REALTIME_TIMESTAMP", &realtime_us),
+            ("USER_UNIT", unit),
+            ("_COMM", "systemd"),
+        ]);
+        assert!(record.from_user_manager);
+        let event = JournalEvent::UnitStarted {
+            unit: Some(unit.into()),
+        };
+        (record, event)
+    }
+
+    #[test]
+    fn a_user_manager_unit_the_distribution_installed_long_ago_is_not_reported() {
+        let (record, event) = started_by_the_user_manager("grub-boot-success.service");
+        let mut tracker =
+            UnitPersistenceTracker::reading(UserUnitOnly(STARTED_SECS - 90 * DAY_SECS));
+        assert!(tracker.observe(&record, &event).is_none());
+    }
+
+    #[test]
+    fn a_user_manager_unit_changed_within_the_last_day_is_reported() {
+        let (record, event) = started_by_the_user_manager("backdoor.service");
+        let mut tracker = UnitPersistenceTracker::reading(UserUnitOnly(STARTED_SECS - 60));
+        assert!(tracker.observe(&record, &event).is_some());
+    }
+
+    #[test]
+    fn the_system_manager_does_not_read_the_user_directories() {
+        // The same name started by the system manager has no file there: still transient.
+        let (record, event) = started("grub-boot-success.service");
+        let mut tracker =
+            UnitPersistenceTracker::reading(UserUnitOnly(STARTED_SECS - 90 * DAY_SECS));
+        assert!(tracker.observe(&record, &event).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_user_unit_directories_are_distribution_ones_and_not_a_home_directory() {
+        assert!(USER_UNIT_DIRECTORIES.contains(&"/usr/lib/systemd/user"));
+        assert!(
+            USER_UNIT_DIRECTORIES
+                .iter()
+                .all(|directory| directory.starts_with("/usr")
+                    || directory.starts_with("/etc")
+                    || directory.starts_with("/run")
+                    || directory.starts_with("/lib"))
+        );
     }
 
     #[cfg(unix)]

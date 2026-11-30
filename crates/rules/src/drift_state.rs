@@ -2,7 +2,7 @@
 //! that alert on the first sighting of a listener or a policy-denial shape. See
 //! `docs/detection/rules.md#first-seen-shapes` for the keys and the alert budget.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use schema::{
     ListenPortEvent, POLICY_MECHANISM_APPLOCKER, POLICY_MECHANISM_SELINUX, POLICY_MECHANISM_WDAC,
@@ -39,6 +39,23 @@ struct PolicyDenialBudget {
     shed: u64,
 }
 
+/// The dedup key of a listener: the wildcard addresses `0.0.0.0` and `::` are one address.
+///
+/// A program that listens on every interface asks for one socket, and a dual-stack
+/// implementation (`ncat`, most servers on a Linux host with `bindv6only=0`) answers with two
+/// listeners: `0.0.0.0:p` and `:::p`. The poll and the `listen(2)` call each report both, so
+/// keyed on the raw address they were two findings for one service, and a baseline that held
+/// only the IPv6 wildcard of `sshd` did not cover its IPv4 one. Specific addresses stay apart:
+/// `127.0.0.1:p` and `0.0.0.0:p` are different exposures.
+fn listener_key(local_addr: IpAddr, local_port: u16, protocol: u8) -> (IpAddr, u16, u8) {
+    let addr = if local_addr.is_unspecified() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        local_addr
+    };
+    (addr, local_port, protocol)
+}
+
 /// The permission set of an AVC denial in canonical form for the dedup key: whitespace-separated
 /// permissions, sorted and deduplicated, so `read write`, `write read` and `read  write` are one
 /// shape. The wire value (`PolicyDenialEvent::action`) stays as the kernel wrote it.
@@ -51,9 +68,9 @@ fn normalized_permissions(action: &str) -> String {
 
 /// The listeners and policy-denial shapes seen this run, and the per-subject alert budgets.
 pub(crate) struct DriftState {
-    /// (`local_addr`, `local_port`, `protocol`) → seen. `protocol` is the IP protocol number
-    /// ([`schema::ListenPortEvent::protocol`]): a TCP and a UDP listener on one port are two
-    /// shapes. Pre-filled by [`Self::seed_listen_ports`]. LRU-bounded.
+    /// [`listener_key`] (`local_addr`, `local_port`, `protocol`) → seen. `protocol` is the IP
+    /// protocol number ([`schema::ListenPortEvent::protocol`]): a TCP and a UDP listener on one
+    /// port are two shapes. Pre-filled by [`Self::seed_listen_ports`]. LRU-bounded.
     known_listeners: BoundedMap<(IpAddr, u16, u8), ()>,
     /// [`PolicyDenialKey`] → seen: the shapes that already alerted. The key is per mechanism
     /// (`SELinux` type triple, class and [`normalized_permissions`]; `AppLocker`/WDAC the
@@ -93,8 +110,9 @@ impl DriftState {
 
     /// Pre-fills the LISTENER-DRIFT baseline: see [`crate::RuleState::seed_listen_ports`].
     pub(crate) fn seed_listen_ports(&mut self, ports: impl IntoIterator<Item = (IpAddr, u16, u8)>) {
-        for key in ports {
-            self.known_listeners.insert(key, ());
+        for (addr, port, protocol) in ports {
+            self.known_listeners
+                .insert(listener_key(addr, port, protocol), ());
         }
     }
 
@@ -102,7 +120,7 @@ impl DriftState {
     /// existing tag in this crate; no better precedent for "a new listener
     /// appeared" exists here yet, calibratable later) — a listening socket that
     /// wasn't in the startup baseline ([`Self::seed_listen_ports`]) nor already
-    /// alerted on this run. One alert per (`local_addr`, `local_port`, `protocol`): the
+    /// alerted on this run. One alert per ([`listener_key`] address, `local_port`, `protocol`): the
     /// second poll to see the same listener is expected (a poll-based source re-reports
     /// it every cycle while it stays open, same reasoning as
     /// [`crate::network_state::NetworkState`]'s BEACON flow dedup), not a second finding — and a TCP and a UDP
@@ -150,7 +168,7 @@ impl DriftState {
         local_port: u16,
         protocol: u8,
     ) -> Option<Alert> {
-        let key = (local_addr, local_port, protocol);
+        let key = listener_key(local_addr, local_port, protocol);
         if self.known_listeners.get(&key).is_some() {
             return None;
         }

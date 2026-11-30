@@ -1183,6 +1183,84 @@ fn a_listen_call_whose_address_the_sensor_did_not_resolve_is_not_judged() {
     assert!(state.on_socket_listen(&listen_call(None)).is_empty());
 }
 
+const IPV4_WILDCARD: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+const IPV6_WILDCARD: std::net::IpAddr = std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+
+/// A listener polled on `local_addr`, whatever its family.
+fn listen_port_event_on(local_addr: std::net::IpAddr, local_port: u16) -> ListenPortEvent {
+    ListenPortEvent {
+        local_addr,
+        ..listen_port_event_full(4242, "nc", [0, 0, 0, 0], local_port, 0)
+    }
+}
+
+#[test]
+fn a_dual_stack_wildcard_listener_alerts_once_whichever_family_is_seen_first() {
+    for (first, second) in [
+        (IPV4_WILDCARD, IPV6_WILDCARD),
+        (IPV6_WILDCARD, IPV4_WILDCARD),
+    ] {
+        let mut state = RuleState::new();
+        let alerts = state.on_listen_port(&listen_port_event_on(first, 4444));
+        assert_eq!(alerts.len(), 1, "{first} is new");
+        assert_eq!(alerts[0].technique, "T1571");
+        assert!(
+            state
+                .on_listen_port(&listen_port_event_on(second, 4444))
+                .is_empty(),
+            "{second} is the other half of the same listener, not a second finding"
+        );
+    }
+}
+
+#[test]
+fn a_baseline_with_only_the_ipv6_wildcard_covers_the_ipv4_wildcard_of_the_same_port() {
+    let mut state = RuleState::new();
+    state.seed_listen_ports([(IPV6_WILDCARD, 22, schema::IPPROTO_TCP)]);
+    assert!(
+        state
+            .on_listen_port(&listen_port_event_on(IPV4_WILDCARD, 22))
+            .is_empty()
+    );
+    assert!(state.on_socket_listen(&listen_call(Some(22))).is_empty());
+}
+
+#[test]
+fn a_specific_address_is_not_folded_into_the_wildcard() {
+    let mut state = RuleState::new();
+    let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        state
+            .on_listen_port(&listen_port_event_on(loopback, 4445))
+            .len(),
+        1
+    );
+    assert_eq!(
+        state
+            .on_listen_port(&listen_port_event_on(IPV4_WILDCARD, 4445))
+            .len(),
+        1,
+        "a loopback listener and an every-interface listener are different exposures"
+    );
+}
+
+#[test]
+fn a_wildcard_listener_on_another_port_still_alerts() {
+    let mut state = RuleState::new();
+    assert_eq!(
+        state
+            .on_listen_port(&listen_port_event_on(IPV4_WILDCARD, 4444))
+            .len(),
+        1
+    );
+    assert_eq!(
+        state
+            .on_listen_port(&listen_port_event_on(IPV6_WILDCARD, 4446))
+            .len(),
+        1
+    );
+}
+
 fn svchost_listener(protocol: u8, port: u16) -> ListenPortEvent {
     ListenPortEvent {
         protocol,
