@@ -65,15 +65,15 @@ fn cmd_apply_release(
 /// of them: whether it is required, and what leaving it out means, differs per subcommand.
 #[derive(clap::Args)]
 struct TlsArgs {
-    /// Client mTLS certificate (PEM) to present to the control plane. Without `--server` it
-    /// replaces `server.mtls_cert` from `agent.toml`; a server named with `--server` is
-    /// presented only the certificate given here, never the configured one, and without one it
-    /// connects without mTLS (a dev server, or a server that authenticates another way).
-    #[arg(long)]
+    /// Client mTLS certificate (PEM) to present to the control plane, given with its `--key`.
+    /// Without `--server` the pair replaces `server.mtls_cert`/`mtls_key` from `agent.toml`; a
+    /// server named with `--server` is presented only the pair given here, never the configured
+    /// one, and without one it connects without mTLS (a dev server, or a server that
+    /// authenticates another way).
+    #[arg(long, requires = "key")]
     cert: Option<std::path::PathBuf>,
-    /// Client mTLS private key (PEM), the one of `--cert`. Without `--server` it replaces
-    /// `server.mtls_key` from `agent.toml`.
-    #[arg(long)]
+    /// Client mTLS private key (PEM), the one of `--cert`, given with it.
+    #[arg(long, requires = "cert")]
     key: Option<std::path::PathBuf>,
     /// PEM bundle of the only CA(s) trusted for the control plane's certificate, for one on a
     /// private CA. Left unset, `server.ca_cert` from `agent.toml`; with neither, the built-in
@@ -94,8 +94,8 @@ impl TlsArgs {
         ControlPlaneEndpoint::resolve(
             ControlPlaneOverrides {
                 server,
-                cert,
-                key,
+                // Parsing refuses one half without the other (`requires`): both, or neither.
+                client_cert: cert.zip(key),
                 ca_cert,
             },
             configured,
@@ -150,10 +150,6 @@ enum Command {
     /// (no event capture and no persistent effect).
     Status,
     /// Loads the collectors and runs detection until Ctrl-C.
-    // `run` and `apply-release` refuse half a client certificate when parsing; the content and
-    // rotation subcommands take one and pair it with the configured other half.
-    #[command(mut_arg("cert", |cert| cert.requires("key")))]
-    #[command(mut_arg("key", |key| key.requires("cert")))]
     Run {
         /// JSON-Lines file alerts are appended to.
         #[arg(long, default_value = "alerts.ndjson")]
@@ -301,8 +297,6 @@ enum Command {
     /// service onto it (issue #30). The new release starts on
     /// probation: the watchdog rolls it back and bans it if the agent never shows
     /// progress. Linux only.
-    #[command(mut_arg("cert", |cert| cert.requires("key")))]
-    #[command(mut_arg("key", |key| key.requires("cert")))]
     #[cfg_attr(feature = "test-key", command(mut_arg("allow_test_key", |arg| arg.help(
         "Acknowledge that this build verifies releases against the public test key, so anyone \
          who can serve the release routes can get code run as root. Exists only in a \
@@ -672,38 +666,34 @@ mod cli_tests {
         }
     }
 
+    /// The content and rotation subcommands once took one half and paired it with the configured
+    /// other half, while `run` and `apply-release` refused it: one rule now, on every subcommand.
     #[test]
-    fn run_and_apply_release_refuse_a_certificate_without_its_key_and_the_reverse() {
-        for subcommand in ["run", "apply-release"] {
-            let server = ["--server", "https://cp.example"];
-            for flag in [["--cert", "/pki/c.crt"], ["--key", "/pki/c.key"]] {
-                let args: Vec<&str> = [subcommand].into_iter().chain(server).chain(flag).collect();
-                assert_eq!(
-                    rejection(&args),
-                    ErrorKind::MissingRequiredArgument,
-                    "{args:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_content_and_rotation_subcommands_take_a_certificate_or_a_key_alone() {
+    fn every_subcommand_refuses_a_certificate_without_its_key_and_the_reverse() {
         for leading in [
+            &["run", "--server", "https://cp.example"][..],
+            &["apply-release", "--server", "https://cp.example"],
             &[
                 "check-content-manifest",
                 "--server",
                 "https://cp.example",
                 "--ring",
                 "prod",
-            ][..],
+            ],
             &["apply-content-manifest"],
             &["apply-key-rotation"],
         ] {
             for flag in [["--cert", "/pki/c.crt"], ["--key", "/pki/c.key"]] {
                 let args: Vec<&str> = leading.iter().copied().chain(flag).collect();
-                assert!(parse(&args).is_ok(), "{args:?}");
+                assert_eq!(
+                    rejection(&args),
+                    ErrorKind::MissingRequiredArgument,
+                    "{args:?}"
+                );
             }
+            let both = [["--cert", "/pki/c.crt"], ["--key", "/pki/c.key"]].concat();
+            let args: Vec<&str> = leading.iter().copied().chain(both).collect();
+            assert!(parse(&args).is_ok(), "{args:?}");
         }
     }
 

@@ -1,9 +1,11 @@
 //! The control plane a command talks to, resolved once from its command line and `agent.toml`.
 //!
-//! Every command follows the same rule (#658): a server named with `--server` is presented the
+//! Every command follows the same rules (#658). A server named with `--server` is presented the
 //! client certificate the command line gives and never the configured one, because a
 //! certificate is a credential; the CA is a trust anchor that can only make verification
-//! stricter, so it applies to either server.
+//! stricter, so it applies to either server. A client certificate is a pair: the command line
+//! gives both halves or neither, and never completes one with the other configured half, which
+//! would present a key that may not be the certificate's.
 
 use std::path::PathBuf;
 
@@ -15,10 +17,8 @@ pub struct ControlPlaneOverrides {
     /// `--server`: the control plane's base URL. `None` means this install's own,
     /// `server.control_plane_url`.
     pub server: Option<String>,
-    /// `--cert`: the client certificate to present (PEM).
-    pub cert: Option<PathBuf>,
-    /// `--key`: the private key of the client certificate (PEM).
-    pub key: Option<PathBuf>,
+    /// `--cert` and `--key`: the client certificate to present and its private key (PEM).
+    pub client_cert: Option<(PathBuf, PathBuf)>,
     /// `--ca-cert`: PEM bundle of the only CA(s) trusted for the server's certificate.
     pub ca_cert: Option<PathBuf>,
 }
@@ -38,16 +38,15 @@ pub struct ControlPlaneEndpoint {
 
 impl ControlPlaneEndpoint {
     /// Reconciles `overrides` with `configured`. Without `--server` it is this install's own
-    /// control plane with the configured mTLS pair, `--cert` and `--key` each replacing their
-    /// half of it. With `--server` it is exactly that server, with a client certificate only
-    /// when both `--cert` and `--key` are given. The CA is `--ca-cert`, else `server.ca_cert`,
-    /// else none, for either server.
+    /// control plane with the configured mTLS pair, or the pair `--cert`/`--key` give in its
+    /// place. With `--server` it is exactly that server, with a client certificate only when
+    /// the command line gives one. The CA is `--ca-cert`, else `server.ca_cert`, else none,
+    /// for either server.
     #[must_use]
     pub fn resolve(overrides: ControlPlaneOverrides, configured: &config::ServerConfig) -> Self {
         let ControlPlaneOverrides {
             server,
-            cert,
-            key,
+            client_cert,
             ca_cert,
         } = overrides;
         let ca_cert = ca_cert.or_else(|| configured.ca_cert.clone());
@@ -55,15 +54,13 @@ impl ControlPlaneEndpoint {
             Some(url) => Self {
                 url,
                 ca_cert,
-                client_cert: cert.zip(key),
+                client_cert,
             },
             None => Self {
                 url: configured.control_plane_url.clone(),
                 ca_cert,
-                client_cert: Some((
-                    cert.unwrap_or_else(|| configured.mtls_cert.clone()),
-                    key.unwrap_or_else(|| configured.mtls_key.clone()),
-                )),
+                client_cert: client_cert
+                    .or_else(|| Some((configured.mtls_cert.clone(), configured.mtls_key.clone()))),
             },
         }
     }
@@ -147,36 +144,27 @@ mod tests {
     }
 
     #[test]
-    fn a_server_named_by_hand_gets_a_client_certificate_only_with_both_halves() {
-        let both = ControlPlaneOverrides {
-            cert: path("/pki/c.crt"),
-            key: path("/pki/c.key"),
-            ..named("https://lab")
-        };
-        let cert_only = ControlPlaneOverrides {
-            cert: path("/pki/c.crt"),
+    fn a_server_named_by_hand_is_presented_the_pair_the_command_line_gives() {
+        let overrides = ControlPlaneOverrides {
+            client_cert: pair("/pki/c.crt", "/pki/c.key"),
             ..named("https://lab")
         };
         assert_eq!(
-            ControlPlaneEndpoint::resolve(both, &configured()).client_cert,
+            ControlPlaneEndpoint::resolve(overrides, &configured()).client_cert,
             pair("/pki/c.crt", "/pki/c.key")
-        );
-        assert_eq!(
-            ControlPlaneEndpoint::resolve(cert_only, &configured()).client_cert,
-            None
         );
     }
 
     #[test]
-    fn an_explicit_cert_overrides_the_configured_one_but_keeps_the_configured_key() {
+    fn a_pair_on_the_command_line_replaces_the_configured_pair_whole() {
         let overrides = ControlPlaneOverrides {
-            cert: path("/tmp/other.crt"),
+            client_cert: pair("/tmp/other.crt", "/tmp/other.key"),
             ..ControlPlaneOverrides::default()
         };
         let endpoint = ControlPlaneEndpoint::resolve(overrides, &configured());
         assert_eq!(
             endpoint.client_cert,
-            pair("/tmp/other.crt", CONFIGURED_PAIR.1)
+            pair("/tmp/other.crt", "/tmp/other.key")
         );
     }
 
