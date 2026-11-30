@@ -175,3 +175,146 @@ pub(crate) fn normalize_defender_block(block: &str) -> BlockOutcome {
         event: Event::Defender(event),
     }
 }
+
+#[cfg(test)]
+mod tests {
+
+    use schema::{DefenderEvent, DefenderEventKind, Event};
+
+    use super::*;
+    use crate::targets::{BlockOutcome, defender::DEFENDER_PATH_MAX_CHARS};
+
+    fn defender_block(event_id: u32, data: &str) -> String {
+        format!(
+            "<Event><System><EventID>{event_id}</EventID><EventRecordID>31</EventRecordID></System><EventData>{data}</EventData></Event>"
+        )
+    }
+
+    fn defender_event(block: &str) -> DefenderEvent {
+        match normalize_defender_block(block) {
+            BlockOutcome::Event {
+                record_id: 31,
+                event: Event::Defender(e),
+            } => e,
+            other => panic!("expected a DefenderEvent, got {other:?}"),
+        }
+    }
+
+    fn skipped(block: &str) -> bool {
+        matches!(
+            normalize_defender_block(block),
+            BlockOutcome::Filtered { record_id: 31 }
+        )
+    }
+
+    const DETECTION: &str = "<Data Name='Detection ID'>{AAAA}</Data><Data Name='Threat Name'>Trojan:Win32/Lab.A</Data><Data Name='Severity ID'>5</Data><Data Name='Category ID'>8</Data><Data Name='Process Name'>Unknown</Data><Data Name='Detection User'>LAB\\alice</Data><Data Name='Path'>file:_C:\\Users\\Public\\x.exe</Data><Data Name='Action ID'>9</Data>";
+
+    #[test]
+    fn a_detection_keeps_ids_and_drops_the_action_of_a_non_remediation() {
+        let e = defender_event(&defender_block(1116, DETECTION));
+        assert_eq!(e.kind, DefenderEventKind::Detection);
+        assert_eq!(e.threat_name.as_deref(), Some("Trojan:Win32/Lab.A"));
+        assert_eq!((e.severity_id, e.category_id), (Some(5), Some(8)));
+        assert_eq!(
+            e.action_id, None,
+            "1116 carries `Action ID` 9 = not applicable"
+        );
+        assert_eq!(e.user.as_deref(), Some(r"LAB\alice"));
+        assert_eq!(e.process_name, None);
+        assert_eq!(e.meta.pid, 0);
+        let r = defender_event(&defender_block(1117, &DETECTION.replace(">9<", ">3<")));
+        assert_eq!(r.kind, DefenderEventKind::Remediation);
+        assert_eq!(r.action_id, Some(3));
+    }
+
+    #[test]
+    fn a_command_line_detection_path_is_cut() {
+        let long = "x".repeat(DEFENDER_PATH_MAX_CHARS * 3);
+        let data = format!(
+            "<Data Name='Threat Name'>HackTool:Win32/Lab.B</Data><Data Name='Path'>CmdLine:_{long}</Data>"
+        );
+        let e = defender_event(&defender_block(1116, &data));
+        assert_eq!(e.path.unwrap().chars().count(), DEFENDER_PATH_MAX_CHARS);
+    }
+
+    #[test]
+    fn a_detection_without_a_threat_name_is_skipped() {
+        assert!(skipped(&defender_block(
+            1116,
+            "<Data Name='Severity ID'>4</Data>"
+        )));
+    }
+
+    #[test]
+    fn protection_turned_off_uses_fixed_english_labels() {
+        for (id, label) in [
+            (5001, "real-time protection"),
+            (5010, "spyware scanning"),
+            (5012, "virus scanning"),
+        ] {
+            let e = defender_event(&defender_block(
+                id,
+                "<Data Name='Product Name'>Antivirus Microsoft Defender</Data>",
+            ));
+            assert_eq!(e.kind, DefenderEventKind::ProtectionDisabled, "{id}");
+            assert_eq!(e.setting.as_deref(), Some(label), "{id}");
+        }
+    }
+
+    #[test]
+    fn an_exclusion_added_keeps_path_and_value() {
+        let data = r"<Data Name='Old Value'></Data><Data Name='New Value'>HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\Users\Public = 0x0</Data>";
+        let e = defender_event(&defender_block(5007, data));
+        assert_eq!(e.kind, DefenderEventKind::ConfigChanged);
+        assert_eq!(
+            e.setting.as_deref(),
+            Some(r"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\Users\Public")
+        );
+        assert_eq!((e.old_value, e.new_value.as_deref()), (None, Some("0x0")));
+    }
+
+    #[test]
+    fn an_exclusion_removed_is_reported_from_the_old_side() {
+        let data = r"<Data Name='Old Value'>HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Extensions\.zip = 0x0</Data><Data Name='New Value'></Data>";
+        let e = defender_event(&defender_block(5007, data));
+        assert_eq!(
+            e.setting.as_deref(),
+            Some(r"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Extensions\.zip")
+        );
+        assert_eq!((e.old_value.as_deref(), e.new_value), (Some("0x0"), None));
+    }
+
+    #[test]
+    fn a_protection_switch_change_carries_both_values() {
+        let data = r"<Data Name='Old Value'>HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection\DisableRealtimeMonitoring = 0x0</Data><Data Name='New Value'>HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection\DisableRealtimeMonitoring = 0x1</Data>";
+        let e = defender_event(&defender_block(5007, data));
+        assert!(e.setting.unwrap().ends_with(r"\DisableRealtimeMonitoring"));
+        assert_eq!(
+            (e.old_value.as_deref(), e.new_value.as_deref()),
+            (Some("0x0"), Some("0x1"))
+        );
+    }
+
+    #[test]
+    fn the_5007_start_up_flood_is_filtered_out() {
+        // The values that were 40 % of the lab host's whole channel.
+        for noise in [
+            r"HKLM\SOFTWARE\Microsoft\Windows Defender\IsServiceRunning = 0x1",
+            r"HKLM\SOFTWARE\Microsoft\Windows Defender\Diagnostics\InitializingComponentProgress = LoadingEngine",
+            r"HKLM\SOFTWARE\Microsoft\Windows Defender\CoreService\WdConfigHash = 0x8FF20051",
+            r"HKLM\SOFTWARE\Microsoft\Windows Defender\ServiceStartStates = 0x1",
+        ] {
+            let data =
+                format!("<Data Name='Old Value'></Data><Data Name='New Value'>{noise}</Data>");
+            assert!(skipped(&defender_block(5007, &data)), "{noise}");
+        }
+    }
+
+    #[test]
+    fn a_5007_without_any_value_is_skipped_and_unknown_ids_too() {
+        assert!(skipped(&defender_block(5007, "")));
+        assert!(skipped(&defender_block(1234, DETECTION)));
+    }
+
+    // ── WDAC ────────────────────────────────────────────────────────────────
+}
