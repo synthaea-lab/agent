@@ -411,6 +411,7 @@ mod coverage;
 mod credfiles;
 mod egressdomain;
 mod impact_context;
+mod kernel_module;
 mod linux;
 mod logon;
 mod lsass;

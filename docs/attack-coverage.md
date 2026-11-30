@@ -156,6 +156,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1482 | 3 | `rules:crates/rules/src/ldap.rs` |
 | T1486 | 3 | `rules:crates/rules/src/impact_state.rs` |
 | T1505.003 | 1, 6 | `correlator:crates/correlator/src/rules.rs`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
+| T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1548.003 | 3 | `rules:crates/rules/src/sudo.rs`, `sigma:rules/sigma/linux/sudo_vim_shell_escape.yml` |
 | T1557 | 3 | `rules:crates/rules/src/ntlm.rs` |
 | T1558 | 3 | `rules:crates/rules/src/stateless/credential_access.rs` |
