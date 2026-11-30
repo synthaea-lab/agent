@@ -562,6 +562,12 @@ pub const DISPATCH_CONNECT: u32 = 3;
 pub const DISPATCH_WRITE: u32 = 4;
 /// See [`DISPATCH_CONNECT`].
 pub const DISPATCH_SENDTO: u32 = 16;
+/// Handler id of `openat2(2)` (5.6+, #349). It shares `openat`'s `FileOpenEvent` shape and path
+/// filter, differing only in where the flags sit — `openat` keeps them in a register, `openat2`
+/// in the caller's `struct open_how` — so it is a handler of its own, not an `openat` alias. The
+/// eBPF router and userspace both name it, so a renumbering is a compile error, not a route that
+/// silently stops.
+pub const DISPATCH_OPENAT2: u32 = 46;
 /// Budget for TLS plaintext capture (first N bytes). Chosen to fit comfortably
 /// in a ring-buffer event with metadata while staying under 512 bytes total.
 pub const MAX_TLS_CAPTURE: usize = 256;
@@ -778,6 +784,27 @@ pub struct FileOpenEvent {
     pub path_len: u16,
     /// The `open(2)` flags (`O_RDONLY`, `O_CREAT`, ...), raw.
     pub flags: u32,
+}
+
+/// [`FileOpenEvent::flags`] bit set by the probe when an `openat2(2)` open's flags could not be
+/// read from the caller's `struct open_how` (#349): the flags are unknown, but the open is still
+/// reported. Bit 23 sits just above the real `open(2)` flags (`__O_TMPFILE`, `0x0040_0000`, is the
+/// highest) and outside `OPEN_FLAGS_MASK`, so userspace strips it and reports `flags = 0`, and no
+/// process can forge it onto a reported open. The path filter treats it as not-a-read
+/// ([`openat2_event_flags`], [`is_filtered_path`]), so an unreadable `open_how` is never dropped as
+/// a read — the mistake that must not recur.
+pub const FILE_OPEN_FLAGS_UNREAD: u32 = 1 << 23;
+
+/// The [`FileOpenEvent::flags`] of an `openat2(2)` open, from the outcome of reading `how->flags`.
+/// `Some` is the real flags; `None` (the read faulted) yields [`FILE_OPEN_FLAGS_UNREAD`] so the
+/// event is still emitted and the path filter cannot drop it as a read (#349). An unreadable
+/// `open_how` dropping the event instead of emitting it is the regression this guards against.
+#[must_use]
+pub fn openat2_event_flags(how_flags: Option<u64>) -> i64 {
+    match how_flags {
+        Some(flags) => flags as i64,
+        None => i64::from(FILE_OPEN_FLAGS_UNREAD),
+    }
 }
 
 /// File write (`syscalls:sys_enter_write`/`sys_enter_pwrite64`). No path: `write(2)`
@@ -1555,6 +1582,26 @@ mod pending_exit_tests {
             None
         );
         assert_eq!(syscall_nr_from_i32(45), Some(45));
+    }
+}
+
+#[cfg(test)]
+mod openat2_flags_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_open_how_yields_the_real_flags() {
+        assert_eq!(openat2_event_flags(Some(0o2)), 0o2);
+        assert_eq!(openat2_event_flags(Some(0)), 0);
+    }
+
+    #[test]
+    fn an_unreadable_open_how_yields_the_unread_marker_not_a_drop() {
+        // #349: the flags are unknown but the event must still be emitted. The marker sits
+        // outside `open(2)`'s flag range so it is not mistaken for a real flag.
+        let flags = openat2_event_flags(None);
+        assert_eq!(flags, i64::from(FILE_OPEN_FLAGS_UNREAD));
+        assert!(flags & 0x007F_FFFF == 0, "marker overlaps a real open flag");
     }
 }
 
