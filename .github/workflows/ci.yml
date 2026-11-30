@@ -339,7 +339,9 @@ jobs:
           # The newest series too: 7.2's verifier checks stack-passed arguments of a
           # BPF-to-BPF call that 5.15 and 6.1 do not, and refused `raw_sys_enter` when a
           # six-parameter helper stopped being inlined (`emit_kernel_module_event`).
-          # `inode_setattr` loads there, so this job does not allow its refusal (below).
+          # `inode_setattr` loads there; `inode_setattr_legacy`, for the hook without the idmap
+          # argument, is refused (its third argument is a pointer it reads as an integer), so
+          # this job allows that refusal and not the other one (below).
           - image: "7.2-20261021.083220"
             kernel: ""
             lsm-hook-complete: true
@@ -349,11 +351,13 @@ jobs:
           name: verify-probes
           path: ${{ runner.temp }}/verify-probes
       - run: chmod +x "$RUNNER_TEMP/verify-probes/verify_probes"
-      # `inode_setattr` has fewer hook arguments on 5.15 and 6.1, and the loader treats it
-      # as optional (#1044). Where the hook has all its arguments (`lsm-hook-complete`),
-      # a refusal is a real failure and is not allowed. `x && 'a' || ''`, not
-      # `x && '' || 'a'`: an empty string is falsy in an expression, so the second form
-      # would always yield 'a'.
+      # The `inode_setattr` hook has two argument layouts, one program each, and the loader
+      # attaches the one that matches the kernel (#1044). On 5.15 and 6.1 the hook has fewer
+      # arguments: `inode_setattr` is refused and `inode_setattr_legacy` must load. Where the
+      # hook has all its arguments (`lsm-hook-complete`) it is the other way round. Each job
+      # allows the refusal that is expected on its kernel and no other, so a refusal of the
+      # program that should load is a real failure. `x && 'a' || 'b'` is safe here because
+      # neither string is empty: an empty string is falsy in an expression.
       - uses: cilium/little-vm-helper@003bc00af42bdd704e8b0505dc47d571081a233a # v0.0.34
         with:
           test-name: verify-probes-${{ matrix.image }}-${{ matrix.kernel-version }}
@@ -364,4 +368,4 @@ jobs:
           install-dependencies: "true"
           cmd: |
             uname -r
-            /host/verify_probes ${{ !matrix.lsm-hook-complete && '--allow inode_setattr' || '' }}
+            /host/verify_probes ${{ matrix.lsm-hook-complete && '--allow inode_setattr_legacy' || '--allow inode_setattr' }}
