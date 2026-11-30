@@ -14,9 +14,9 @@ use aya_log_ebpf::{info, warn};
 #[cfg(bpf_target_arch = "aarch64")]
 use sensor_linux_wire::syscall_nr_from_i32;
 use sensor_linux_wire::{
-    DISPATCH_CONNECT, DISPATCH_SENDTO, DISPATCH_WRITE, LineageEntry, SIGNAL_SENDER_UNRELIABLE,
-    TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, exited_process, forked_process,
-    matching_pending_syscall_exit,
+    DISPATCH_CONNECT, DISPATCH_OPENAT2, DISPATCH_SENDTO, DISPATCH_WRITE, LineageEntry,
+    SIGNAL_SENDER_UNRELIABLE, TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, exited_process,
+    forked_process, matching_pending_syscall_exit,
 };
 
 use crate::{
@@ -36,7 +36,7 @@ use crate::{
             sys_enter_chmod, sys_enter_chown, sys_enter_fchmodat, sys_enter_fchownat,
             sys_enter_lchown,
         },
-        open::{sys_enter_open, sys_enter_openat},
+        open::{sys_enter_open, sys_enter_openat, sys_enter_openat2},
         write_delete_rename::{
             sys_enter_rename, sys_enter_renameat, sys_enter_renameat2, sys_enter_unlink,
             sys_enter_unlinkat, sys_enter_write,
@@ -487,6 +487,7 @@ fn sys_enter_dispatch<const TC: bool>(ctx: RawTracePointContext) -> u32 {
     match *action {
         1 => sys_enter_openat::<TC>(&ctx, trace_ctx),
         2 => sys_enter_open::<TC>(&ctx, trace_ctx),
+        DISPATCH_OPENAT2 => sys_enter_openat2::<TC>(&ctx, trace_ctx),
         DISPATCH_CONNECT => sys_enter_connect(trace_ctx),
         DISPATCH_WRITE => sys_enter_write(trace_ctx),
         5 => sys_enter_unlink::<TC>(&ctx, trace_ctx),

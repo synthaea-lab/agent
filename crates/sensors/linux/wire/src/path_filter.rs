@@ -59,8 +59,16 @@ const O_RDWR: i64 = 0o2;
 const O_CREAT: i64 = 0o100;
 const O_TRUNC: i64 = 0o1000;
 
+/// An `openat2(2)` open whose flags could not be read ([`crate::FILE_OPEN_FLAGS_UNREAD`]): the
+/// intent is unknown, so it is conservatively not a plain read and never dropped as one (#349).
+const FLAGS_UNREAD: i64 = crate::FILE_OPEN_FLAGS_UNREAD as i64;
+
+/// Whether the open is not a plain read — a real write-intent flag, or flags we could not read
+/// and so must not drop as a read. A normal `open`/`openat` reads its flags from a register, so a
+/// process can set bit 23 and be treated as write-intent here; that only un-filters its own
+/// volume (userspace masks the bit away, #1129), never a forged alert.
 fn is_write_intent(flags: i64) -> bool {
-    flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0
+    flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | FLAGS_UNREAD) != 0
 }
 
 /// Whether `path` is `/proc/<pid>/root` or anything under it — a numeric pid
@@ -379,6 +387,19 @@ mod tests {
     #[test]
     fn proc_write_intent_open_passes() {
         assert!(!is_filtered_path(b"/proc/1/attr/current", O_WRONLY, false));
+    }
+
+    #[test]
+    fn openat2_unread_flags_are_not_dropped_as_a_read() {
+        // #349: when `openat2`'s `open_how` cannot be read the flags are unknown. Under a prefix
+        // that drops read-only opens (`/tmp`, `/proc`), an unknown-flags open must still pass —
+        // dropping it as a read is the regression that sank the first attempt.
+        for path in [&b"/tmp/staged"[..], &b"/proc/self/status"[..]] {
+            assert!(
+                !is_filtered_path(path, FLAGS_UNREAD, false),
+                "{path:?} dropped as a read with unread flags"
+            );
+        }
     }
 
     #[test]

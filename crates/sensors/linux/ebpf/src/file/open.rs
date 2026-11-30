@@ -1,12 +1,15 @@
-//! File opens: the `openat`/`open` syscall handlers.
+//! File opens: the `openat`/`openat2`/`open` syscall handlers.
 
 use aya_ebpf::{
-    helpers::{bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_user_str_bytes},
+    helpers::{
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_user,
+        bpf_probe_read_user_str_bytes,
+    },
     macros::{map, raw_tracepoint},
     maps::{PerCpuArray, RingBuf},
     programs::{RawTracePointContext, TracePointContext},
 };
-use sensor_linux_wire::{FileOpenEvent, file_filter, is_filtered_path};
+use sensor_linux_wire::{FileOpenEvent, file_filter, is_filtered_path, openat2_event_flags};
 
 use super::{FILE_FILTER_PROGS, stored_path_filtered};
 use crate::{
@@ -48,6 +51,12 @@ static OPEN_SCRATCH: PerCpuArray<FileOpenEvent> = PerCpuArray::with_max_entries(
 const OPENAT_FILENAME_PTR_OFFSET: usize = arg_offset(1);
 const OPENAT_FLAGS_OFFSET: usize = arg_offset(2);
 
+/// `openat2(dfd, path, how, size)` (5.6+, #349) keeps `dfd` and `path` in `openat`'s slots, but its
+/// third argument is a `struct open_how *`, not a flags register. `how->flags` is a `__u64` on
+/// every architecture (a fixed ABI struct, so its width does not follow `unsigned long`), read from
+/// user memory. `resolve` restricts how the path is walked, not what is opened, so it is not read.
+const OPENAT2_HOW_PTR_OFFSET: usize = arg_offset(2);
+
 /// Offsets of the `syscalls:sys_enter_open` tracepoint — the plain `open(2)` syscall, one
 /// argument short of `openat` above (no leading `dfd`), so `filename`/`flags` land 8 bytes
 /// (`x86_64/aarch64`) / 4 bytes (i686) earlier. Needed because musl — and every busybox applet
@@ -84,6 +93,45 @@ fn try_sys_enter_openat<const TC: bool>(
 }
 
 #[inline(always)]
+pub fn sys_enter_openat2<const TC: bool>(
+    raw: &RawTracePointContext,
+    ctx: TracePointContext,
+) -> u32 {
+    into_ret(try_sys_enter_openat2::<TC>(raw, ctx))
+}
+
+#[inline(always)]
+fn try_sys_enter_openat2<const TC: bool>(
+    raw: &RawTracePointContext,
+    ctx: TracePointContext,
+) -> Result<u32, u32> {
+    let filename_ptr: u64 = unsafe {
+        ctx.read_ulong_arg(OPENAT_FILENAME_PTR_OFFSET)
+            .map_err(|_| 1u32)?
+    };
+
+    let how_ptr: u64 = unsafe {
+        ctx.read_ulong_arg(OPENAT2_HOW_PTR_OFFSET)
+            .map_err(|_| 1u32)?
+    };
+    let flags = read_openat2_flags(how_ptr);
+
+    emit_file_open_event::<TC>(raw, filename_ptr, flags)
+}
+
+/// The open flags of an `openat2(2)`: `how->flags`, read from the caller's `struct open_how`. An
+/// unreadable `how` does not drop the event — it yields [`sensor_linux_wire::FILE_OPEN_FLAGS_UNREAD`]
+/// so the open is still emitted and the path filter cannot drop it as a read (#349).
+#[inline(always)]
+fn read_openat2_flags(how_ptr: u64) -> i64 {
+    // SAFETY: `how_ptr` is the caller's `struct open_how *` (user memory); the read goes through
+    // `bpf_probe_read_user`, which returns Err on a bad address instead of faulting. `flags` is the
+    // struct's first field, a `__u64`, so a `u64` read at its base is in bounds.
+    let how_flags = unsafe { bpf_probe_read_user(how_ptr as *const u64) }.ok();
+    openat2_event_flags(how_flags)
+}
+
+#[inline(always)]
 pub fn sys_enter_open<const TC: bool>(raw: &RawTracePointContext, ctx: TracePointContext) -> u32 {
     into_ret(try_sys_enter_open::<TC>(raw, ctx))
 }
@@ -103,9 +151,10 @@ fn try_sys_enter_open<const TC: bool>(
     emit_file_open_event::<TC>(raw, filename_ptr, flags)
 }
 
-/// Shared by `sys_enter_openat` and `sys_enter_open` above: both land on the same
-/// `FileOpenEvent` shape/`FILE_OPEN_EVENTS` ring buffer, and differ only in where
-/// `filename`/`flags` sit in the tracepoint record. The path filter runs in
+/// Shared by `sys_enter_openat`, `sys_enter_openat2` and `sys_enter_open` above: all land on the
+/// same `FileOpenEvent` shape/`FILE_OPEN_EVENTS` ring buffer, and differ only in where
+/// `filename`/`flags` sit (`openat2` reads its flags from `struct open_how`, the others from the
+/// tracepoint record). The path filter runs in
 /// `raw_file_open_filter`, reached by a tail call (#351).
 // Inlined down to `raw_sys_enter`: the verifier allows a tail call only in a function that
 // returns `int` (6.1, #351), and a Rust `Result` comes back through memory.

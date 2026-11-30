@@ -255,7 +255,7 @@ These rules are not style; each one was a verifier rejection on a supported kern
 
 | Event | Syscalls | Captured | Notes |
 | --- | --- | --- | --- |
-| `FileOpenEvent` | `openat`, `open` | raw path, raw flags | Path not resolved against `dfd`. `open` is needed for musl/busybox. Flags are masked in userspace |
+| `FileOpenEvent` | `openat`, `openat2`, `open` | raw path, raw flags | Path not resolved against `dfd`. `open` is needed for musl/busybox. `openat2` (5.6+) shares `openat`'s handler, reading its flags from the caller's `struct open_how` (#349); an unreadable `open_how` still emits, with flags unknown. Flags are masked in userspace |
 | `FileWriteEvent` | `write` | fd, requested count | No path (no fd → path resolution). `pwrite64`/`writev` are not routed |
 | `FileDeleteEvent` | `unlink`, `unlinkat` | raw path | |
 | `FileRenameEvent` | `rename`, `renameat`, `renameat2` | both raw paths, both dir fds | Userspace resolves relative paths |
@@ -270,6 +270,28 @@ These rules are not style; each one was a verifier rejection on a supported kern
 | `BpfEvent`, `PrctlEvent` | `bpf`, `prctl` | command / option, arg2 | filtered in kernel |
 | `PtraceEvent`, `ProcessVm{Read,Write}Event`, `MemfdCreateEvent` | `ptrace`, `process_vm_readv/writev`, `memfd_create` | request, target, iovec counts and first length, memfd name/flags/fd | ptrace unfiltered |
 | `IdentityChangeEvent`, `CapSetEvent`, `NamespaceEvent` | setuid family, `capset`, `setns`/`unshare` | requested ids, both capability words, flags | `capset` reads the high word unless the header is version 1 |
+
+### openat2: flags from user memory, fail-open
+
+`openat2(dfd, path, how, size)` (5.6+) is the one open-family syscall whose flags are not a
+register argument: they live in the caller's `struct open_how { __u64 flags; __u64 mode; __u64
+resolve; }`. It routes to its own handler ([`sys_enter_openat2`](../../../crates/sensors/linux/ebpf/src/file/open.rs),
+handler id [`DISPATCH_OPENAT2`](../../../crates/sensors/linux/wire/src/lib.rs)) that reads `dfd` and
+`path` from `openat`'s slots and then reads `how->flags` from user memory with a single bounded
+`bpf_probe_read_user`. `resolve` restricts how the path is walked, not what is opened, so it is not
+read.
+
+**Why it is built this way.** An `openat2` is otherwise an open the credential-read rules
+(T1003.008) must see, so it produces the same `FileOpenEvent` as `openat`. The flags read can fail —
+`bpf_probe_read_user` does not fault the page in the way the kernel's own copy of `how` does, so a
+caller whose `how` sits on an untouched page can be read as `Err`. When it does, the event is
+**still emitted** with [`FILE_OPEN_FLAGS_UNREAD`](../../../crates/sensors/linux/wire/src/lib.rs)
+([`openat2_event_flags`](../../../crates/sensors/linux/wire/src/lib.rs)): the first attempt (closed
+PR #361) returned early on that read and dropped the open, which would have let a zero-filled `how`
+pass a credential read unseen. The marker sits just above the real `open(2)` flags and outside
+`OPEN_FLAGS_MASK`, so userspace reports `flags = 0` (unknown) and no process can forge it; the path
+filter treats it as not-a-read ([`is_filtered_path`](../../../crates/sensors/linux/wire/src/path_filter.rs)),
+so an unknown-flags open is never dropped as a read. open and openat are unchanged.
 
 ## What is not hooked
 
