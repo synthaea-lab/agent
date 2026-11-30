@@ -98,6 +98,18 @@ pub struct ExecEvent {
     /// `EndpointSecurity` provide it; eBPF may only have the parent `comm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_image_path: Option<String>,
+    /// The parent pid the process *claimed*, when a sensor can prove it differs
+    /// from the process that actually created it — T1134.004 Parent PID
+    /// Spoofing. A Windows child created with
+    /// `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` carries an attacker-chosen parent
+    /// in its process record while the kernel's creation event still names the
+    /// true creator in its record header; the sensor attributes [`EventMeta::ppid`]
+    /// to that creator (so lineage stays correct) and records the claimed,
+    /// spoofed pid here as the evasion detail. `None` is the ordinary case: the
+    /// claimed parent matches the creator, or the platform/sensor cannot observe
+    /// the creator (Linux/macOS, where this is always `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoofed_parent_pid: Option<u32>,
     /// SHA-256 of the executed image, filled by the agent's enrichment stage (not by
     /// sensors) — the join key for IOC hash matching and fleet-level correlation.
     #[serde(default, skip_serializing_if = "Option::is_none")]

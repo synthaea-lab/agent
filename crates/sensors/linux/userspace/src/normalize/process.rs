@@ -53,6 +53,7 @@ pub fn exec(
         // eBPF has the parent comm but not its full path: the sensor fills it from its
         // pid-to-image cache (`parent_image`, #768).
         parent_image_path: None,
+        spoofed_parent_pid: None, // T1134.004 is Windows-only; the creator is not observable here
         sha256: None,
         signature: None,
         original_file_name: None, // filled by the agent's enrichment stage (#983); Linux has no PE resource anyway

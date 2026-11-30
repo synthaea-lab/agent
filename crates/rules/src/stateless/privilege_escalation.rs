@@ -82,3 +82,66 @@ pub(crate) fn check_ld_preload_hijack(event: &ExecEvent, extra_trust: &[String])
         ),
     })
 }
+
+/// T1134.004 — Access Token Manipulation: Parent PID Spoofing. A process created
+/// with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` names an attacker-chosen parent to
+/// break lineage-based detection and inherit a more-trusted process's token and
+/// context (a child reparented to `explorer.exe` or a signed service looks benign).
+/// The sensor sets [`ExecEvent::spoofed_parent_pid`] only when the parent the
+/// process *claimed* is a proven mismatch with the creator the kernel's own
+/// creation record named ([`EventMeta::ppid`] carries that true creator), so this
+/// is the mismatch itself — not a heuristic — and fires for no ordinary process,
+/// whose claimed parent is its creator.
+///
+/// Windows only: `spoofed_parent_pid` is always `None` on platforms whose sensors
+/// cannot observe the creator (Linux/macOS).
+#[must_use]
+pub(crate) fn check_parent_pid_spoof(event: &ExecEvent) -> Option<Alert> {
+    let claimed_parent_pid = event.spoofed_parent_pid?;
+    Some(Alert {
+        technique: "T1134.004",
+        severity: Severity::High,
+        message: format!(
+            "pid={} comm={}: created with a spoofed parent — claims parent pid={claimed_parent_pid}, \
+             but the kernel named pid={} as the true creator",
+            event.meta.pid, event.meta.comm, event.meta.ppid,
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use schema::ExecEvent;
+
+    use super::check_parent_pid_spoof;
+
+    fn exec_with_spoofed_parent(spoofed_parent_pid: Option<u32>) -> ExecEvent {
+        ExecEvent {
+            meta: schema::EventMeta {
+                pid: 6000,
+                ppid: 5000,
+                comm: "rundll32.exe".into(),
+                ..schema::fixtures::meta()
+            },
+            spoofed_parent_pid,
+            ..schema::fixtures::exec()
+        }
+    }
+
+    #[test]
+    fn a_spoofed_parent_raises_parent_pid_spoofing() {
+        let alert = check_parent_pid_spoof(&exec_with_spoofed_parent(Some(100)))
+            .expect("a proven spoof must raise T1134.004");
+        assert_eq!(alert.technique, "T1134.004");
+        assert!(
+            alert.message.contains("claims parent pid=100") && alert.message.contains("pid=5000"),
+            "the alert names both the claimed parent and the true creator: {}",
+            alert.message
+        );
+    }
+
+    #[test]
+    fn an_ordinary_process_whose_parent_is_its_creator_is_silent() {
+        assert!(check_parent_pid_spoof(&exec_with_spoofed_parent(None)).is_none());
+    }
+}

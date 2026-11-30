@@ -74,6 +74,7 @@ pub fn exec() -> ExecEvent {
         argv_omitted_bytes: None,
         parent_comm: None,
         parent_image_path: None,
+        spoofed_parent_pid: None,
         sha256: None,
         signature: None,
         original_file_name: None,

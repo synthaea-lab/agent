@@ -38,7 +38,9 @@ pub(crate) use persistence::{
     check_scheduled_task_persistence, check_scheduled_task_update_persistence,
     check_service_install_persistence, check_systemd_service_persistence,
 };
-pub(crate) use privilege_escalation::{check_ld_preload_hijack, check_proc_root_escape};
+pub(crate) use privilege_escalation::{
+    check_ld_preload_hijack, check_parent_pid_spoof, check_proc_root_escape,
+};
 use schema::{ConnectEvent, ExecEvent, FileOpenEvent};
 
 use crate::Alert;
@@ -52,6 +54,7 @@ pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
         .into_iter()
         .chain(check_encoded_powershell(event))
         .chain(check_masquerading(event))
+        .chain(check_parent_pid_spoof(event))
         .chain(check_recovery_inhibit(event))
         .chain(check_log_clear_exec(event))
         .chain(check_event_logging_disable_exec(event))

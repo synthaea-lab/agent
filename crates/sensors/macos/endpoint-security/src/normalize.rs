@@ -125,6 +125,7 @@ fn exec(
         argv_omitted_bytes: None, // ES counts the arguments it dropped, not their bytes
         parent_comm: parent_path.map(basename),
         parent_image_path: parent_path.map(str::to_owned),
+        spoofed_parent_pid: None, // T1134.004 is Windows-only; the creator is not observable here
         sha256: None,
         signature: Some(signature_from_cs_flags(cs_flags)),
         original_file_name: None, // Filled by enrichment (#983); Mach-O has no PE resource

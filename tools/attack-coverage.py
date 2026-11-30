@@ -175,6 +175,7 @@ TECHNIQUE_TACTIC = {
     "T1105": "Command and Control",
     "T1110": "Credential Access",
     "T1127": "Defense Evasion",
+    "T1134.004": "Privilege Escalation",
     "T1136.001": "Persistence",
     "T1197": "Defense Evasion",
     "T1204": "Execution",
