@@ -5,7 +5,7 @@ use schema::{
     FLAG_PERSISTENCE_ACCOUNT_ARTIFACT, FLAG_PERSISTENCE_ARTIFACT, FLAG_PERSISTENCE_BTM_ARTIFACT,
     FLAG_PERSISTENCE_SYSTEMD_ARTIFACT, FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN,
     FLAG_PERSISTENCE_TASK_ARTIFACT, FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT, FileOpenEvent,
-    detection::Severity,
+    KernelModuleAction, KernelModuleEvent, detection::Severity,
 };
 
 use crate::{Alert, has_write_intent};
@@ -401,4 +401,40 @@ pub(crate) fn check_btm_launch_item_persistence(event: &FileOpenEvent) -> Option
             event.meta.comm, event.meta.pid, event.path,
         ),
     })
+}
+
+/// The directories a distribution, DKMS and `modprobe` load modules from. The path is the
+/// sensor's `/proc/<pid>/fd` link, so it is already canonical: no `..` or symlink to resolve.
+const MODULE_TREES: &[&str] = &["/lib/modules/", "/usr/lib/modules/"];
+
+/// T1547.006 — Kernel Modules and Extensions. A module loaded with `finit_module(2)` from a
+/// file outside the module tree: a rootkit drops its `.ko` in a writable directory and loads
+/// it from there, where `modprobe` only ever loads from the tree.
+///
+/// A load whose file the sensor could not resolve (the loader closed the descriptor before
+/// the drain), an `init_module(2)` from memory and an unload are not judged here: how often a
+/// legitimate host produces each is not measured yet.
+#[must_use]
+pub fn evaluate_kernel_module(event: &KernelModuleEvent) -> Vec<Alert> {
+    let Some(path) = staged_module_path(event) else {
+        return Vec::new();
+    };
+    vec![Alert {
+        technique: "T1547.006",
+        severity: Severity::High,
+        message: format!(
+            "pid={} comm={}: kernel module loaded from outside the module tree: {path}",
+            event.meta.pid, event.meta.comm,
+        ),
+    }]
+}
+
+/// The file a `finit_module(2)` load read, when it lies outside every module tree.
+fn staged_module_path(event: &KernelModuleEvent) -> Option<&str> {
+    if event.action != KernelModuleAction::LoadFd {
+        return None;
+    }
+    let path = event.path.as_deref()?;
+    let in_module_tree = MODULE_TREES.iter().any(|tree| path.starts_with(tree));
+    (!in_module_tree).then_some(path)
 }

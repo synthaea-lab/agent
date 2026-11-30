@@ -887,6 +887,9 @@ impl EventSink for DetectionSink {
             Event::RawVolumeOpen(e) => {
                 self.record_rule_alerts(&event, rules::evaluate_raw_volume_open(e));
             }
+            Event::KernelModule(e) => {
+                self.record_rule_alerts(&event, rules::evaluate_kernel_module(e));
+            }
             Event::FileWrite(e) => self.detect_file_write(e),
             Event::MemfdCreate(e) => self.detect_memfd_create(e),
             Event::AmsiContent(e) => self.detect_amsi_content(&event, e),
