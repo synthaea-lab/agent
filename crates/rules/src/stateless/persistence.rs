@@ -5,7 +5,7 @@ use schema::{
     FLAG_PERSISTENCE_ACCOUNT_ARTIFACT, FLAG_PERSISTENCE_ARTIFACT, FLAG_PERSISTENCE_BTM_ARTIFACT,
     FLAG_PERSISTENCE_SYSTEMD_ARTIFACT, FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN,
     FLAG_PERSISTENCE_TASK_ARTIFACT, FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT, FileOpenEvent,
-    KernelModuleAction, KernelModuleEvent, detection::Severity,
+    FileRenameEvent, KernelModuleAction, KernelModuleEvent, detection::Severity,
 };
 
 use crate::{Alert, has_write_intent};
@@ -32,10 +32,20 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (UNIX_SHELL_CONFIG_MODIFICATION, ".zshrc"),
     (UNIX_SHELL_CONFIG_MODIFICATION, "/etc/profile.d/"),
     (CRON, "/etc/cron.d/"),
+    // The other places cron reads a job from, each a bypass of the /etc/cron.d/ entry alone
+    // (lab, 2026-11-30): the system crontab, the run-parts directories, and the per-user
+    // crontabs `crontab(1)` installs (Debian's `crontabs/<user>`, RHEL's `cron/<user>`).
+    (CRON, "/etc/crontab"),
+    (CRON, "/etc/cron.hourly/"),
+    (CRON, "/etc/cron.daily/"),
+    (CRON, "/etc/cron.weekly/"),
+    (CRON, "/etc/cron.monthly/"),
+    (CRON, "/var/spool/cron/"),
     (SYSTEMD_SERVICE, "/etc/systemd/system/"),
     // A key added there logs in without a password. The substring also covers
     // `authorized_keys2`, which sshd reads by default too. A key file replaced by a
-    // rename, or one `AuthorizedKeysFile` names elsewhere, is not covered.
+    // rename is [`check_persistence_rename`]'s; one `AuthorizedKeysFile` names
+    // elsewhere is not covered.
     (SSH_AUTHORIZED_KEYS, ".ssh/authorized_keys"),
     // macOS (issue #32): substring match deliberately catches the per-user
     // (`~/Library/...`) and system (`/Library/...`) launchd directories alike.
@@ -47,6 +57,21 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (MACOS_PATHS_PENDING_REVIEW, "/var/at/tabs/"),
 ];
 
+/// Debian keeps at(1)'s queue and its jobs' output under the cron spool. atd writes there
+/// on every job it runs, and an at job is not a cron job (T1053.002 is not covered yet).
+const NOT_CRON_SPOOL: &[&str] = &["/var/spool/cron/atjobs/", "/var/spool/cron/atspool/"];
+
+/// The first persistence location `path` holds, with its technique.
+fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
+    if NOT_CRON_SPOOL.iter().any(|at| path.contains(at)) {
+        return None;
+    }
+    PERSISTENCE_PATH_PATTERNS
+        .iter()
+        .find(|(_, pattern)| path.contains(*pattern))
+        .copied()
+}
+
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
 /// relative one absolute from `/proc` (wire v30). A process that has already exited when the event
 /// is normalized leaves the raw relative path, so the substring filter still tolerates it as long
@@ -55,9 +80,7 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
 #[must_use]
 pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
     let path = &event.path;
-    let &(technique, matched_pattern) = PERSISTENCE_PATH_PATTERNS
-        .iter()
-        .find(|(_, pattern)| path.contains(*pattern))?;
+    let (technique, matched_pattern) = persistence_location(path)?;
 
     if !has_write_intent(event.flags) {
         return None;
@@ -69,6 +92,30 @@ pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
         message: format!(
             "pid={} comm={}: write to a known persistence path ({matched_pattern}): {path}",
             event.meta.pid, event.meta.comm,
+        ),
+    })
+}
+
+/// A file renamed into a persistence location: `mv` of a file staged on the same
+/// filesystem is a rename, with no open under the location, so
+/// [`check_persistence_write`] never saw it (lab, 2026-11-30, `/etc/cron.d/`).
+///
+/// A rename whose source is already in the same location is the atomic save of a file
+/// that [`check_persistence_write`] reported when it was written there (`crontab(1)`'s
+/// temporary file, dpkg's `.dpkg-new`): not reported twice.
+#[must_use]
+pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert> {
+    let (technique, matched_pattern) = persistence_location(&event.new_path)?;
+    if persistence_location(&event.old_path).is_some_and(|(_, from)| from == matched_pattern) {
+        return None;
+    }
+    Some(Alert {
+        technique,
+        severity: Severity::High,
+        message: format!(
+            "pid={} comm={}: file renamed into a known persistence path ({matched_pattern}): \
+             {} -> {}",
+            event.meta.pid, event.meta.comm, event.old_path, event.new_path,
         ),
     })
 }
