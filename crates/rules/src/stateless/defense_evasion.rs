@@ -94,6 +94,25 @@ pub(crate) fn check_truncated_cmdline(event: &ExecEvent) -> Option<Alert> {
 /// unbounded-tail trade-off the kill-gate design documents for `policy`'s interpreter
 /// blocklist. Severity is Medium, not High, for the same reason: a named
 /// stream alone is a weak, easily-legitimate signal without more context.
+///
+/// **The second named exception is `WofCompressedData`, gated on the writer's
+/// token**: the Windows Overlay Filter keeps a transparently-compressed file's
+/// bytes in that stream, and Defender's `MsMpEng.exe` materializes its signature
+/// cache this way (`benign-edge-update-check`: ~10 writes per definition update).
+/// Unlike `Zone.Identifier`, the stream name alone is not enough evidence — a
+/// payload could name its hidden stream `WofCompressedData` — so it is excluded
+/// only when the open is a `LocalSystem` one, the account WOF/system compression
+/// runs under. The token is not name-spoofable, so a payload hiding in a
+/// `:WofCompressedData` stream as any ordinary (even administrator) user still
+/// alerts. Admin-initiated `compact.exe` WOF compression under a non-SYSTEM token
+/// is the same accepted, not-yet-observed gap as the other stream producers.
+/// `S-1-5-18`, the `LocalSystem` account: the identity Defender's `MsMpEng.exe` and the
+/// system's own WOF compression run under. The sensor reads the real token SID, so this is
+/// the writer's actual identity, not a claimed name.
+fn is_local_system(user: &schema::User) -> bool {
+    matches!(user, schema::User::Windows { sid, .. } if sid == "S-1-5-18")
+}
+
 #[must_use]
 pub(crate) fn check_alternate_data_stream_write(event: &FileOpenEvent) -> Option<Alert> {
     // The colon-suffixed stream syntax is NTFS-specific; a colon is ordinary
@@ -117,6 +136,13 @@ pub(crate) fn check_alternate_data_stream_write(event: &FileOpenEvent) -> Option
     // hidden stream, so it must not alert either (#943 review).
     let stream = rest.split_once(':').map_or(rest, |(stream, _tag)| stream);
     if stream.is_empty() || stream.eq_ignore_ascii_case("Zone.Identifier") {
+        return None;
+    }
+    // The Windows Overlay Filter's compressed-bytes stream, excluded only when written as
+    // LocalSystem — the account WOF/system compression (Defender's signature cache) runs
+    // under. Keyed on the token, never the name, so a payload stashing data in a
+    // `:WofCompressedData` stream as any other user still alerts. See the module doc.
+    if stream.eq_ignore_ascii_case("WofCompressedData") && is_local_system(&event.meta.user) {
         return None;
     }
     Some(Alert {
