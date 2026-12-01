@@ -414,6 +414,8 @@ mod tests {
             path,
             path_len: 11,
             flags: wire::FILE_OPEN_FLAGS_UNREAD,
+            dfd: AT_FDCWD,
+            reserved: 0,
         };
         let Event::FileOpen(e) = file_open(&event, 0, None) else {
             panic!("wrong variant")

@@ -124,7 +124,10 @@ fn try_sys_enter_openat2<const TC: bool>(
     };
     let flags = read_openat2_flags(how_ptr);
 
-    emit_file_open_event::<TC>(raw, filename_ptr, flags)
+    // `dfd` sits in the same slot as for `openat`, and is likewise a sign-extended `int`.
+    let dfd = unsafe { ctx.read_long_arg(OPENAT_DFD_OFFSET).map_err(|_| 1u32)? } as i32;
+
+    emit_file_open_event::<TC>(raw, filename_ptr, flags, dfd)
 }
 
 /// The open flags of an `openat2(2)`: `how->flags`, read from the caller's `struct open_how`. An
