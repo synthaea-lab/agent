@@ -426,6 +426,7 @@ mod ransomware_windows;
 mod raw_volume;
 mod rdp;
 mod recon;
+mod scan_spread;
 mod scan_vertical;
 mod security_discovery;
 mod securitytool;

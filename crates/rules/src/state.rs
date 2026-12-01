@@ -104,6 +104,17 @@ pub struct RuleState {
     /// gone and it reads `None` (#513 review). LRU-bounded like `pid_comm`. `pub(crate)` for the
     /// `seed_processes` test.
     pub(crate) pid_image_path: BoundedMap<u32, PidFact>,
+    /// pid → the exec generation at which this pid's exec-time image and argv were a
+    /// genuine package manager (`policy::exec_is_package_manager`), so the scan rules can
+    /// tell an `apt`/`npm`/`pip` fan-out apart from a scanner (#465). Recorded at exec
+    /// from the image at a trusted path — widened to a trusted interpreter running its own
+    /// first-party manager (`node /usr/bin/npm`, `python -m pip`) via the exec-time argv —
+    /// never from `comm`. A re-exec into a non-manager clears it, so a shell or payload the
+    /// installer spawns is a different image with a non-manager argv and is not shielded.
+    /// The same provenance-not-evidence fact the correlator's `KillShield::PackageManager`
+    /// keeps, recomputed here because a detection engine must not depend on the correlator.
+    /// LRU-bounded like `pid_image_path`.
+    package_managers: BoundedMap<u32, Option<u64>>,
     /// SETUID-ROOT-REQUEST's queued requests, stream clock and exec history: see
     /// [`IdentityRequests`].
     identity: IdentityRequests,
@@ -206,6 +217,7 @@ impl RuleState {
         Self {
             pid_comm: BoundedMap::new(PID_COMM_CAP),
             pid_image_path: BoundedMap::new(PID_COMM_CAP),
+            package_managers: BoundedMap::new(PID_COMM_CAP),
             identity: IdentityRequests::new(),
             downloads: DownloadState::new(),
             self_spawn: BoundedMap::new(COUNTER_CAP),
@@ -958,6 +970,15 @@ impl RuleState {
             event.meta.pid,
             PidFact::new(generation, event.image_path.clone()),
         );
+        // Recorded at exec, where the image and argv are both in hand and neither is yet
+        // the running process's to rewrite; read later by the scan rules when a connect
+        // arrives. A re-exec into a non-manager removes the pid, so only the incarnation
+        // that is the package manager is shielded.
+        if policy::exec_is_package_manager(Some(event.image_path.as_str()), &event.argv) {
+            self.package_managers.insert(event.meta.pid, generation);
+        } else {
+            self.package_managers.remove(&event.meta.pid);
+        }
         self.identity.record_exec(event);
         alerts
     }
@@ -973,7 +994,7 @@ impl RuleState {
 
     /// To be called for every `ConnectEvent` in the stream (mainly Windows ETW).
     pub fn on_connect(&mut self, event: &ConnectEvent) -> Vec<Alert> {
-        let mut alerts = self.network.on_connect(event);
+        let mut alerts = self.network.on_connect(event, &self.package_managers);
         alerts.extend(self.check_ssh_fanout(event));
         alerts
     }
