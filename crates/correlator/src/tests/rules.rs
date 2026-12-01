@@ -1,18 +1,54 @@
-//! Co-occurrence rule tests (R1 spawn+connect … R4 respawn+connect), including
-//! the once-per-window and masquerade regression tests.
+//! Co-occurrence rule tests, including the once-per-window and masquerade
+//! regression tests.
+//!
+//! The bare spawn+connect and respawn+connect co-occurrences are demoted to belief
+//! evidence only (roadmap §3): they surface no alert, so the tests that once asserted a
+//! `T1059/T1071` finding now assert the demotion (no finding, belief still rises) and the
+//! network-leg, masquerade, recycled-pid and dedup behaviours are exercised through the
+//! surviving dropper-chain rules, which add a payload file write.
 
 use super::*;
-use crate::CorrelationAlert;
+use crate::{CorrelationAlert, bayes::PRIOR_LOG_ODDS};
+
+/// Drives `comm`@`image_path` through exec + connect + payload write under one pid, the
+/// full-chain (`spawn_connect_filewrite`) observable that replaced the bare spawn+connect.
+/// Every event carries `comm`, as a real process's own events would, so the ignore/
+/// masquerade gate sees a consistent entity.
+fn dropper_chain_alerts(comm: &str, image_path: &str) -> Vec<CorrelationAlert> {
+    let mut engine = CorrelationEngine::new();
+    let mut exec = exec_event(99, 1_000_000_000);
+    exec_set_comm_and_path(&mut exec, comm, image_path);
+    engine.on_event(exec);
+    let mut connect = connect_event(99, 2_000_000_000);
+    if let Event::Connect(c) = &mut connect {
+        c.meta.comm = comm.to_string();
+    }
+    engine.on_event(connect);
+    let mut write = file_write_event(99, 3_000_000_000);
+    if let Event::FileOpen(f) = &mut write {
+        f.meta.comm = comm.to_string();
+    }
+    engine.on_event(write)
+}
 
 #[test]
-fn spawn_then_connect_same_pid_alerts() {
+fn bare_spawn_then_connect_surfaces_no_alert_but_feeds_the_belief() {
+    // Roadmap §3: a spawn followed by a connect is belief evidence only now.
     let mut engine = CorrelationEngine::new();
     let alerts = engine.on_event(exec_event(1234, 1_000_000_000));
     assert!(alerts.is_empty());
 
     let alerts = engine.on_event(connect_event(1234, 2_000_000_000));
-    assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0].technique, "T1059/T1071");
+    assert!(
+        alerts.is_empty(),
+        "bare spawn+connect must not surface a finding: {alerts:?}"
+    );
+    let belief = engine.belief_for_pid(1234).expect("belief expected");
+    assert!(
+        belief.log_odds > PRIOR_LOG_ODDS,
+        "the spawn+connect signal must still raise the belief above the prior, got {}",
+        belief.log_odds
+    );
 }
 
 #[test]
@@ -32,27 +68,38 @@ fn different_pids_do_not_correlate() {
 
 #[test]
 fn recycled_pid_does_not_join_the_old_exec_or_suppress_a_new_alert() {
+    // Exercised through the full dropper chain: the first incarnation's exec must not join
+    // the second's connect+write, and its `fired` record must not suppress the second
+    // incarnation's own chain.
     let mut engine = CorrelationEngine::new();
-    let old_exec = stamped(exec_event(1234, 1_000_000_000), 1);
-    engine.on_event(old_exec);
-    let old_connect = stamped(connect_event(1234, 2_000_000_000), 1);
-    let old_alerts = engine.on_event(old_connect);
-    assert!(old_alerts.iter().any(|a| a.technique == "T1059/T1071"));
-
-    let new_connect = stamped(connect_event(1234, 3_000_000_000), 2);
-    let early_alerts = engine.on_event(new_connect);
+    engine.on_event(stamped(exec_event(1234, 1_000_000_000), 1));
+    engine.on_event(stamped(connect_event(1234, 2_000_000_000), 1));
+    let old_alerts = engine.on_event(stamped_write(1234, 2_500_000_000, 1));
     assert!(
-        early_alerts.is_empty(),
-        "old exec must not join new connect"
+        old_alerts
+            .iter()
+            .any(|a| a.technique == "T1105/T1059/T1071"),
+        "the first incarnation's full chain must fire: {old_alerts:?}"
+    );
+
+    // Second incarnation: connect + write, but no gen-2 exec yet, so the full chain
+    // (which needs an exec) must not fire from the old exec.
+    engine.on_event(stamped(connect_event(1234, 3_000_000_000), 2));
+    let early_alerts = engine.on_event(stamped_write(1234, 3_500_000_000, 2));
+    assert!(
+        !early_alerts
+            .iter()
+            .any(|a| a.technique == "T1105/T1059/T1071"),
+        "old exec must not join the new incarnation's connect+write: {early_alerts:?}"
     );
     let vector = engine.behavior_vector_for_pid(1234, Some(2)).unwrap();
     assert_eq!(vector.has_exec, 0.0);
-    assert_eq!(vector.connect_count, 1.0);
 
-    let new_exec = stamped(exec_event(1234, 4_000_000_000), 2);
-    let new_alerts = engine.on_event(new_exec);
+    let new_alerts = engine.on_event(stamped(exec_event(1234, 4_000_000_000), 2));
     assert!(
-        new_alerts.iter().any(|a| a.technique == "T1059/T1071"),
+        new_alerts
+            .iter()
+            .any(|a| a.technique == "T1105/T1059/T1071"),
         "the first incarnation's fired record must not suppress the second: {new_alerts:?}"
     );
 }
@@ -75,10 +122,16 @@ fn recycled_pid_does_not_inherit_a_masquerade_flag() {
     if let Event::Connect(c) = &mut connect {
         c.meta.comm = "svchost.exe".to_string();
     }
-    let alerts = engine.on_event(stamped(connect, 2));
+    engine.on_event(stamped(connect, 2));
+    let mut write = file_write_event(4000, 4_000_000_000);
+    if let Event::FileOpen(f) = &mut write {
+        f.meta.comm = "svchost.exe".to_string();
+        f.meta.process_generation = Some(2);
+    }
+    let alerts = engine.on_event(write);
     assert!(
         alerts.is_empty(),
-        "new trusted svchost must be ignored: {alerts:?}"
+        "new trusted svchost must be ignored, even writing a payload: {alerts:?}"
     );
 }
 
@@ -114,21 +167,11 @@ fn complete_dropper_chain_alerts() {
     );
 }
 
-/// Alerts for a process named `comm` at `image_path` that starts, then connects out.
-fn alerts_for_spawn_then_connect(comm: &str, image_path: &str) -> Vec<CorrelationAlert> {
-    let mut engine = CorrelationEngine::new();
-    let mut exec = exec_event(99, 1_000_000_000);
-    exec_set_comm_and_path(&mut exec, comm, image_path);
-    engine.on_event(exec);
-    let mut connect = connect_event(99, 2_000_000_000);
-    if let Event::Connect(c) = &mut connect {
-        c.meta.comm = comm.to_string();
-    }
-    engine.on_event(connect)
-}
-
 #[test]
-fn windows_own_updaters_connecting_after_boot_raise_nothing() {
+fn windows_own_updaters_running_the_dropper_shape_raise_nothing() {
+    // A trusted updater that execs, connects and writes to its own area is still excluded:
+    // the name/masquerade gate keeps the combination rules off it (the bare spawn+connect
+    // it used to trip is gone outright, roadmap §3).
     for (comm, image_path) in [
         (
             "MicrosoftEdgeUpdate.exe",
@@ -143,19 +186,19 @@ fn windows_own_updaters_connecting_after_boot_raise_nothing() {
             r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0\MpCmdRun.exe",
         ),
     ] {
-        let alerts = alerts_for_spawn_then_connect(comm, image_path);
+        let alerts = dropper_chain_alerts(comm, image_path);
         assert!(alerts.is_empty(), "{comm}: {alerts:?}");
     }
 }
 
 #[test]
 fn a_payload_named_like_the_edge_updater_outside_its_directory_is_still_correlated() {
-    let alerts = alerts_for_spawn_then_connect(
+    let alerts = dropper_chain_alerts(
         "MicrosoftEdgeUpdate.exe",
         r"C:\Users\Public\MicrosoftEdgeUpdate.exe",
     );
     assert!(
-        alerts.iter().any(|a| a.technique == "T1059/T1071"),
+        alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
         "{alerts:?}"
     );
 }
@@ -164,28 +207,16 @@ fn a_payload_named_like_the_edge_updater_outside_its_directory_is_still_correlat
 fn masqueraded_ignored_name_is_still_correlated() {
     // A payload renamed `svchost.exe` in /tmp must not inherit the IGNORED-list
     // exclusion (name-only exclusions are a trivial bypass).
-    let alerts = alerts_for_spawn_then_connect("svchost.exe", "/tmp/svchost.exe");
+    let alerts = dropper_chain_alerts("svchost.exe", "/tmp/svchost.exe");
     assert!(
-        alerts.iter().any(|a| a.technique == "T1059/T1071"),
+        alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
         "masqueraded svchost must still correlate: {alerts:?}"
     );
 }
 
 #[test]
 fn real_system_svchost_stays_ignored() {
-    let mut engine = CorrelationEngine::new();
-    let mut exec = exec_event(99, 1_000_000_000);
-    exec_set_comm_and_path(
-        &mut exec,
-        "svchost.exe",
-        "C:\\Windows\\System32\\svchost.exe",
-    );
-    engine.on_event(exec);
-    let mut connect = connect_event(99, 2_000_000_000);
-    if let Event::Connect(c) = &mut connect {
-        c.meta.comm = "svchost.exe".to_string();
-    }
-    let alerts = engine.on_event(connect);
+    let alerts = dropper_chain_alerts("svchost.exe", "C:\\Windows\\System32\\svchost.exe");
     assert!(
         alerts.is_empty(),
         "real svchost must stay excluded: {alerts:?}"
@@ -201,91 +232,71 @@ fn exec_set_comm_and_path(event: &mut Event, comm: &str, image_path: &str) {
 
 #[test]
 fn satisfied_pattern_alerts_once_per_window() {
-    // Review finding: once exec+connect co-occurred, EVERY later event of the
-    // pid re-emitted the identical alert — a flood from one pattern.
-    let mut engine = CorrelationEngine::new();
-    engine.on_event(exec_event(99, 1_000_000_000));
-    let first = engine.on_event(connect_event(99, 2_000_000_000));
-    assert!(first.iter().any(|a| a.technique == "T1059/T1071"));
-    let repeat = engine.on_event(connect_event(99, 3_000_000_000));
-    assert!(
-        repeat.iter().all(|a| a.technique != "T1059/T1071"),
-        "same pattern re-alerted inside the window: {repeat:?}"
-    );
-    // A full window later, a fresh exec+connect pair is a new finding.
-    engine.on_event(exec_event(99, 99_000_000_000));
-    let later = engine.on_event(connect_event(99, 100_000_000_000));
-    assert!(later.iter().any(|a| a.technique == "T1059/T1071"));
-}
-
-#[test]
-fn complete_chain_masks_plain_spawn_connect() {
-    // When the full chain is detected, spawn+connect alone must not
-    // generate a duplicate.
+    // Review finding: once the chain co-occurred, EVERY later event of the pid
+    // re-emitted the identical alert — a flood from one pattern.
     let mut engine = CorrelationEngine::new();
     engine.on_event(exec_event(99, 1_000_000_000));
     engine.on_event(connect_event(99, 2_000_000_000));
-    let alerts = engine.on_event(file_write_event(99, 3_000_000_000));
-    let spawn_connect_count = alerts
-        .iter()
-        .filter(|a| a.technique == "T1059/T1071" && a.message.contains("spawn + network"))
-        .count();
-    assert_eq!(spawn_connect_count, 0, "unexpected spawn+connect duplicate");
+    let first = engine.on_event(file_write_event(99, 3_000_000_000));
+    assert!(first.iter().any(|a| a.technique == "T1105/T1059/T1071"));
+    let repeat = engine.on_event(file_write_event(99, 4_000_000_000));
+    assert!(
+        repeat.iter().all(|a| a.technique != "T1105/T1059/T1071"),
+        "same pattern re-alerted inside the window: {repeat:?}"
+    );
+    // A full window later, a fresh exec+connect+write is a new finding.
+    engine.on_event(exec_event(99, 99_000_000_000));
+    engine.on_event(connect_event(99, 100_000_000_000));
+    let later = engine.on_event(file_write_event(99, 101_000_000_000));
+    assert!(later.iter().any(|a| a.technique == "T1105/T1059/T1071"));
 }
 
-// ── R4: respawn + connect ─────────────────────────────────────────────────
-
 #[test]
-fn respawn_connect_alerts() {
+fn a_real_beacon_shape_surfaces_no_bare_spawn_connect_finding() {
+    // Roadmap §3: exec + repeated connects (the beacon shape, no payload write) must
+    // surface no co-occurrence finding at all — it is belief evidence only now.
     let mut engine = CorrelationEngine::new();
-    for i in 0..3u64 {
-        engine.on_event(exec_event(77, i * 1_000_000_000));
+    engine.on_event(exec_event(99, 1_000_000_000));
+    let mut all = Vec::new();
+    for i in 0..6u64 {
+        all.extend(engine.on_event(connect_event(99, (2 + i) * 1_000_000_000)));
     }
-    let alerts = engine.on_event(connect_event(77, 4_000_000_000));
     assert!(
-        alerts
-            .iter()
-            .any(|a| a.message.contains("automatic respawn"))
+        all.iter().all(|a| a.technique != "T1059/T1071"),
+        "no bare spawn+connect finding may surface: {all:?}"
     );
 }
 
-/// Reproduces a real respawn (fork+exec): a new pid on each iteration, same
-/// (ppid, comm) — unlike `respawn_connect_alerts` above, which artificially reuses
-/// the same pid for the 3 execs. The lab's respawn-beacon scenario documented the
-/// hypothesis that a per-pid rule would never trigger in this case.
+// ── respawn + connect: demoted to belief evidence (roadmap §3) ─────────────
+
 #[test]
-fn respawn_connect_distinct_pids_alerts() {
+fn respawn_then_connect_surfaces_no_alert_but_feeds_the_belief() {
+    // Three execs of one (ppid, comm) plus a connect: no finding surfaces, but the
+    // entity's belief still rises above the prior from the connect signal.
     let mut engine = CorrelationEngine::new();
+    let mut all = Vec::new();
     for (i, pid) in (101..104u32).enumerate() {
-        engine.on_event(exec_with_meta(
+        all.extend(engine.on_event(exec_with_meta(
             meta_full(pid, 999, "listener", i as u64 * 1_000_000_000),
             "",
-        ));
+        )));
     }
-    let alerts = engine.on_event(connect_to(
+    all.extend(engine.on_event(connect_to(
         meta_full(103, 999, "listener", 4_000_000_000),
         [1, 2, 3, 4],
         4444,
-    ));
+    )));
     assert!(
-        alerts
-            .iter()
-            .any(|a| a.message.contains("automatic respawn")),
-        "respawn with distinct pids (real fork+exec) should alert"
+        all.iter().all(|a| a.technique != "T1059/T1071"),
+        "respawn+connect must surface no finding: {all:?}"
     );
-}
-
-#[test]
-fn two_spawns_plus_connect_no_respawn_alert() {
-    // Below the threshold (3) → no respawn alert
-    let mut engine = CorrelationEngine::new();
-    engine.on_event(exec_event(77, 1_000_000_000));
-    engine.on_event(exec_event(77, 2_000_000_000));
-    let alerts = engine.on_event(connect_event(77, 3_000_000_000));
+    let belief = engine
+        .belief_for_pid(103)
+        .expect("the (ppid, comm) entity has a belief");
     assert!(
-        !alerts
-            .iter()
-            .any(|a| a.message.contains("automatic respawn"))
+        belief.log_odds > PRIOR_LOG_ODDS,
+        "the connect signal must still raise the respawning entity's belief, got {}",
+        belief.log_odds
     );
 }
 
@@ -561,75 +572,31 @@ fn relay_connect(pid: u32, ppid: u32, comm: &str, ts_ns: u64) -> Event {
 }
 
 #[test]
-fn spawn_then_the_sshd_probe_does_not_alert() {
-    // `sshd-auth` execs, then `connect()`s to 0.0.0.0:65535 on every login.
-    let mut engine = CorrelationEngine::new();
-    assert!(
-        engine
-            .on_event(exec_with_meta(
-                meta_full(4259, 1, "sshd-auth", 1_000_000_000),
-                ""
-            ))
-            .is_empty()
-    );
-    let alerts = engine.on_event(probe_connect(4259, 1, "sshd-auth", 2_000_000_000));
-    assert!(alerts.is_empty(), "{alerts:?}");
-}
-
-#[test]
-fn spawn_then_a_connect_to_the_unspecified_address_on_another_port_still_alerts() {
-    // Only the probe is skipped: `0.0.0.0:4444` reaches the local host like loopback.
+fn a_connect_to_the_unspecified_address_on_another_port_still_completes_the_chain() {
+    // Only the probe (`:65535`) is skipped: `0.0.0.0:4444` reaches the local host like
+    // loopback, so exec + that connect + a payload write is still the full dropper chain.
     let mut engine = CorrelationEngine::new();
     engine.on_event(exec_with_meta(
         meta_full(4260, 1, "implant", 1_000_000_000),
         "",
     ));
-    let alerts = engine.on_event(relay_connect(4260, 1, "implant", 2_000_000_000));
+    engine.on_event(relay_connect(4260, 1, "implant", 2_000_000_000));
+    let alerts = engine.on_event(file_write_event(4260, 3_000_000_000));
     assert!(
-        alerts.iter().any(|a| a.technique == "T1059/T1071"),
+        alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
         "{alerts:?}"
     );
 }
 
 #[test]
 fn the_sshd_probe_plus_a_payload_write_does_not_alert() {
-    // The staging (R2) and full dropper chain (R3) rules take the same network leg.
+    // The staging and full dropper chain rules take the same network leg, which must
+    // still skip the probe.
     let mut engine = CorrelationEngine::new();
     engine.on_event(exec_event(4261, 1_000_000_000));
     engine.on_event(probe_connect(4261, 0, "", 2_000_000_000));
     let alerts = engine.on_event(file_write_event(4261, 3_000_000_000));
     assert!(alerts.is_empty(), "{alerts:?}");
-}
-
-#[test]
-fn repeated_sshd_logins_do_not_raise_a_respawn_alert() {
-    // 27 logins produced 54 sshd-auth/sshd-session execs and one "automatic respawn
-    // with suspected beaconing" alert on the lab VM.
-    let mut engine = CorrelationEngine::new();
-    let mut alerts = Vec::new();
-    for (i, pid) in (300..306u32).enumerate() {
-        let ts = i as u64 * 1_000_000_000;
-        alerts.extend(engine.on_event(exec_with_meta(meta_full(pid, 900, "sshd-session", ts), "")));
-        alerts.extend(engine.on_event(probe_connect(pid, 900, "sshd-session", ts + 1_000)));
-    }
-    assert!(alerts.is_empty(), "{alerts:?}");
-}
-
-#[test]
-fn a_respawning_process_beaconing_to_the_unspecified_address_still_alerts() {
-    let mut engine = CorrelationEngine::new();
-    let mut alerts = Vec::new();
-    for (i, pid) in (310..316u32).enumerate() {
-        let ts = i as u64 * 1_000_000_000;
-        alerts.extend(engine.on_event(exec_with_meta(meta_full(pid, 901, "listener", ts), "")));
-        alerts.extend(engine.on_event(relay_connect(pid, 901, "listener", ts + 1_000)));
-    }
-    assert!(
-        alerts
-            .iter()
-            .any(|a| a.message.contains("automatic respawn")),
-        "{alerts:?}"
-    );
 }
 
 #[test]

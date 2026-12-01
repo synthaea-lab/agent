@@ -1,5 +1,5 @@
 //! The UDP flow gate (#253 review): at most one `UdpSend` per flow per second on the
-//! bus, the rest counted, and a datagram as the network leg of the spawn rules.
+//! bus, the rest counted, and a datagram as the network leg of the combination rules.
 
 use super::*;
 
@@ -61,14 +61,22 @@ fn a_datagram_late_in_the_window_still_pairs_with_a_later_payload_write() {
 }
 
 #[test]
-fn a_spawned_process_sending_a_udp_datagram_alerts_spawn_and_connect() {
+fn a_udp_datagram_is_the_network_leg_of_the_full_dropper_chain() {
+    // A datagram reaches a peer as much as a TCP connect: exec + UDP send + payload write
+    // is the complete dropper chain. (The bare spawn+UDP co-occurrence it once also raised
+    // is demoted to belief evidence, roadmap §3.)
     let mut engine = CorrelationEngine::new();
     engine.on_event(exec_event(PID, SECOND_NS));
+    engine.on_event(udp_send_to(PID, 2 * SECOND_NS, 53));
 
-    let alerts = engine.on_event(udp_send_to(PID, 2 * SECOND_NS, 53));
+    let alerts = engine.on_event(file_write_event(PID, 3 * SECOND_NS));
 
-    assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0].technique, "T1059/T1071");
+    assert!(
+        alerts
+            .iter()
+            .any(|alert| alert.technique == "T1105/T1059/T1071"),
+        "{alerts:?}"
+    );
 }
 
 #[test]

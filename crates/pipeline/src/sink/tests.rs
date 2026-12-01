@@ -1994,12 +1994,12 @@ fn observe_mode_reports_a_service_as_refused_not_as_would_be_killed() {
 /// PR #502 review: `maybe_kill`'s gate must read *this event's own*
 /// evidence, not the entity's fused, sticky severity. `drive_bayes_crossing`'s
 /// connect events all carry the fixture's neutral, unmodified
-/// `(ppid, comm)` (`(0, "")`), so a second, unrelated pid's own connect
-/// lands in the *same* verdict entity as the first pid's Bayes crossing —
-/// exactly the "sibling process" collision the review found: a plain
-/// `T1059/T1071` co-occurrence alert (`Medium`) on its own must never
-/// trigger a kill just because that shared entity was earlier raised to
-/// `Critical` by someone else's Bayes crossing.
+/// `(ppid, comm)` (`(0, "")`), so a second, unrelated pid's own events
+/// land in the *same* verdict entity as the first pid's Bayes crossing —
+/// exactly the "sibling process" collision the review found: a plain, weak
+/// `T1105` staging alert (`Medium`) on its own must never trigger a kill just
+/// because that shared entity was earlier raised to `Critical` by someone
+/// else's Bayes crossing.
 #[test]
 fn a_siblings_weak_alert_never_triggers_kill_from_anothers_bayes_crossing() {
     let dir = tmp("bayes-sibling");
@@ -2023,12 +2023,12 @@ fn a_siblings_weak_alert_never_triggers_kill_from_anothers_bayes_crossing() {
     // to `Critical` and gets killed, exactly as before.
     drive_bayes_crossing(&sink, 5001);
 
-    // pid 5002: one exec, one connect 40s later — outside
-    // VERDICT_DEDUP_WINDOW_NS (30s), so this produces a genuine fresh
-    // verdict for the shared entity, not a silently-absorbed duplicate.
-    // Correlator's own window is 60s, so the co-occurrence rule still
-    // fires: a plain, weak `T1059/T1071` finding, nothing Bayesian.
-    sink.on_event(exec(5002, "bash -c true", "/bin/bash"));
+    // pid 5002: a connect then a payload write 40s+ after 5001's crossing — outside
+    // VERDICT_DEDUP_WINDOW_NS (30s), so this produces a genuine fresh verdict for the
+    // shared entity, not a silently-absorbed duplicate. The correlator's 60s window still
+    // pairs them into a plain, weak `T1105` staging finding (`Medium`): no exec in the
+    // window, so not the `High` full chain, and nothing Bayesian. (The bare spawn+connect
+    // this test used before was demoted to belief evidence, roadmap §3.)
     sink.on_event(Event::Connect(ConnectEvent {
         meta: EventMeta {
             pid: 5002,
@@ -2038,11 +2038,20 @@ fn a_siblings_weak_alert_never_triggers_kill_from_anothers_bayes_crossing() {
         daddr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
         dport: 443,
     }));
+    sink.on_event(Event::FileOpen(schema::FileOpenEvent {
+        path: "/tmp/payload".to_string(),
+        flags: 0o101, // O_WRONLY | O_CREAT: write intent on a temp-path payload
+        meta: EventMeta {
+            pid: 5002,
+            timestamp_ns: 41_000_000_000,
+            ..schema::fixtures::meta()
+        },
+    }));
 
     let alerts = alerts_in(&dir);
     assert!(
-        alerts.contains("T1059/T1071"),
-        "the sibling's weak co-occurrence finding must still alert: {alerts}"
+        alerts.contains("T1105"),
+        "the sibling's weak staging finding must still alert: {alerts}"
     );
     assert_killed_exactly(
         &killed,

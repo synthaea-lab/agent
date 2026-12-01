@@ -95,9 +95,7 @@ a rule says otherwise.
 | Rule id | Technique | Pattern (same pid, same window unless noted) |
 | --- | --- | --- |
 | `spawn_connect_filewrite` | T1105/T1059/T1071 | exec + connect + payload write (full dropper chain); "connect" is a `Connect` or a `UdpSend` in every rule of this table |
-| `spawn_connect` | T1059/T1071 | exec + connect; suppressed when the full chain fires |
 | `connect_filewrite` | T1105 | connect + write of a payload-looking file (executable/script extension or temp path) |
-| `respawn_connect` | T1059/T1071 | at least `RESPAWN_THRESHOLD` (3) execs of one `(ppid, comm)` plus connects: correlated by `(ppid, comm)`, because a real respawn gets a new pid each time |
 | `dns_exfil` | T1048.003/T1071.004 | at least 10 distinct leftmost labels longer than 30 characters with entropy above 3.5 bits/char under one parent domain |
 | `assembly_smb` | T1021.002/T1055 | in-memory .NET assembly load + SMB connect |
 | `assembly_connect` | T1055/T1620 | in-memory assembly load + connect; suppressed when `assembly_smb` fires |
@@ -113,11 +111,11 @@ Details that are easy to miss:
   ([#347](https://github.com/synthaea-lab/agent/issues/347)).
 - **The network leg ignores sshd's address-selection probe** (a `connect()` to
   `0.0.0.0:65535` or `[::]:65535`), using the same predicate as the beacon rule,
-  [`policy::is_address_selection_probe`](../crates/policy/src/lib.rs). Without it every
-  SSH login raised `spawn_connect`, and a few logins raised `respawn_connect`. Only
-  that exact port is excluded: a connect to the unspecified address on any other port
-  reaches the local host on Linux and still counts. The behavior-vector features are
-  deliberately *not* filtered, so the ML calibration does not shift.
+  [`policy::is_address_selection_probe`](../crates/policy/src/lib.rs). It keeps the probe
+  out of the combination rules' network leg. Only that exact port is excluded: a connect to
+  the unspecified address on any other port reaches the local host on Linux and still
+  counts. The behavior-vector features are deliberately *not* filtered, so the ML
+  calibration does not shift.
 - **DNS parent-domain grouping is "last two labels"**. It over-groups under
   multi-label public suffixes (`co.uk`), which can only make the rule fire less, never
   produce a false positive.
@@ -125,8 +123,43 @@ Details that are easy to miss:
   later event in the window, so each `(rule_id, pid)` is remembered in the `fired` map
   with the time it last alerted and the pid's incarnation. It alerts again only after
   a full window has passed or for a new incarnation. The key is the rule id, not the
-  technique, because `spawn_connect` and `respawn_connect` share a technique but are
-  different findings.
+  technique, because a subset rule and its superset can share a technique string (for
+  example `exec_smb` and `assembly_smb`) yet are different findings.
+
+### Why bare spawn+connect is belief evidence, not an alert (roadmap §3)
+
+A bare "a process spawned, then connected out" co-occurrence (`T1059/T1071`) used to be a
+surfaced alert, raised by two rules — `spawn_connect` (one pid) and `respawn_connect`
+(`RESPAWN_THRESHOLD` spawns of one `(ppid, comm)` plus a connect). Both were removed here.
+
+The pattern is what *every* updater, package manager and network client does: start a
+helper, connect to a server. The no-false-kills corpus (roadmap §2) caught it firing on an
+ordinary `apt-get update` — apt's `http` acquire method is spawned and connects to the
+mirror, tripping the rule four times a run. As a standalone alert the signal was pure
+noise; its own rule docstrings always called it "weak on its own, strong in combination".
+
+Demoting it loses no real detection, because the signal was never carried by these rules
+alone:
+
+- **The belief already receives it.** The naive-Bayes belief ([`bayes.rs`](../crates/correlator/src/bayes.rs))
+  is fed by [`BehaviorVector`](../crates/correlator/src/behavior.rs)'s connect features —
+  `has_connect`, `connect_count`, `time_exec_to_connect_ms`, `dest_is_external` — judged on
+  every `Exec`/`Connect` through `update_belief_for` and, for a respawning entity, through
+  `judge_entity_as_one_process` (which scores the whole `(ppid, comm)` as one process, so a
+  beacon that forks a child per connection accumulates the same count a single reconnecting
+  process would). A *real* beacon still drives its belief toward `BAYES_THRESHOLD`; a bare
+  updater connect contributes its small, calibrated weight and stops well short. No LLR term
+  was added or changed: the signal was already there, so touching the ML-calibrated LLR
+  table would only risk shifting calibration.
+- **The strong combination still fires.** A real dropper writes a payload to disk, so
+  `spawn_connect_filewrite` (`T1105/T1059/T1071`) and `connect_filewrite` (`T1105`) keep
+  firing — an updater does not write an executable/temp-path payload, so it is separated
+  cleanly. These rules are untouched.
+- **The scenarios keep their other detections.** `beacon`/`respawn-beacon` still raise
+  `check_beacon` (`T1071/T1041`) and the listener drift (`T1571`); `bind-shell` keeps
+  `T1571`; `dropper-chain`/`download-exec` keep their `T1105*` combination alerts;
+  `response` keeps `BAYES` and the response records. Only the bare `T1059/T1071` line, a
+  false positive on the benign corpus, is gone.
 
 ### Excluded processes and the masquerade check
 

@@ -36,7 +36,7 @@ pub(crate) fn is_correlated(event: &Event) -> bool {
             // already has a home in `crates/rules::check_beacon_flow` (the live
             // engine `agent run` actually uses, validated against the lab's
             // beacon scenario). Folding it into this crate's
-            // `Connect`-keyed rules (`rule_spawn_connect` and friends) or
+            // `Connect`-keyed rules (`rule_connect_filewrite` and friends) or
             // `BehaviorVector`'s features would either double-alert when both a
             // discrete `Connect` and a polled `NetworkFlow` observe the same real
             // connection, or shift feature values the ML side already calibrates
