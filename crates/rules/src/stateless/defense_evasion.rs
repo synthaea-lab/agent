@@ -1,7 +1,9 @@
 //! Defense Evasion (TA0005): command lines not captured whole, hidden data streams,
-//! raw volume access, masquerading.
+//! raw volume access, masquerading, process injection.
 
-use schema::{ExecEvent, FileOpenEvent, RawVolumeOpenEvent, detection::Severity};
+use schema::{
+    ExecEvent, FileOpenEvent, ProcessVmWriteEvent, RawVolumeOpenEvent, detection::Severity,
+};
 
 use crate::{Alert, has_write_intent};
 
@@ -309,4 +311,33 @@ pub(crate) fn check_masquerading(event: &ExecEvent) -> Option<Alert> {
             event.meta.pid, event.meta.comm,
         ),
     })
+}
+
+/// T1055 — Process Injection: `process_vm_writev(2)` into another process. One call copies
+/// a whole buffer into the target's address space, with no attach and no stop, so the
+/// ptrace rule ([`crate::RuleState::on_ptrace`]) never sees it: it is the write half of
+/// shellcode injection on Linux. The kernel applies the ptrace access check (Yama
+/// included), so outside an injector only a debugger, a checkpointer or an MPI runtime
+/// sharing buffers between its own ranks calls it on another process; none of those runs
+/// on a monitored server unnoticed.
+///
+/// The sensor reports the call at syscall entry, before the kernel decides, so a refused
+/// attempt alerts too, as for ptrace. A process writing into itself is not injection.
+#[must_use]
+pub fn evaluate_process_vm_write(event: &ProcessVmWriteEvent) -> Vec<Alert> {
+    if event.target_pid == event.meta.pid {
+        return Vec::new();
+    }
+    vec![Alert {
+        technique: "T1055",
+        severity: Severity::High,
+        message: format!(
+            "pid={} comm={}: process_vm_writev into the memory of pid={}, {} region(s), the first {} bytes",
+            event.meta.pid,
+            event.meta.comm,
+            event.target_pid,
+            event.remote_iov_count,
+            event.remote_iov_len,
+        ),
+    }]
 }

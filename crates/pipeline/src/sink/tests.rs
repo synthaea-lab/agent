@@ -262,6 +262,20 @@ fn write_capable_volume_open_reaches_t1006_through_the_real_sink() {
 }
 
 #[test]
+fn a_process_vm_write_into_another_process_reaches_t1055_through_the_real_sink() {
+    let dir = tmp("process-vm-write-route");
+    let sink = sink_in(&dir);
+    let mut event = schema::fixtures::process_vm_write();
+    event.target_pid = event.meta.pid + 1;
+    event.remote_iov_count = 1;
+    event.remote_iov_len = 8;
+    sink.on_event(Event::ProcessVmWrite(event));
+    let alerts = alerts_in(&dir);
+    assert!(alerts.contains("T1055"), "{alerts}");
+    assert!(alerts.contains("process_vm_writev"), "{alerts}");
+}
+
+#[test]
 fn a_metadata_only_volume_open_does_not_enter_the_raw_volume_route() {
     // `alerts.ndjson` (`sinks::AlertRecord`) carries only
     // timestamp/technique/message — no severity field — so this sink-level test
