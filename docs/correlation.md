@@ -154,7 +154,9 @@ alone:
 - **The strong combination still fires.** A real dropper writes a payload to disk, so
   `spawn_connect_filewrite` (`T1105/T1059/T1071`) and `connect_filewrite` (`T1105`) keep
   firing — an updater does not write an executable/temp-path payload, so it is separated
-  cleanly. These rules are untouched.
+  cleanly. The one exception is a **package manager**, which does download+spawn+write by
+  nature: these two rules are gated off a package-manager image at a trusted path, the same
+  provenance as its kill shield (see [Why a package manager is kill-shielded](#why-a-package-manager-is-kill-shielded)).
 - **The scenarios keep their other detections.** `beacon`/`respawn-beacon` still raise
   `check_beacon` (`T1071/T1041`) and the listener drift (`T1571`); `bind-shell` keeps
   `T1571`; `dropper-chain`/`download-exec` keep their `T1105*` combination alerts;
@@ -380,6 +382,7 @@ process *is*. Detection and belief never read them.
 | --- | --- | --- |
 | [`KillShield::ServiceMain`](../crates/correlator/src/engine.rs) | `ppid == 1` and the image passes [`policy::service_main_path_is_trusted`](../crates/policy/src/lib.rs) | any later exec of that pid that does not qualify |
 | [`KillShield::LoginSession`](../crates/correlator/src/engine.rs) | the image/parent-image pair is `sshd-session` under `sshd`, or `sshd` under `sshd` (OpenSSH before 9.8 re-execs itself), both under trusted paths ([`policy::is_login_session`](../crates/policy/src/lib.rs)) | any later exec that does not qualify |
+| [`KillShield::PackageManager`](../crates/correlator/src/engine.rs) | the image is a package manager at a trusted system path, or a trusted-path interpreter running its own first-party manager from argv (`node /usr/bin/npm`, `python -m pip`) ([`policy::exec_is_package_manager`](../crates/policy/src/lib.rs)) | any later exec of that pid that is neither |
 
 [`CorrelationEngine::kill_shield`](../crates/correlator/src/engine.rs) returns the
 shield for a pid and incarnation. The rules behind it:
@@ -422,6 +425,78 @@ shield for a pid and incarnation. The rules behind it:
 sees. A daemon started before the agent never gets one, so on a typical host most
 services are not shielded
 ([#52](https://github.com/synthaea-lab/agent/issues/52)).
+
+### Why a package manager is kill-shielded
+
+A package install **is** download+spawn+write: the manager forks a helper, connects to its
+index or registry over HTTPS, downloads an archive and writes a new tree to disk. That is
+the shape of a dropper, so the correlator's combination rules fire and the belief rises on
+ordinary activity — the no-false-kills corpus (roadmap §2) caught it on both platforms:
+`winget install` on Windows 11 crossed `BAYES` at **P=98%** (`log_odds` 3.75) and, with
+response enabled, would have been killed; `pip install` / `npm install` on Debian 12 reached
+a `High` `RESPONSE-ESCALATE` from the dropper-chain and staging findings. A package manager
+is **indistinguishable from a dropper by behaviour alone**, so the separator is provenance,
+not evidence — exactly like a service main (#652).
+
+Recorded the same way as the other shields: at each `Exec`,
+[`policy::exec_is_package_manager`](../crates/policy/src/lib.rs) checks the exec-time
+**image** — never `comm`, which `prctl(PR_SET_NAME)` forges — at a trusted system path, and
+the pid is remembered by incarnation. The shield refuses the kill; the `BAYES` verdict still
+surfaces and still escalates (the analyst sees it), only the termination is refused
+([`PACKAGE_MANAGER_REFUSAL`](../crates/pipeline/src/sink/response.rs)). The cross-platform
+set:
+
+| Platform | Images (basename at a trusted path, or the directory) |
+| --- | --- |
+| Linux | `apt`, `apt-get`, `apt-key`, `aptitude`, `dpkg`, `rpm`, `dnf`, `yum`, `zypper`, `pacman`, `apk`, `snap`/`snapd`, `pip`/`pip2`/`pip3`, `npm`; apt's back ends under `/usr/lib/apt/methods/` |
+| Windows | `winget.exe`, `msiexec.exe`, `appinstaller.exe`/`appinstallercli.exe` under `System32` or the App Installer's `WindowsApps` package directory |
+
+A package manager implemented as an interpreter script re-execs the interpreter in place:
+`npm`'s `/usr/bin/npm` wrapper runs `/usr/bin/node /usr/bin/npm install …` (debian12,
+2026-12-01), so the pid's image becomes the generic `/usr/bin/node`. For these,
+`exec_is_package_manager` widens recognition to **a trusted-path interpreter running its own
+first-party manager**, read from the **exec-time `argv`** (captured when the process execs,
+before it can rewrite its own `argv`/`comm`): Node.js whose script argument is itself a
+trusted-path package manager (`/usr/bin/npm`), or Python running `-m pip`. This is still
+anti-spoof — a `/usr/bin/node /tmp/evil.js`, a payload path with `/usr/bin/npm` appended as a
+later argument, or a `/tmp/node` is not recognised — and it covers the `npm` re-exec without
+an image-only check clearing the shield on the node leg.
+
+The same rules as the other shields apply: **unknown is not trusted** (an empty or unseen
+image is not shielded — the opposite posture to a name exclusion, because a refused kill must
+never be bought by a sensor limitation); **children are not shielded** (the installer that
+`msiexec`/`winget` spawns, or a maintainer-script shell, has a different image and stays
+killable); **re-exec clears** (a pid that ran `apt-get` and then `execve`s `/tmp/x` loses the
+shield); and a `..` escape or a writable subtree of `C:\Windows` (`Temp`, `Tasks`, `tracing`)
+is not a trusted path. A binary renamed `apt-get` in `/tmp` or under `$HOME` is **not**
+shielded — the same anti-spoof boundary the service-main and login-session shields draw.
+
+The **dropper-chain finding gate** uses the same provenance: `spawn_connect_filewrite`
+(T1105/T1059/T1071) and `connect_filewrite` (T1105) are suppressed when the firing pid is a
+package manager, so the benign corpus is quiet, while a shell or unknown image (a real
+dropper, and a payload the installer execs into) still fires them. The gate is a noise
+reduction on a surfaced finding; the kill decision is the shield, enforced separately in the
+sink.
+
+**Known gap — the virtualenv interpreter (#453).** The interpreter recognition above still
+requires the interpreter's own image to be at a trusted system path. A **virtualenv
+`python -m pip`** is not: `python3 -m venv` creates `venv/bin/python` as a symlink to the
+system interpreter, but the sensor reports `bprm->filename` (the symlink path under `$HOME`,
+confirmed by `sched_process_exec` on debian12, 2026-12-01: `EXEC comm=python
+file=/tmp/vp/bin/python`), so the image is in a user directory and, by the anti-spoof rule
+above, is not shielded. Dropping the trusted-path requirement for the interpreter would key on
+spoofable argv — a `/tmp/python -m pip` payload would inherit the shield — so it is
+deliberately not done. The sound fix is to resolve the exec image to its realpath
+(`/proc/<pid>/exe`, which the kernel resolves through symlinks and an attacker cannot forge)
+in the sensor and carry that alongside `bprm->filename`, which turns the venv `python` into
+`/usr/bin/python3.x`; that is a sensor and schema change, tracked as
+[#453](https://github.com/synthaea-lab/agent/issues/453) rather than bought here with a
+spoofable heuristic. Until then, a venv `pip install` can still surface the dropper-chain
+finding and escalate; because its belief crosses `BAYES` only with the ML term (its image path
+is not suspicious), it does not reach the kill gate on a stock host. Validated on debian12
+(2026-12-01): `benign-npm-install`'s dropper-chain finding and escalation are gone, while
+`benign-pip-install` in a venv still trips, and the `dropper-chain`/`download-exec` attacks
+still fire their T1105 chain and stay killable.
 
 ## Verdict fusion
 

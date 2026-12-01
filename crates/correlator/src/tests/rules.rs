@@ -230,6 +230,92 @@ fn exec_set_comm_and_path(event: &mut Event, comm: &str, image_path: &str) {
     }
 }
 
+/// Whether the dropper-chain (`T1105/T1059/T1071`) or staging (`T1105`) finding is present.
+fn has_dropper_finding(alerts: &[CorrelationAlert]) -> bool {
+    alerts
+        .iter()
+        .any(|a| a.technique == "T1105/T1059/T1071" || a.technique == "T1105")
+}
+
+#[test]
+fn a_package_manager_doing_the_dropper_shape_raises_no_dropper_chain_finding() {
+    // A package install is download+spawn+write by nature (winget crossed BAYES on a stock
+    // Windows 11, apt's back ends trip the chain on Debian). The finding gate keeps the
+    // dropper-chain and staging rules off a package manager at a trusted path
+    // (`docs/correlation.md`), on the same image provenance as the kill shield.
+    for (comm, image) in [
+        ("apt-get", "/usr/bin/apt-get"),
+        ("dpkg", "/usr/bin/dpkg"),
+        ("https", "/usr/lib/apt/methods/https"),
+        ("pip3", "/usr/bin/pip3"),
+        ("npm", "/usr/bin/npm"),
+        (
+            "winget.exe",
+            r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.22.0_x64__8wekyb3d8bbwe\winget.exe",
+        ),
+        ("msiexec.exe", r"C:\Windows\System32\msiexec.exe"),
+    ] {
+        let alerts = dropper_chain_alerts(comm, image);
+        assert!(
+            !has_dropper_finding(&alerts),
+            "{comm} @ {image} must raise no dropper-chain finding: {alerts:?}"
+        );
+    }
+}
+
+#[test]
+fn node_running_npm_doing_the_dropper_shape_raises_no_dropper_chain_finding() {
+    // npm runs as `/usr/bin/node /usr/bin/npm install …` (debian12, 2026-12-01): the gate
+    // reads the first-party script from the exec-time argv, so the install's download + tree
+    // writes + helper spawns do not surface a dropper-chain finding.
+    let mut engine = CorrelationEngine::new();
+    let mut exec = exec_event(99, 1_000_000_000);
+    exec_set_comm_and_path(&mut exec, "npm", "/usr/bin/node");
+    if let Event::Exec(e) = &mut exec {
+        e.argv = ["node", "/usr/bin/npm", "install", "isarray"]
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect();
+    }
+    engine.on_event(exec);
+    let mut connect = connect_event(99, 2_000_000_000);
+    if let Event::Connect(c) = &mut connect {
+        c.meta.comm = "npm".to_string();
+    }
+    engine.on_event(connect);
+    let mut write = file_write_event(99, 3_000_000_000);
+    if let Event::FileOpen(f) = &mut write {
+        f.meta.comm = "npm".to_string();
+    }
+    let alerts = engine.on_event(write);
+    assert!(
+        !has_dropper_finding(&alerts),
+        "node running npm must raise no dropper-chain finding: {alerts:?}"
+    );
+}
+
+#[test]
+fn a_real_dropper_or_a_renamed_package_manager_still_raises_the_full_chain() {
+    // The gate is image provenance, not name: a shell or interpreter, and a package-manager
+    // name copied into a writable location, still fire — a real dropper is unaffected.
+    for (comm, image) in [
+        ("sh", "/bin/sh"),
+        ("curl", "/usr/bin/curl"),
+        ("apt-get", "/tmp/apt-get"),
+        ("pip3", "/home/bob/.local/bin/pip3"),
+    ] {
+        let alerts = dropper_chain_alerts(comm, image);
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
+            "{comm} @ {image} full chain: {alerts:?}"
+        );
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105"),
+            "{comm} @ {image} staging: {alerts:?}"
+        );
+    }
+}
+
 #[test]
 fn satisfied_pattern_alerts_once_per_window() {
     // Review finding: once the chain co-occurred, EVERY later event of the pid

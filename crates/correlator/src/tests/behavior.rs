@@ -816,6 +816,226 @@ fn opt_and_usr_local_are_not_service_main_paths() {
     assert!(!engine.is_service_main_process(810, None));
 }
 
+// ── Package-manager provenance (the kill shield for enabling response) ───────
+
+/// An exec whose image is `image`, under an ordinary non-init parent (a package manager is
+/// run by a shell, not started by init). `comm` is deliberately `pkg`, not the manager's
+/// name: the shield keys on the image, never on `comm`.
+fn manager_exec(pid: u32, image: &str) -> Event {
+    exec_with_meta(meta_full(pid, 1000, "pkg", 0), image)
+}
+
+#[test]
+fn a_package_manager_at_a_trusted_path_is_shielded_from_a_bayes_only_kill() {
+    for image in [
+        "/usr/bin/apt-get",
+        "/usr/bin/dpkg",
+        "/usr/bin/pip3",
+        "/usr/bin/npm",
+        "/usr/lib/apt/methods/https",
+        r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.22.0_x64__8wekyb3d8bbwe\winget.exe",
+        r"C:\Windows\System32\msiexec.exe",
+    ] {
+        let mut engine = CorrelationEngine::new();
+        engine.on_event(manager_exec(1001, image));
+        assert_eq!(
+            engine.kill_shield(1001, None),
+            Some(KillShield::PackageManager),
+            "{image}"
+        );
+    }
+}
+
+/// An exec of `image` with an explicit `argv`, under a shell parent — for the
+/// interpreter-hosted managers (`node /usr/bin/npm`, `python -m pip`) the shield reads.
+fn manager_exec_argv(pid: u32, image: &str, argv: &[&str]) -> Event {
+    let Event::Exec(mut exec) = exec_with_meta(meta_full(pid, 1000, "pkg", 0), image) else {
+        unreachable!("exec_with_meta builds an Exec event");
+    };
+    exec.argv = argv.iter().map(|part| (*part).to_owned()).collect();
+    Event::Exec(exec)
+}
+
+#[test]
+fn node_running_the_npm_wrapper_is_shielded() {
+    // `npm`'s `/usr/bin/npm` shebang re-execs `/usr/bin/node /usr/bin/npm …` in place
+    // (debian12, 2026-12-01): the image becomes the generic interpreter, and the shield reads
+    // the first-party script from the exec-time argv.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(manager_exec_argv(
+        1013,
+        "/usr/bin/node",
+        &["node", "/usr/bin/npm", "install", "isarray"],
+    ));
+    assert_eq!(
+        engine.kill_shield(1013, None),
+        Some(KillShield::PackageManager)
+    );
+}
+
+#[test]
+fn the_npm_wrapper_reexecing_node_stays_shielded() {
+    // Both execs are the same pid: the `/usr/bin/npm` wrapper, then its node re-exec. An
+    // image-only check would clear the shield on the node re-exec; the argv keeps it.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(stamped(
+        manager_exec_argv(1014, "/usr/bin/npm", &["npm"]),
+        1,
+    ));
+    assert_eq!(
+        engine.kill_shield(1014, Some(1)),
+        Some(KillShield::PackageManager)
+    );
+    engine.on_event(stamped(
+        manager_exec_argv(1014, "/usr/bin/node", &["node", "/usr/bin/npm", "install"]),
+        1,
+    ));
+    assert_eq!(
+        engine.kill_shield(1014, Some(1)),
+        Some(KillShield::PackageManager),
+        "the node re-exec runs npm, so the shield must survive it"
+    );
+}
+
+#[test]
+fn node_running_a_payload_script_is_not_shielded() {
+    // The anti-spoof boundary for the interpreter case: a generic interpreter running a
+    // non-package-manager script is not shielded, even with a manager path appended.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(manager_exec_argv(
+        1015,
+        "/usr/bin/node",
+        &["node", "/tmp/evil.js"],
+    ));
+    engine.on_event(manager_exec_argv(
+        1016,
+        "/usr/bin/node",
+        &["node", "/tmp/evil.js", "/usr/bin/npm"],
+    ));
+    // A virtualenv python under $HOME is not shielded either (the realpath gap, #453).
+    engine.on_event(manager_exec_argv(
+        1017,
+        "/home/bob/venv/bin/python",
+        &["python", "-m", "pip", "install", "six"],
+    ));
+    for pid in [1015, 1016, 1017] {
+        assert_eq!(engine.kill_shield(pid, None), None, "pid {pid}");
+    }
+}
+
+#[test]
+fn a_renamed_package_manager_in_a_writable_location_is_not_shielded() {
+    // The anti-spoof boundary: a copy under /tmp, a user directory, or a writable subtree of
+    // C:\Windows is not shielded, exactly like the service-main and login-session shields.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(manager_exec(1002, "/tmp/apt-get"));
+    engine.on_event(manager_exec(1003, "/home/bob/.local/bin/pip3"));
+    engine.on_event(manager_exec(1004, r"C:\Windows\Temp\winget.exe"));
+    engine.on_event(manager_exec(1005, "/usr/../tmp/dpkg"));
+    for pid in [1002, 1003, 1004, 1005] {
+        assert_eq!(engine.kill_shield(pid, None), None, "pid {pid}");
+    }
+}
+
+#[test]
+fn a_child_the_installer_execs_into_stays_killable() {
+    // msiexec/winget spawns the downloaded installer or a shell: that image is not a package
+    // manager, so it is not shielded — like a service main's children.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(manager_exec(1006, r"C:\Windows\System32\msiexec.exe"));
+    engine.on_event(exec_with_meta(
+        meta_full(1007, 1006, "setup", 0),
+        r"C:\Users\x\AppData\Local\Temp\setup.exe",
+    ));
+    engine.on_event(exec_with_meta(meta_full(1008, 1006, "sh", 0), "/bin/sh"));
+    assert_eq!(
+        engine.kill_shield(1006, None),
+        Some(KillShield::PackageManager)
+    );
+    assert_eq!(engine.kill_shield(1007, None), None);
+    assert_eq!(engine.kill_shield(1008, None), None);
+}
+
+#[test]
+fn a_reexec_into_an_untrusted_image_clears_the_package_manager_shield() {
+    // Same lesson as the service-main re-exec (review of #755): a pid that ran a package
+    // manager and then execs into a payload (same pid, same generation) must lose the shield.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(stamped(manager_exec(1009, "/usr/bin/apt-get"), 1));
+    assert_eq!(
+        engine.kill_shield(1009, Some(1)),
+        Some(KillShield::PackageManager)
+    );
+    engine.on_event(stamped(
+        exec_with_meta(meta_full(1009, 1000, "sh", 0), "/tmp/payload"),
+        1,
+    ));
+    assert_eq!(engine.kill_shield(1009, Some(1)), None);
+}
+
+#[test]
+fn a_recycled_pid_does_not_inherit_the_package_manager_shield() {
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(stamped(manager_exec(1010, "/usr/bin/apt-get"), 1));
+    assert_eq!(engine.kill_shield(1010, Some(2)), None);
+}
+
+/// Drives `pid` over `BAYES_THRESHOLD` with repeated external connections, returning whether
+/// a `BAYES` alert surfaced. The same shape `bayes_alerts_on_threshold_crossing` uses.
+fn drive_belief_over_bayes(engine: &mut CorrelationEngine, pid: u32) -> bool {
+    (0..40u64).any(|i| {
+        engine
+            .on_event(connect_event_external(pid, (i + 1) * 100_000_000))
+            .iter()
+            .any(|alert| alert.technique == "BAYES")
+    })
+}
+
+#[test]
+fn a_package_manager_that_crosses_bayes_still_escalates_but_is_shielded_from_the_kill() {
+    // winget.exe reached P=98% (log_odds 3.75) on a stock Windows 11 install (benign-winget,
+    // 2026-12-01), with its full evidence including the ML term — its image path is trusted,
+    // so behaviour alone stays under the threshold, as a package manager's should. The belief
+    // still crosses and the BAYES verdict still surfaces for the analyst; the shield refuses
+    // only the kill, not the escalation.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(manager_exec(1011, "/usr/bin/apt-get"));
+    engine.on_event(connect_event_external(1011, 100_000_000));
+    engine
+        .update_belief_with_ml(1011, None, Some(5.0))
+        .expect("the belief exists for the package manager's entity");
+    let bayes_surfaced = engine
+        .on_event(connect_event_external(1011, 200_000_000))
+        .iter()
+        .any(|alert| alert.technique == "BAYES");
+    assert!(
+        bayes_surfaced,
+        "the BAYES verdict must still surface — the shield does not suppress the escalation"
+    );
+    assert_eq!(
+        engine.kill_shield(1011, None),
+        Some(KillShield::PackageManager),
+        "escalated, but the kill is refused"
+    );
+}
+
+#[test]
+fn a_real_dropper_crosses_bayes_and_stays_killable() {
+    // The contrast that proves detection is not weakened: a payload from a user directory
+    // crosses the same belief and is NOT shielded — the kill still lands.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(exec_event_suspicious(1012, 1000, 0));
+    assert!(
+        drive_belief_over_bayes(&mut engine, 1012),
+        "the dropper's belief must cross BAYES"
+    );
+    assert_eq!(
+        engine.kill_shield(1012, None),
+        None,
+        "a real dropper is never shielded"
+    );
+}
+
 #[test]
 fn a_daemon_that_shares_an_interpreter_family_prefix_still_qualifies() {
     // Review of #755 (old-dov, 2026-10-19): a bare `starts_with` on the family

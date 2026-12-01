@@ -174,6 +174,13 @@ pub struct CorrelationEngine {
     /// 9.8, see `policy::is_login_session`, <https://github.com/synthaea-lab/agent/issues/50>). Same
     /// lifecycle and same single reader (the kill gate) as `service_mains`.
     login_sessions: BoundedMap<u32, Option<u64>>,
+    /// Pids whose `ExecEvent` showed a genuine package-manager image at a trusted system
+    /// path (`policy::image_is_package_manager`). Read by the kill gate to refuse a kill on a
+    /// Bayesian crossing (`KillShield::PackageManager`) and by the finding gate to keep the
+    /// dropper-chain/staging rules off a package install. Same provenance-not-evidence rule,
+    /// lifecycle and re-exec clearing as `service_mains`: an image that no longer qualifies
+    /// drops the pid, so a shell or payload the installer execs into is not shielded.
+    package_managers: BoundedMap<u32, Option<u64>>,
 }
 
 /// Why the kill gate must not terminate a process on a Bayesian crossing alone: what
@@ -188,6 +195,15 @@ pub enum KillShield {
     /// `policy::is_login_session`): killing it cuts the operator's session (<https://github.com/synthaea-lab/agent/issues/50>).
     /// Its children are not shielded.
     LoginSession,
+    /// A genuine package manager at a trusted system path (`policy::image_is_package_manager`:
+    /// `apt`/`dpkg`/`pip`/`npm`, apt's back ends, `winget.exe`/`msiexec.exe`). A package
+    /// install is download+spawn+write — the shape of a dropper — so its belief can cross on
+    /// benign activity (`winget.exe` reached P=98% on a stock Windows 11 install); killing it
+    /// on that crossing would tear down an ordinary install. Provenance, not evidence: a
+    /// renamed binary in `/tmp` or a user directory is not one, and a shell or payload the
+    /// installer spawns is a different image and stays killable, exactly like a service main's
+    /// children. The verdict still escalates; only the kill is refused.
+    PackageManager,
 }
 
 /// Bounds for a long-lived agent: entities cover the realistic live-pid space with
@@ -242,6 +258,7 @@ impl CorrelationEngine {
             masquerading: BoundedMap::new(ENTITY_CAP),
             service_mains: BoundedMap::new(ENTITY_CAP),
             login_sessions: BoundedMap::new(ENTITY_CAP),
+            package_managers: BoundedMap::new(ENTITY_CAP),
         }
     }
 
@@ -373,6 +390,19 @@ impl CorrelationEngine {
             self.login_sessions.insert(pid, generation);
         } else {
             self.login_sessions.remove(&pid);
+        }
+        // A package manager at a trusted path is shielded from a BAYES kill and kept off the
+        // dropper-chain finding (`docs/correlation.md`). Image-keyed, widened to a trusted
+        // interpreter running its own first-party manager (`node /usr/bin/npm`, `python -m
+        // pip`), read from the exec-time argv — `npm`'s `/usr/bin/npm` wrapper re-execs
+        // `/usr/bin/node` in place via its shebang, which an image-only check would read as a
+        // re-exec into a non-manager and clear. Re-exec clears, as for the shields above: an
+        // installer that execs into a shell or payload is a different image with a non-manager
+        // argv, so that process stays killable even if this pid once ran a package manager.
+        if policy::exec_is_package_manager(Some(exec.image_path.as_str()), &exec.argv) {
+            self.package_managers.insert(pid, generation);
+        } else {
+            self.package_managers.remove(&pid);
         }
     }
 
@@ -640,14 +670,30 @@ impl CorrelationEngine {
             .is_some_and(|&recorded| same_generation(recorded, generation))
     }
 
+    /// Whether `pid` is a genuine package manager at a trusted system path
+    /// (`policy::image_is_package_manager`): its exec image is one, for the incarnation
+    /// asked about. Provenance, not evidence — the kill gate refuses to kill it on a
+    /// Bayesian crossing (`KillShield::PackageManager`), and the finding gate keeps the
+    /// dropper-chain/staging rules off it. A child the installer execs into is a different
+    /// image and is not one.
+    fn is_package_manager(&self, pid: u32, generation: Option<u64>) -> bool {
+        self.package_managers
+            .peek(&pid)
+            .is_some_and(|&recorded| same_generation(recorded, generation))
+    }
+
     /// What, if anything, shields `pid` from a kill on a Bayesian crossing alone: a
-    /// service main ([`Self::is_service_main_process`]) or the process holding a login
-    /// session (<https://github.com/synthaea-lab/agent/issues/50>). Same provenance-not-evidence rule as the service main: never
+    /// service main ([`Self::is_service_main_process`]), the process holding a login
+    /// session (<https://github.com/synthaea-lab/agent/issues/50>), or a package manager
+    /// ([`Self::is_package_manager`]). Same provenance-not-evidence rule for all three: never
     /// seen, or seen with an image that does not qualify, means no shield.
     #[must_use]
     pub fn kill_shield(&self, pid: u32, generation: Option<u64>) -> Option<KillShield> {
         if self.is_service_main_process(pid, generation) {
             return Some(KillShield::ServiceMain);
+        }
+        if self.is_package_manager(pid, generation) {
+            return Some(KillShield::PackageManager);
         }
         self.login_sessions
             .peek(&pid)
@@ -905,12 +951,21 @@ impl CorrelationEngine {
         // write (a bare beacon never does one) separates from benign updater traffic. The
         // belief still receives the spawn+connect signal through `BehaviorVector`
         // (`update_belief_for` / `judge_entity_as_one_process`).
-        if let Some(alert) = rule_spawn_connect_filewrite(pid, generation, &self.bus) {
-            push_once(&mut self.fired, "spawn_connect_filewrite", alert);
-        }
+        //
+        // A package manager is download+spawn+write by nature, so both combination rules fire
+        // on every install (winget, apt's back ends; `docs/correlation.md`). Gate them on the
+        // same trusted-path image provenance as the kill shield: suppressed on a package
+        // manager, still firing for a shell or unknown image (a real dropper, and a payload
+        // the installer execs into). A noise gate on a surfaced finding, not the kill
+        // decision — that is the shield, enforced separately in the sink.
+        if !self.is_package_manager(pid, generation) {
+            if let Some(alert) = rule_spawn_connect_filewrite(pid, generation, &self.bus) {
+                push_once(&mut self.fired, "spawn_connect_filewrite", alert);
+            }
 
-        if let Some(alert) = rule_connect_filewrite(pid, generation, &self.bus) {
-            push_once(&mut self.fired, "connect_filewrite", alert);
+            if let Some(alert) = rule_connect_filewrite(pid, generation, &self.bus) {
+                push_once(&mut self.fired, "connect_filewrite", alert);
+            }
         }
 
         if let Some(alert) = rule_dns_exfil(pid, generation, &self.bus) {
