@@ -420,6 +420,7 @@ mod osascript;
 mod persistence;
 mod policy_denial_windows;
 mod privesc;
+mod proc_mem;
 mod process_vm_write;
 mod ptrace;
 mod quarantine;

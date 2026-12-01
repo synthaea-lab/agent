@@ -32,6 +32,7 @@ mod network_state;
 mod ntlm;
 mod osascript;
 mod privesc;
+mod proc_mem_state;
 mod ptrace_state;
 mod ransomware_join;
 mod rdp;

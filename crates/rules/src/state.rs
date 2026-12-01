@@ -29,6 +29,7 @@ use crate::{
     memfd_state::MemfdState,
     network_state::NetworkState,
     privesc::IdentityRequests,
+    proc_mem_state::ProcMemState,
     ptrace_state::PtraceState,
     signature_gate::SignatureGatedAlert,
     sliding::{SlidingCounter, SlidingDistinct},
@@ -181,6 +182,8 @@ pub struct RuleState {
     memfd: MemfdState,
     /// T1055.008, writes into a process after attaching to it: see [`PtraceState`].
     ptrace: PtraceState,
+    /// T1055.009, writes into a process through its `/proc/<pid>/mem`: see [`ProcMemState`].
+    proc_mem: ProcMemState,
 }
 /// The deepest package-manager ancestry the base64-decode suppression walks
 /// ([`RuleState::lineage_rooted_in_package_manager`]): apt's longest benign shape is
@@ -232,6 +235,7 @@ impl RuleState {
             ld_trust_extra: Vec::new(),
             memfd: MemfdState::new(),
             ptrace: PtraceState::new(),
+            proc_mem: ProcMemState::new(),
         }
     }
 
@@ -933,6 +937,7 @@ impl RuleState {
         alerts.extend(self.check_parent_suspect(event));
         alerts.extend(self.check_lolbin(event));
         alerts.extend(self.memfd.check_memfd_exec(event));
+        self.proc_mem.on_exec(event);
         let lineage = self.record_lineage(event);
         alerts.extend(self.check_base64_decode(event, lineage));
         alerts.extend(self.check_recon_burst(event, lineage));
@@ -1207,7 +1212,8 @@ impl RuleState {
 
     /// To be called for every `FileOpenEvent` in the stream. Reports T1053.005
     /// scheduled-task creation (deduplicated, see
-    /// [`TaskRegistrations::check`]) and updates the history of downloader
+    /// [`TaskRegistrations::check`]) and T1055.009, a write open of another process's
+    /// memory (see [`ProcMemState::on_file_open`]), and updates the history of downloader
     /// writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
         self.unit_stops.advance_clock(event.meta.timestamp_ns);
@@ -1224,6 +1230,7 @@ impl RuleState {
         self.downloads.record_downloader_write(event);
         self.network.record_archive_open(event);
         alerts.extend(self.staging.check(event));
+        alerts.extend(self.proc_mem.on_file_open(event));
         alerts
     }
 
