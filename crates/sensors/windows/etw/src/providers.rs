@@ -573,8 +573,10 @@ fn forward_remote_thread(
     }
     let target_image_path = state.pids.lock_or_recover().get(owner).map(str::to_owned);
     let comm = state.comm_for(creator).unwrap_or_default();
+    let creator_image_path = full_image_path(creator, state);
     sink.on_event(Event::RemoteThread(RemoteThreadEvent {
         meta: state.meta(creator, 0, comm, timestamp_ns),
+        creator_image_path,
         target_pid: owner,
         target_image_path,
         thread_id: parser.try_parse("ThreadID").unwrap_or(0),
@@ -582,7 +584,8 @@ fn forward_remote_thread(
     }));
 }
 
-/// The full image path of `pid` (an LSASS reader, or LSASS's parent): the pid store's when
+/// The full image path of `pid` (an LSASS reader, LSASS's parent, or a remote thread's
+/// creator): the pid store's when
 /// it holds a path, else a live lookup. The startup seed stores only file names, and a bare
 /// name is exactly what a renamed dumper controls, so it is never returned as a path.
 fn full_image_path(pid: u32, state: &SharedState) -> Option<String> {

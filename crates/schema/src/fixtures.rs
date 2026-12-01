@@ -630,6 +630,7 @@ pub fn process_vm_write() -> ProcessVmWriteEvent {
 pub fn remote_thread() -> RemoteThreadEvent {
     RemoteThreadEvent {
         meta: meta(),
+        creator_image_path: None,
         target_pid: 0,
         target_image_path: None,
         thread_id: 0,

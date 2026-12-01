@@ -39,7 +39,10 @@
 
 use schema::{ProcessAccessEvent, RemoteThreadEvent, User, detection::Severity};
 
-use crate::Alert;
+use crate::{
+    Alert,
+    windows_image::{components_below_drive, is_image_at, matches_home},
+};
 
 /// Named constants, not literals inside a `match`: `tools/attack-coverage.py` reads a
 /// technique from a `technique` field or from a string constant of this shape.
@@ -130,39 +133,6 @@ fn token_cannot_read_lsass(user: &User) -> bool {
 /// LSASS's location below the drive root.
 const LSASS_HOME: &[&str] = &["windows", "system32", "lsass.exe"];
 
-/// The lowercase components of an absolute `<letter>:\...` path below its drive root, `\`
-/// or `/` separated; `None` for anything else, and for a path with an empty, `.` or `..`
-/// component, which no sensor-normalized image path has.
-fn components_below_drive(path: &str) -> Option<Vec<String>> {
-    let bytes = path.as_bytes();
-    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-        return None;
-    }
-    if bytes[2] != b'\\' && bytes[2] != b'/' {
-        return None;
-    }
-    let parts: Vec<String> = path[3..]
-        .split(['\\', '/'])
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if parts
-        .iter()
-        .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return None;
-    }
-    Some(parts)
-}
-
-/// Whether `parts` is exactly `home` (`*` matching any one component).
-fn matches_home(parts: &[String], home: &[&str]) -> bool {
-    parts.len() == home.len()
-        && parts
-            .iter()
-            .zip(home)
-            .all(|(part, want)| *want == "*" || part == want)
-}
-
 /// Whether `name` (a `comm`) is one of [`LSASS_READERS`], with or without its `.exe`.
 fn is_reader_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -196,7 +166,7 @@ pub(crate) fn is_known_reader(image: &str) -> bool {
 /// is the same claim with the default root, so an `lsass.exe` in a deeper `System32` (a
 /// user-writable `spool\drivers\color`, #1152 review) is not LSASS.
 pub(crate) fn is_lsass_path(path: &str) -> bool {
-    components_below_drive(path).is_some_and(|parts| matches_home(&parts, LSASS_HOME))
+    is_image_at(path, LSASS_HOME)
 }
 
 /// `MAXIMUM_ALLOWED`.

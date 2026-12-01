@@ -37,6 +37,7 @@ mod ptrace_state;
 mod ransomware_join;
 mod rdp;
 mod recon;
+mod remote_thread;
 mod securitytool;
 mod servicestop;
 mod session;
@@ -48,6 +49,7 @@ mod stateless;
 mod sudo;
 mod task_registration;
 mod unitstop;
+mod windows_image;
 
 // AMSI content rules (#282): the dispatcher for `AmsiContent` events.
 pub use amsi::{evaluate_amsi_content, excerpt as amsi_excerpt};

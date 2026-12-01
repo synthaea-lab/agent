@@ -194,6 +194,8 @@ Kernel-Process EID 3 (`ThreadStart`) gives the creator (header pid) and the owne
 
 What is left is deduplicated per (creator, owner, 64 KiB start-address bucket) per minute and budgeted at 32 per creator per 10 s ([`admit_remote_thread`](../../../crates/sensors/windows/etw/src/cross_process.rs)). A thread into LSASS is never dropped by the budget. The start address is the user-mode `Win32StartAddr` when present ([`start_address`](../../../crates/sensors/windows/etw/src/cross_process.rs)); it is chosen by the creator and is not resolved to a module.
 
+The event carries the creator's full image path ([`full_image_path`](../../../crates/sensors/windows/etw/src/providers.rs), as for LSASS access below), so a rule can tell `csrss.exe` at its system path, started before the agent, from a creator that only took its name.
+
 Known gap: a process started within the last minute whose `ProcessStart` was lost, and which was also evicted from the pid store, excuses one injected thread.
 
 ## LSASS access

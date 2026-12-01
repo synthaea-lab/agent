@@ -972,6 +972,7 @@ fn image_load_golden() {
 #[test]
 fn remote_thread_golden() {
     // v67 (https://github.com/synthaea-lab/agent/issues/41): a thread started in another process, from Kernel-Process EID 3.
+    // v71: the creator's full image.
     assert_golden(
         &Event::RemoteThread(RemoteThreadEvent {
             meta: EventMeta {
@@ -987,6 +988,7 @@ fn remote_thread_golden() {
                 process_generation: None,
                 parent_process_generation: None,
             },
+            creator_image_path: Some(r"C:\Users\Public\injector.exe".into()),
             target_pid: 5150,
             target_image_path: Some(r"C:\Windows\explorer.exe".into()),
             thread_id: 9001,
@@ -3196,6 +3198,7 @@ fn meta_accessor_covers_all_variants() {
         }),
         Event::RemoteThread(RemoteThreadEvent {
             meta: meta.clone(),
+            creator_image_path: None,
             target_pid: 8,
             target_image_path: None,
             thread_id: 9,
