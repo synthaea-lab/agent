@@ -556,7 +556,7 @@ fn ld_preload_from_a_seeded_ld_so_conf_dir_does_not_alert() {
     assert!(!fired(&mut seeded));
 }
 
-// ── persistence writes (T1546.004 / T1053.003 / T1543.002) ──────────────────
+// ── persistence writes (T1546.004 / T1053.003 / T1543.002 / T1098.004) ──────
 
 #[test]
 fn write_to_bashrc_matches_persistence() {
@@ -575,6 +575,8 @@ fn linux_persistence_paths_are_tagged_with_their_own_technique() {
         ("/etc/profile.d/evil.sh", "T1546.004"),
         ("/etc/cron.d/evil", "T1053.003"),
         ("/etc/systemd/system/evil.service", "T1543.002"),
+        ("/home/app/.ssh/authorized_keys", "T1098.004"),
+        ("/root/.ssh/authorized_keys2", "T1098.004"),
     ] {
         let alert = check_persistence_write(&file_open_event(path, O_WRONLY | O_CREAT))
             .expect("must alert");
@@ -587,6 +589,20 @@ fn readonly_bashrc_does_not_alert() {
     // Every interactive shell reads ~/.bashrc on startup: alerting here would be
     // constant noise, not a detection.
     let event = file_open_event("/home/app/.bashrc", O_RDONLY);
+    assert!(check_persistence_write(&event).is_none());
+}
+
+#[test]
+fn readonly_authorized_keys_does_not_alert() {
+    // sshd reads it at every public-key login.
+    let event = file_open_event("/home/app/.ssh/authorized_keys", O_RDONLY);
+    assert!(check_persistence_write(&event).is_none());
+}
+
+#[test]
+fn write_to_another_ssh_file_does_not_alert() {
+    // ssh itself appends here on a first connection to a host.
+    let event = file_open_event("/home/app/.ssh/known_hosts", O_WRONLY | O_CREAT);
     assert!(check_persistence_write(&event).is_none());
 }
 

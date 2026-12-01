@@ -16,6 +16,7 @@ use crate::{Alert, has_write_intent};
 const UNIX_SHELL_CONFIG_MODIFICATION: &str = "T1546.004";
 const CRON: &str = "T1053.003";
 const SYSTEMD_SERVICE: &str = "T1543.002";
+const SSH_AUTHORIZED_KEYS: &str = "T1098.004";
 /// The paths added with the macOS sensor (#32) keep the original tag until their
 /// mapping is confirmed on that side (#495).
 const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
@@ -32,6 +33,10 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (UNIX_SHELL_CONFIG_MODIFICATION, "/etc/profile.d/"),
     (CRON, "/etc/cron.d/"),
     (SYSTEMD_SERVICE, "/etc/systemd/system/"),
+    // A key added there logs in without a password. The substring also covers
+    // `authorized_keys2`, which sshd reads by default too. A key file replaced by a
+    // rename, or one `AuthorizedKeysFile` names elsewhere, is not covered.
+    (SSH_AUTHORIZED_KEYS, ".ssh/authorized_keys"),
     // macOS (issue #32): substring match deliberately catches the per-user
     // (`~/Library/...`) and system (`/Library/...`) launchd directories alike.
     (MACOS_PATHS_PENDING_REVIEW, "/Library/LaunchAgents/"),
