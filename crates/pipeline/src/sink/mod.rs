@@ -651,9 +651,10 @@ impl DetectionSink {
         }
     }
 
-    /// `FileRename` events: mass-rename ransomware detection (T1486, issue #262) +
-    /// write-volume corroboration (issue #82).
+    /// `FileRename` events: a file renamed into a persistence path, mass-rename ransomware
+    /// detection (T1486, issue #262) + write-volume corroboration (issue #82).
     fn detect_file_rename(&self, wrapped: &Event, event: &schema::FileRenameEvent) {
+        self.record_rule_alerts(wrapped, rules::evaluate_file_rename(event));
         self.rule_alerts(wrapped, |state| state.on_file_rename(event));
     }
 

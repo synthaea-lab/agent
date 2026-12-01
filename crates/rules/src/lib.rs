@@ -69,19 +69,19 @@ pub(crate) use stateless::{
     check_account_creation_persistence, check_alternate_data_stream_write, check_base64_decode,
     check_btm_launch_item_persistence, check_doh_dot_connection, check_encoded_powershell,
     check_event_logging_disable_exec, check_kerberos_from_non_lsass, check_ld_preload_hijack,
-    check_log_clear_exec, check_log_file_delete, check_masquerading, check_persistence_write,
-    check_proc_root_escape, check_recovery_inhibit, check_scheduled_task_persistence,
-    check_scheduled_task_update_persistence, check_security_process_signal,
-    check_service_install_persistence, check_service_unusual_outbound,
-    check_systemd_service_persistence, check_truncated_cmdline,
+    check_log_clear_exec, check_log_file_delete, check_masquerading, check_persistence_rename,
+    check_persistence_write, check_proc_root_escape, check_recovery_inhibit,
+    check_scheduled_task_persistence, check_scheduled_task_update_persistence,
+    check_security_process_signal, check_service_install_persistence,
+    check_service_unusual_outbound, check_systemd_service_persistence, check_truncated_cmdline,
 };
 // The contract is the two dispatchers — callers (agent) route every event
 // through them. The individual checks are implementation detail, re-exported
 // crate-internally for the tests under `src/tests/`.
 pub use stateless::{
     evaluate_connect, evaluate_exec, evaluate_file_delete, evaluate_file_open,
-    evaluate_file_set_time, evaluate_kerberos_delegation_failure, evaluate_kernel_module,
-    evaluate_log_cleared, evaluate_raw_volume_open, evaluate_signal,
+    evaluate_file_rename, evaluate_file_set_time, evaluate_kerberos_delegation_failure,
+    evaluate_kernel_module, evaluate_log_cleared, evaluate_raw_volume_open, evaluate_signal,
 };
 
 /// A detection finding from a stateless or stateful rule. Carries the technique, an analyst-
