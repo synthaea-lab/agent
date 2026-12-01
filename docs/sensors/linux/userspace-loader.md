@@ -140,9 +140,10 @@ platform-independent; its unit tests run on every CI leg. Invariants it enforces
 - **argv is bounded** to `schema::ARGV_CAPTURE_BUDGET` (32 KiB) in `exec`, the one place every exec
   passes; a cut sets `cmdline_truncated` and makes `argv_omitted_bytes` unknown.
 - **The image path is the kernel's** `bprm->filename`, never `argv[0]`.
-- **Relative rename paths** are resolved against `/proc/<pid>/cwd` (for `AT_FDCWD`) or
-  `/proc/<pid>/fd/<dfd>`. If the link cannot be read, is not absolute (`pipe:[...]`), or ends in
-  ` (deleted)`, the raw relative path is kept. A wrong absolute path would be worse: a path-prefix
+- **Relative rename and open paths** are resolved against `/proc/<pid>/cwd` (for `AT_FDCWD`) or
+  `/proc/<pid>/fd/<dfd>`. A write made after `cd /etc/cron.d` therefore reaches the rules as
+  `/etc/cron.d/<name>`, not the bare name. If the link cannot be read (the process has exited), is
+  not absolute (`pipe:[...]`), or ends in ` (deleted)`, the raw relative path is kept. A wrong absolute path would be worse: a path-prefix
   exclusion would act on a place the rename never touched.
 - **DNS payloads that are not a query** produce no event ([uprobes](uprobes.md#udp53-capture)).
 - `file_set_time` joins the dentry names root first into a path and converts the requested Unix

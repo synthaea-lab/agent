@@ -1846,6 +1846,84 @@ fn the_same_crossing_from_a_tmp_binary_is_still_killed() {
     );
 }
 
+/// Execs `image` as `pid` under a shell parent (`ppid` = `parent`), so it is a package
+/// manager a user ran, not a service main init started — the two provenances are different
+/// shields, and this one must be exercised on its own.
+fn exec_package_manager(sink: &DetectionSink, parent: u32, pid: u32, image: &str) {
+    let Event::Exec(mut e) = exec(pid, "install", image) else {
+        unreachable!("exec() builds an Exec event");
+    };
+    e.meta.ppid = parent;
+    e.parent_image_path = Some("/usr/bin/bash".into());
+    sink.on_event(Event::Exec(e));
+}
+
+/// winget.exe reached BAYES P=98% on a stock Windows 11 install (benign-winget, 2026-12-01);
+/// on Linux the apt/pip/npm shape trips the same combination. A package manager at a trusted
+/// path is download+spawn+write by nature, so its belief can cross — the crossing still
+/// raises its alert, but the kill is refused, like a service main.
+#[test]
+fn a_package_manager_crossing_bayes_is_refused_not_killed() {
+    let dir = tmp("bayes-package-manager");
+    let sink = sink_in(&dir);
+    let killed = enable_recording_kill(&sink, &dir);
+    exec_package_manager(&sink, 6200, 6201, "/usr/bin/apt-get");
+    drive_bayes_connects(&sink, 6201);
+    let alerts = alerts_in(&dir);
+    assert!(
+        alerts.contains("BAYES"),
+        "the belief must still cross and escalate: {alerts}"
+    );
+    assert!(
+        alerts.contains("refused to kill pid 6201") && alerts.contains("package manager"),
+        "the refusal must be audited with its reason: {alerts}"
+    );
+    assert!(
+        killed.lock().unwrap().is_empty(),
+        "a package manager must never reach terminate on BAYES alone: {alerts}"
+    );
+}
+
+/// The control: a shell or installer the package manager spawns is a different image, so it
+/// is not shielded — a payload run through an install stays killable.
+#[test]
+fn a_shell_the_package_manager_spawns_crossing_bayes_is_still_killed() {
+    let dir = tmp("bayes-package-manager-child");
+    let sink = sink_in(&dir);
+    let killed = enable_recording_kill(&sink, &dir);
+    exec_package_manager(&sink, 6210, 6211, "/usr/bin/apt-get");
+    let Event::Exec(mut shell) = exec(6212, "sh -c payload", "/bin/sh") else {
+        unreachable!("exec() builds an Exec event");
+    };
+    shell.meta.ppid = 6211;
+    shell.parent_image_path = Some("/usr/bin/apt-get".into());
+    sink.on_event(Event::Exec(shell));
+    drive_bayes_connects(&sink, 6212);
+    assert_killed_exactly(
+        &killed,
+        &dir,
+        6212,
+        "the injected terminate runs, exactly once",
+    );
+}
+
+/// The control for the shield: a binary renamed `apt-get` in `/tmp` is not a package manager,
+/// so the same crossing is killed.
+#[test]
+fn the_same_crossing_from_a_renamed_package_manager_is_still_killed() {
+    let dir = tmp("bayes-package-manager-tmp");
+    let sink = sink_in(&dir);
+    let killed = enable_recording_kill(&sink, &dir);
+    exec_package_manager(&sink, 6220, 6221, "/tmp/apt-get");
+    drive_bayes_connects(&sink, 6221);
+    assert_killed_exactly(
+        &killed,
+        &dir,
+        6221,
+        "the injected terminate runs, exactly once",
+    );
+}
+
 /// Execs the `sshd-session` that holds one login under the `sshd` listener, as on
 /// Alpine (<https://github.com/synthaea-lab/agent/issues/50>). The listener's own exec is not sent: it started at boot, before
 /// the agent, so only its image (resolved by the sensor) is known.
