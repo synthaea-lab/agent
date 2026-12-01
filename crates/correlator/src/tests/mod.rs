@@ -80,6 +80,16 @@ fn file_write_event(pid: u32, ts_ns: u64) -> Event {
     })
 }
 
+/// A payload-path write event carrying an explicit process generation — the `FileOpen`
+/// counterpart of [`stamped`], which only stamps `Exec`/`Connect`.
+fn stamped_write(pid: u32, ts_ns: u64, generation: u64) -> Event {
+    let mut event = file_write_event(pid, ts_ns);
+    if let Event::FileOpen(f) = &mut event {
+        f.meta.process_generation = Some(generation);
+    }
+    event
+}
+
 fn file_read_event(pid: u32, ts_ns: u64) -> Event {
     Event::FileOpen(FileOpenEvent {
         meta: meta(pid, ts_ns),

@@ -14,8 +14,8 @@ use crate::{
     rules::{
         CorrelationAlert, WEB_SHELL_GRACE_NS, WEB_SHELL_LATE_REQUEST_NS, rule_assembly_connect,
         rule_assembly_smb, rule_connect_filewrite, rule_dns_exfil, rule_exec_smb,
-        rule_respawn_connect, rule_spawn_connect, rule_spawn_connect_filewrite,
-        rule_web_request_shell, web_request_is_after_shell, web_request_key,
+        rule_spawn_connect_filewrite, rule_web_request_shell, web_request_is_after_shell,
+        web_request_key,
     },
     udp_flows::{UdpFlowGate, UdpSendShedding},
 };
@@ -877,8 +877,9 @@ impl CorrelationEngine {
         let mut alerts = Vec::new();
         let window_ns = self.window_ns;
 
-        // Keyed by rule identity, not technique — spawn+connect and
-        // respawn+connect share "T1059/T1071" but are distinct findings.
+        // Keyed by rule identity, not technique: distinct rules may share a technique
+        // string (a subset and its superset, e.g. exec_smb and assembly_smb) yet are
+        // separate findings that must each dedupe on their own.
         let mut push_once = |fired: &mut BoundedMap<(&'static str, u32), Stamped<u64>>,
                              rule_id: &'static str,
                              alert: CorrelationAlert| {
@@ -898,20 +899,18 @@ impl CorrelationEngine {
             }
         };
 
+        // The bare spawn+connect and respawn+connect co-occurrences are demoted to belief
+        // evidence only (roadmap §3, `docs/correlation.md`): they surface no alert here, so
+        // the exec leg survives only in the combination rules below, which a payload file
+        // write (a bare beacon never does one) separates from benign updater traffic. The
+        // belief still receives the spawn+connect signal through `BehaviorVector`
+        // (`update_belief_for` / `judge_entity_as_one_process`).
         if let Some(alert) = rule_spawn_connect_filewrite(pid, generation, &self.bus) {
             push_once(&mut self.fired, "spawn_connect_filewrite", alert);
-        } else if let Some(alert) = rule_spawn_connect(pid, generation, &self.bus) {
-            // Subset of the full chain — only alert if the full chain has not
-            // already been reported, to avoid the duplicate.
-            push_once(&mut self.fired, "spawn_connect", alert);
         }
 
         if let Some(alert) = rule_connect_filewrite(pid, generation, &self.bus) {
             push_once(&mut self.fired, "connect_filewrite", alert);
-        }
-
-        if let Some(alert) = rule_respawn_connect(pid, generation, &self.bus) {
-            push_once(&mut self.fired, "respawn_connect", alert);
         }
 
         if let Some(alert) = rule_dns_exfil(pid, generation, &self.bus) {

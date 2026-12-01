@@ -29,11 +29,12 @@ pub struct CorrelationAlert {
 /// (custom UDP C2, DNS to a chosen resolver): before #253, Windows read every UDP send as
 /// a `Connect`, and the bus holds one `UdpSend` per flow per second (`udp_flows`).
 ///
-/// Without the probe exclusion, every SSH login (`sshd-auth` and `sshd-session` exec,
-/// then probe) raised `rule_spawn_connect` twice and, after a few logins,
-/// `rule_respawn_connect` (#538). The same predicate BEACON uses
-/// ([`policy::is_address_selection_probe`]), and only the probe, not the whole
-/// unspecified address.
+/// The probe exclusion keeps the combination rules (the dropper chain and its staging
+/// half) from counting an SSH login's probe as their network leg; it uses the same
+/// predicate BEACON does ([`policy::is_address_selection_probe`]), and only the probe, not
+/// the whole unspecified address. The bare spawn+connect co-occurrence that the probe once
+/// made SSH logins trip (#538) is no longer surfaced at all (roadmap §3,
+/// `docs/correlation.md`): it is belief evidence only, carried by `BehaviorVector`.
 ///
 /// `BehaviorVector`'s connect features neither drop the probe nor read `UdpSend`: they
 /// feed the ML side, whose calibration this should not shift.
@@ -45,30 +46,12 @@ fn reaches_network_peer(event: &Event) -> bool {
     }
 }
 
-/// T1059/T1071 — A recently spawned process establishes a network connection within
-/// the same time window. Weak signal on its own, strong in combination (LOLBIN +
-/// beacon, for example). Co-occurrence by pid, order unconstrained.
-pub(crate) fn rule_spawn_connect(
-    pid: u32,
-    generation: Option<u64>,
-    bus: &EventBus,
-) -> Option<CorrelationAlert> {
-    let events: Vec<&Event> = bus.events_for_pid(pid, generation).collect();
-
-    let has_exec = events.iter().any(|e| matches!(e, Event::Exec(_)));
-    let has_connect = events.iter().any(|e| reaches_network_peer(e));
-
-    if has_exec && has_connect {
-        Some(CorrelationAlert {
-            technique: "T1059/T1071",
-            severity: Severity::Medium,
-            trigger_event: None,
-            message: format!("pid={pid}: spawn + network connection in the same time window"),
-        })
-    } else {
-        None
-    }
-}
+// The bare spawn+connect co-occurrence (T1059/T1071) that once surfaced here was demoted
+// to belief evidence only (roadmap §3, `docs/correlation.md`): every updater and
+// package-manager trips it, so it was pure noise as a surfaced alert, yet the belief
+// already carries the same signal through `BehaviorVector`'s connect features. The exec
+// leg still feeds the *combination* rules below (the dropper chain and its staging half),
+// which require a payload file write a bare beacon never performs.
 
 /// Returns `true` if the path looks like a downloaded payload:
 /// executable/script extension or suspicious temporary location.
@@ -168,55 +151,13 @@ pub(crate) fn rule_spawn_connect_filewrite(
     }
 }
 
-/// T1059/T1071 (reinforced) — A process respawns several times AND establishes
-/// network connections. SELF-SPAWN + network combination: automatic respawn with
-/// beaconing, persistent C2 pattern.
-///
-/// Correlated by (ppid, comm), not by literal pid: a real respawn (fork+exec, e.g.
-/// a listener restarted after each crash/connection) gets a new pid on every
-/// iteration — filtering by the `pid` of the single current event can therefore
-/// never accumulate several `Exec`s for a real scenario (the lab's respawn-beacon
-/// scenario documented the hypothesis; confirmed by
-/// rereading the original test, which artificially reused the same pid for the 3
-/// execs). Same principle as SELF-SPAWN in `rules`, which already correlates on
-/// (ppid, comm).
-const RESPAWN_THRESHOLD: usize = 3;
-
-pub(crate) fn rule_respawn_connect(
-    pid: u32,
-    generation: Option<u64>,
-    bus: &EventBus,
-) -> Option<CorrelationAlert> {
-    let (ppid, parent_generation, comm) = bus.events_for_pid(pid, generation).last().map(|e| {
-        (
-            e.meta().ppid,
-            e.meta().parent_process_generation,
-            e.meta().comm.clone(),
-        )
-    })?;
-    let events: Vec<&Event> = bus
-        .events_for_ppid_comm(ppid, parent_generation, &comm)
-        .collect();
-
-    let spawn_count = events
-        .iter()
-        .filter(|e| matches!(e, Event::Exec(_)))
-        .count();
-    let has_connect = events.iter().any(|e| reaches_network_peer(e));
-
-    if spawn_count >= RESPAWN_THRESHOLD && has_connect {
-        Some(CorrelationAlert {
-            technique: "T1059/T1071",
-            severity: Severity::Medium,
-            trigger_event: None,
-            message: format!(
-                "ppid={ppid} comm={comm}: {spawn_count} spawns + network connection — automatic respawn with suspected beaconing"
-            ),
-        })
-    } else {
-        None
-    }
-}
+// The respawn+connect co-occurrence (T1059/T1071) was demoted alongside the bare
+// spawn+connect (roadmap §3, `docs/correlation.md`): a respawning beacon is a
+// repeated-spawn-plus-connect shape every service supervisor and package manager also
+// shows, so it was a surfaced false positive. The belief still accumulates it — the
+// engine judges the whole (ppid, comm) entity as one process
+// (`judge_entity_as_one_process`), so a real respawning beacon's connect count feeds
+// `BehaviorVector` exactly as a single reconnecting process would.
 
 /// T1048.003 / T1071.004 — data exfiltration or C2 tunnelled over DNS. A single
 /// process issues many DNS queries in the window that share one parent domain but
