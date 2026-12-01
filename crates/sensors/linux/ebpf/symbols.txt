@@ -91,6 +91,7 @@ map maps UDP_SEND_SCRATCH
 map maps WRITE_SCRATCH
 program lsm/file_open file_open
 program lsm/inode_setattr inode_setattr
+program lsm/inode_setattr inode_setattr_legacy
 program raw_tp/sched_process_exec raw_sched_process_exec
 program raw_tp/sched_process_exit raw_sched_process_exit
 program raw_tp/sched_process_fork raw_sched_process_fork

@@ -59,11 +59,19 @@ const SERVICE_MAIN_REFUSAL: &str = "main process of a system service (image unde
 /// started by init: the listener's exec is usually never seen.
 const LOGIN_SESSION_REFUSAL: &str = "holds a login session (sshd-session, or sshd before OpenSSH 9.8, exec'd by sshd, both images under a system path); escalated, not killed";
 
+/// Why the kill gate refuses a package manager at a trusted system path
+/// (`policy::image_is_package_manager`). Same care as [`SERVICE_MAIN_REFUSAL`]: it states
+/// what was checked (the image is a package manager at a system path), not that the install
+/// is legitimate — a download+spawn+write that crosses the belief is refused a kill because
+/// of what the process *is*, while its spawned children stay killable.
+const PACKAGE_MANAGER_REFUSAL: &str = "package manager at a system path (apt/dpkg/pip/npm, apt back ends, winget/msiexec); escalated, not killed";
+
 /// The refusal reason the kill gate records for `shield`.
 fn shield_refusal(shield: correlator::KillShield) -> &'static str {
     match shield {
         correlator::KillShield::ServiceMain => SERVICE_MAIN_REFUSAL,
         correlator::KillShield::LoginSession => LOGIN_SESSION_REFUSAL,
+        correlator::KillShield::PackageManager => PACKAGE_MANAGER_REFUSAL,
     }
 }
 

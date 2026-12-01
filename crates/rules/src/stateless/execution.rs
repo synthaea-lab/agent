@@ -34,56 +34,22 @@ pub(crate) fn check_base64_decode(event: &ExecEvent) -> Option<Alert> {
     }
 }
 
-/// The basename of a `/`- or `\`-separated path.
-fn basename(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// Package managers and their first-party helpers whose process tree legitimately runs
-/// `base64 -d`. APT decodes its signing keys this way on every `apt-get update`/`install`:
-/// the observed tree is `apt-get → /usr/lib/apt/methods/gpgv → /usr/bin/apt-key → base64 -d`,
-/// 36 decodes per run (benign-apt corpus, debian12, 2026-11-30). `apt-key` is the direct
-/// parent of all of them; the package-manager front ends cover the install maintainer-script
-/// path and other distros' managers. Matched on an **image basename**, so these are full
-/// names, not the kernel's 15-byte `comm` truncations
-/// ([`PACKAGE_MANAGERS`](super::indicator_removal)); keep the overlapping entries in sync by
-/// hand if either changes.
-const PACKAGE_MANAGER_IMAGE_NAMES: &[&str] = &[
-    "rpm", "dpkg", "apt", "apt-get", "aptitude", "apt-key", "dnf", "yum", "zypper", "pacman",
-    "apk", "snapd",
-];
-
-/// APT's transport and verification back ends (`http`, `https`, `store`, `gpgv`, ...), each
-/// spawned by `apt-get` to fetch, verify and decode an index or key. A root-owned system
-/// directory only a privileged installer writes to, so a process whose image lives here is
-/// one of apt's own.
-const APT_METHODS_DIR: &str = "/usr/lib/apt/methods/";
-
 /// Whether `image` is a genuine package-manager process or apt helper — the evidence that
 /// tells apt's own `base64 -d` apart from an attacker's stager when
-/// [`crate::RuleState::check_base64_decode`] inspects the lineage of a base64 decode.
+/// [`crate::RuleState::check_base64_decode`] inspects the lineage of a base64 decode. APT
+/// decodes its signing keys this way on every `apt-get update`/`install`: the observed tree
+/// is `apt-get → /usr/lib/apt/methods/gpgv → /usr/bin/apt-key → base64 -d`, 36 decodes per
+/// run (benign-apt corpus, debian12, 2026-11-30), identical at the single-exec level to an
+/// attacker's stager — the clean separator is the lineage, read by **image**.
 ///
-/// Keyed on the exec-time **image** at a trusted system path, the way
-/// [`is_auth_stack`](crate::credfiles) keys on image and gated by the same
-/// [`policy::name_exclusion_applies`]: a `prctl(PR_SET_NAME, "dpkg")` on an attacker binary,
-/// or a copy under `/tmp`, does not match. Positive evidence only — an unknown or empty image
-/// is **not** a package manager (a suppression must not be bought by a sensor limitation, so
-/// the posture is the opposite of `name_exclusion_applies`, which keeps a name exclusion when
-/// the image is unknown). A `..` component is refused outright so a path that escapes the
-/// trusted prefix cannot borrow its trust (the hole `policy::service_main_path_is_trusted`
-/// closes for its kill shield).
+/// One wrapper over [`policy::image_is_package_manager`], the single cross-platform,
+/// anti-spoof definition shared with the correlator's kill shield and dropper-chain finding
+/// gate (`docs/correlation.md`, "Package-manager kill shield"): a `prctl(PR_SET_NAME,
+/// "dpkg")` on an attacker binary, a copy under `/tmp`, or a `..` escape of a trusted prefix
+/// does not match, and an unknown or empty image is not a package manager.
 #[must_use]
 pub(crate) fn image_is_package_manager(image: Option<&str>) -> bool {
-    let Some(path) = image.filter(|path| !path.is_empty()) else {
-        return false;
-    };
-    if path.split('/').any(|component| component == "..") {
-        return false;
-    }
-    if !policy::name_exclusion_applies(Some(path)) {
-        return false;
-    }
-    PACKAGE_MANAGER_IMAGE_NAMES.contains(&basename(path)) || path.starts_with(APT_METHODS_DIR)
+    policy::image_is_package_manager(image)
 }
 
 /// T1059.001 — Command and Scripting Interpreter: `PowerShell`, sub-case

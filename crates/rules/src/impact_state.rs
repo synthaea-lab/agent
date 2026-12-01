@@ -92,6 +92,23 @@ fn is_timer_stamp_path(path: &str) -> bool {
         && parents.iter().rev().eq(SYSTEMD_TIMER_STAMP_PARENTS.iter())
 }
 
+/// Whether `event` is systemd recording when it last loaded its units: pid 1 sets the mtime of
+/// `/run/systemd/systemd-units-load` at every `daemon-reload`, which a package install or a
+/// `systemctl daemon-reload` runs on any systemd host. On a kernel whose `inode_setattr` hook the
+/// sensor attaches (RHEL 9's 5.14 since the legacy hook, every kernel from 6.3) it raised a Low
+/// T1070.006 each time.
+///
+/// Keyed on pid 1 for the reason [`is_systemd_timer_stamp`] gives, and on the last two segments,
+/// because `/run` is a mount of its own and the hook's path starts at the mount root
+/// (`/systemd/systemd-units-load`). Only this file is skipped: pid 1 setting a time on any other
+/// file under `systemd/` still alerts.
+fn is_systemd_units_load_stamp(event: &schema::FileSetTimeEvent) -> bool {
+    let mut segments = event.path.rsplit('/');
+    event.meta.pid == 1
+        && segments.next() == Some("systemd-units-load")
+        && segments.next() == Some("systemd")
+}
+
 /// Whether `name` is `stamp-<unit>.timer`. A unit name over 19 characters reaches the rule cut
 /// to [`PROBE_NAME_KEPT_BYTES`], without its `.timer` (#360 review): such a name, in a path the
 /// sensor marked as cut, counts as long as it starts with `stamp-`. A complete name, such as
@@ -528,7 +545,8 @@ impl ImpactState {
 
     /// The Linux per-process dedup of [`crate::RuleState::on_file_set_time`] over the `alerts`
     /// a Unix event raised: one alert per process incarnation per
-    /// [`SET_TIME_ALERT_WINDOW_NS`], package managers and systemd's timer stamps skipped.
+    /// [`SET_TIME_ALERT_WINDOW_NS`], package managers and systemd's own stamps (timers, units-load)
+    /// skipped.
     pub(crate) fn dedup_file_set_time(
         &mut self,
         event: &schema::FileSetTimeEvent,
@@ -543,7 +561,7 @@ impl ImpactState {
         // before the agent) alerts at Low until it exits.
         let package_manager = crate::stateless::is_package_manager_comm(&event.meta.comm)
             && Self::runs_trusted_binary_named(&event.meta, images);
-        if package_manager || is_systemd_timer_stamp(event) {
+        if package_manager || is_systemd_timer_stamp(event) || is_systemd_units_load_stamp(event) {
             return Vec::new();
         }
         let key = (event.meta.pid, event.meta.process_generation.unwrap_or(0));

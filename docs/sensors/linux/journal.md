@@ -65,10 +65,17 @@ journald stamps itself:
   `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT` (T1543.002). Journald logs a start on every start, so the
   tracker asks when the unit's definition last changed: the newest inode change (`ctime`, which
   `touch` cannot set back) among its unit file, its template's and their drop-ins, in every
-  directory the system manager reads. A start is reported, once, when that is within a day, or
-  when no file defines the unit (a transient unit). Until 2026-11-28 the test was "first start
-  this agent process has seen", and Debian's own `apt-daily.service`, started by its timer,
-  alerted in the lab. Limits: the day is provisional; a package upgrade rewrites unit files and
+  directory the manager that started the unit reads: the system directories for the system
+  manager, `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and `/lib` under `systemd/user` for a
+  `systemd --user` manager (`USER_UNIT` in the record). A start is reported, once, when that is
+  within a day, or when no file defines the unit (a transient unit). `.scope` and `.slice` units
+  are never reported: the manager builds them at run time, none has a file, and a login session
+  opens one (`session-14.scope`). Until 2026-11-28 the test was "first start this agent process
+  has seen", and Debian's own `apt-daily.service`, started by its timer, alerted in the lab. On
+  2026-11-30 a Rocky 9 lab run alerted on `grub-boot-success.service`, a user unit the
+  distribution ships in `/usr/lib/systemd/user` that the user manager starts after a login: it
+  was looked up in the system directories only. A user's own `~/.config/systemd/user` is not
+  read, so a unit written there is still reported. Limits: the day is provisional; a package upgrade rewrites unit files and
   makes them new again; a unit a generator makes at boot is new for a day after each boot.
   This is one of the few places a synthetic flag is set on Linux, and it is set by a userspace
   sensor, never by the probe (see the open-flag mask in

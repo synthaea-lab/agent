@@ -286,6 +286,157 @@ pub fn is_login_session(image_path: &str, parent_image_path: Option<&str>) -> bo
         && service_main_path_is_trusted(parent_image_path)
 }
 
+/// Package-manager image basenames recognised at a trusted system path — the evidence
+/// that a process doing the download+spawn+write shape of a dropper is in fact an
+/// ordinary package install. Cross-platform, matched on the exec-time **image basename**
+/// (case-insensitively) at a trusted path, never on `comm`. Full names, so the kernel's
+/// 15-byte `comm` truncation cannot borrow the match; the Windows entries carry `.exe`
+/// because the image basename does.
+///
+/// Script-wrapper front ends (`/usr/bin/pip3`, `/usr/bin/npm`) are here because the
+/// sensor reports `bprm->filename`, which for a direct exec of the wrapper is the
+/// wrapper's own trusted path, not the interpreter it re-execs into. Interpreter-hosted
+/// invocations where the image is the generic interpreter (`python3 -m pip`, `node
+/// …/npm-cli.js`) are **not** covered here: the image is then `python3`/`node`, which run
+/// any code, so recognising them by image alone would shield every payload a trusted
+/// interpreter runs. That gap, and the venv interpreter whose image lives under `$HOME`,
+/// are why resolving the exec image to its realpath in the sensor is tracked as a
+/// follow-up (`docs/correlation.md`, "Package-manager kill shield").
+const PACKAGE_MANAGER_IMAGE_NAMES: &[&str] = &[
+    // Linux / distro package managers and apt's first-party helpers.
+    "apt",
+    "apt-get",
+    "apt-key",
+    "aptitude",
+    "dpkg",
+    "rpm",
+    "dnf",
+    "yum",
+    "zypper",
+    "pacman",
+    "apk",
+    "snap",
+    "snapd",
+    // Language package managers that ship as a trusted-path wrapper of their own.
+    "pip",
+    "pip2",
+    "pip3",
+    "npm",
+    // Windows package management: winget and the MSI installer, under System32 or the
+    // App Installer's WindowsApps package directory.
+    "winget.exe",
+    "msiexec.exe",
+    "appinstaller.exe",
+    "appinstallercli.exe",
+];
+
+/// APT's transport and verification back ends (`http`, `https`, `store`, `gpgv`, …), each
+/// spawned by `apt-get` to fetch, verify and decode an index or key. A root-owned system
+/// directory only a privileged installer writes to, so a process whose image lives here is
+/// one of apt's own.
+const APT_METHODS_DIR: &str = "/usr/lib/apt/methods/";
+
+/// Whether `image` is a genuine package-manager process (or an apt back end) at a trusted
+/// system path — the anti-spoof evidence that separates an ordinary package install from a
+/// dropper for the correlator's kill shield (`KillShield::PackageManager`) and its
+/// dropper-chain finding gate, and for the `rules` crate's base64-decode lineage gate.
+///
+/// Keyed on the exec-time **image** at a trusted system path, never on `comm` (which
+/// `prctl(PR_SET_NAME)` lets any process forge) and never on the command line: a
+/// `/tmp/dpkg`, a `~/bin/apt-get`, or an attacker binary that renamed itself `winget.exe`
+/// does not match. Positive evidence only — an unknown or empty image is **not** a package
+/// manager (the opposite posture to [`name_exclusion_applies`], which keeps a name
+/// exclusion when the image is unknown: a suppression that refuses a kill must never be
+/// bought by a sensor limitation). A `..` component is refused outright so a path that
+/// escapes the trusted prefix cannot borrow its trust, as in
+/// [`service_main_path_is_trusted`].
+#[must_use]
+pub fn image_is_package_manager(image: Option<&str>) -> bool {
+    let Some(path) = image.filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    if has_parent_component(&lower) {
+        return false;
+    }
+    if !is_trusted_system_path(path) {
+        return false;
+    }
+    let name = file_name(&lower);
+    PACKAGE_MANAGER_IMAGE_NAMES.contains(&name) || lower.starts_with(APT_METHODS_DIR)
+}
+
+/// Interpreters that host a first-party package manager run as a script or module: Node.js
+/// (`npm`) and Python (`pip`). The interpreter's own image is generic — it runs any code —
+/// so it is recognised as a package manager only together with the first-party entry point
+/// in its argv ([`exec_is_package_manager`]), and only when the interpreter itself is at a
+/// trusted system path.
+const NODE_INTERPRETER_NAMES: &[&str] = &["node", "nodejs"];
+
+/// Whether `argv` names an interpreter-hosted first-party package manager, given an
+/// interpreter `image` already checked to be at a trusted system path. Sound where
+/// [`image_is_package_manager`] is not enough because the exec image is the interpreter:
+///
+/// - **Node.js running `npm`**: the first non-option argument is the script the interpreter
+///   runs; it must itself be a package manager at a trusted path (`/usr/bin/node
+///   /usr/bin/npm install …`, which is how `npm`'s shebang re-execs into Node). A
+///   `/usr/bin/node /tmp/evil.js` is not one, and an extra `/usr/bin/npm` appended after a
+///   different script is not the script argument, so neither is shielded.
+/// - **Python running `pip`**: the module form `python -m pip` (or the fused `-mpip`).
+///
+/// Reads the exec-time `argv` (captured when the process execs, before it can rewrite its
+/// own `argv`/`comm`), not `comm`. A virtualenv `python -m pip` is still **not** covered:
+/// its interpreter image lives under `$HOME` (a symlink the sensor reports unresolved), so
+/// it fails the trusted-path gate the caller applies first — the realpath follow-up (#453).
+fn argv_runs_first_party_package_manager(interpreter_name: &str, argv: &[String]) -> bool {
+    if NODE_INTERPRETER_NAMES.contains(&interpreter_name) {
+        return argv
+            .iter()
+            .skip(1)
+            .find(|argument| !argument.starts_with('-'))
+            .is_some_and(|script| image_is_package_manager(Some(script.as_str())));
+    }
+    if is_python_interpreter_name(interpreter_name) {
+        return argv_runs_python_module(argv, "pip");
+    }
+    false
+}
+
+/// Whether `name` is a Python interpreter basename (`python`, `python3`, `python3.11`),
+/// reusing the same family check [`service_main_path_is_trusted`] uses.
+fn is_python_interpreter_name(name: &str) -> bool {
+    name == "python" || is_interpreter_family_member(name) && name.starts_with("python")
+}
+
+/// Whether `argv` runs `module` as a Python `-m` module: a `-m` token immediately followed by
+/// the module name, or the fused `-m<module>` spelling.
+fn argv_runs_python_module(argv: &[String], module: &str) -> bool {
+    let fused = format!("-m{module}");
+    argv.windows(2)
+        .any(|pair| pair[0] == "-m" && pair[1] == module)
+        || argv.iter().any(|argument| argument == &fused)
+}
+
+/// Whether an exec of `image` with `argv` is a genuine package manager — the image-keyed
+/// [`image_is_package_manager`], widened to an interpreter at a trusted system path running
+/// its own first-party package manager ([`argv_runs_first_party_package_manager`]). Used by
+/// the correlator to record the kill shield and gate the dropper-chain finding at exec time,
+/// when both the image and the argv are in hand.
+#[must_use]
+pub fn exec_is_package_manager(image: Option<&str>, argv: &[String]) -> bool {
+    if image_is_package_manager(image) {
+        return true;
+    }
+    let Some(path) = image.filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    if has_parent_component(&lower) || !is_trusted_system_path(path) {
+        return false;
+    }
+    argv_runs_first_party_package_manager(file_name(&lower), argv)
+}
+
 /// The port of the address-selection probe `sshd-session`/`sshd-auth` run on every
 /// login: a `connect()` to the unspecified address (`0.0.0.0`, `::`) on this port
 /// reaches no remote peer (#525).
@@ -522,6 +673,172 @@ mod login_session_tests {
     #[test]
     fn a_shell_under_sshd_is_not_a_login_session() {
         assert!(!is_login_session("/bin/bash", SSHD));
+    }
+}
+
+#[cfg(test)]
+mod package_manager_tests {
+    use super::image_is_package_manager;
+
+    #[test]
+    fn a_package_manager_at_a_trusted_system_path_is_recognised() {
+        for image in [
+            // Linux distro managers and apt's own helpers.
+            "/usr/bin/apt",
+            "/usr/bin/apt-get",
+            "/usr/bin/apt-key",
+            "/usr/bin/dpkg",
+            "/usr/bin/dnf",
+            "/sbin/apk",
+            "/usr/bin/snap",
+            // apt's transport/verification back ends.
+            "/usr/lib/apt/methods/https",
+            "/usr/lib/apt/methods/gpgv",
+            // Language managers shipping as a trusted-path wrapper.
+            "/usr/bin/pip3",
+            "/usr/bin/npm",
+            // Windows: winget under its WindowsApps package directory, msiexec in System32.
+            r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.22.0_x64__8wekyb3d8bbwe\winget.exe",
+            r"C:\Windows\System32\msiexec.exe",
+        ] {
+            assert!(image_is_package_manager(Some(image)), "{image}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_copy_in_a_writable_location_is_not_recognised() {
+        for image in [
+            // A package-manager name outside the system directories: a masquerade.
+            "/tmp/dpkg",
+            "/home/bob/apt-get",
+            "/home/bob/.local/bin/pip3",
+            // A `..` escape of the trusted prefix cannot borrow its trust.
+            "/usr/../tmp/dpkg",
+            // winget renamed into a writable subtree of C:\Windows.
+            r"C:\Windows\Temp\winget.exe",
+            // A real system binary that is not a package manager.
+            "/usr/bin/base64",
+            "/bin/sh",
+            "/usr/bin/node",
+            "/usr/bin/python3",
+            // The methods directory name must be the real one, not a near miss.
+            "/usr/lib/apt/method/store",
+        ] {
+            assert!(!image_is_package_manager(Some(image)), "{image}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_image_is_not_a_package_manager() {
+        // Positive evidence only: a sensor limitation must not buy a kill refusal (the
+        // opposite posture to `name_exclusion_applies`).
+        assert!(!image_is_package_manager(None));
+        assert!(!image_is_package_manager(Some("")));
+    }
+
+    #[test]
+    fn the_match_is_case_insensitive_on_the_basename() {
+        assert!(image_is_package_manager(Some(
+            r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.22.0_x64__8wekyb3d8bbwe\WinGet.exe"
+        )));
+    }
+}
+
+#[cfg(test)]
+mod exec_package_manager_tests {
+    use super::exec_is_package_manager;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_direct_package_manager_image_is_recognised_whatever_the_argv() {
+        assert!(exec_is_package_manager(
+            Some("/usr/bin/apt-get"),
+            &argv(&["apt-get", "install", "cowsay"])
+        ));
+        assert!(exec_is_package_manager(
+            Some("/usr/bin/npm"),
+            &argv(&["npm"])
+        ));
+    }
+
+    #[test]
+    fn node_running_the_npm_wrapper_is_recognised() {
+        // `npm`'s `/usr/bin/npm` shebang re-execs `/usr/bin/node /usr/bin/npm …` in place
+        // (debian12, 2026-12-01). The image is the generic interpreter; the script argument
+        // is the package manager.
+        assert!(exec_is_package_manager(
+            Some("/usr/bin/node"),
+            &argv(&["node", "/usr/bin/npm", "install", "isarray"])
+        ));
+    }
+
+    #[test]
+    fn node_running_a_non_package_manager_script_is_not_recognised() {
+        // A payload script, even with a package-manager path appended as a later argument:
+        // only the script argument (the first non-option) counts.
+        assert!(!exec_is_package_manager(
+            Some("/usr/bin/node"),
+            &argv(&["node", "/tmp/evil.js"])
+        ));
+        assert!(!exec_is_package_manager(
+            Some("/usr/bin/node"),
+            &argv(&["node", "/tmp/evil.js", "/usr/bin/npm"])
+        ));
+    }
+
+    #[test]
+    fn python_running_pip_as_a_module_is_recognised() {
+        assert!(exec_is_package_manager(
+            Some("/usr/bin/python3"),
+            &argv(&["python3", "-m", "pip", "install", "six"])
+        ));
+        assert!(exec_is_package_manager(
+            Some("/usr/bin/python3.11"),
+            &argv(&["python3.11", "-mpip", "list"])
+        ));
+    }
+
+    #[test]
+    fn python_running_a_script_is_not_recognised() {
+        assert!(!exec_is_package_manager(
+            Some("/usr/bin/python3"),
+            &argv(&["python3", "/tmp/evil.py"])
+        ));
+        // `-m` of another module is not pip.
+        assert!(!exec_is_package_manager(
+            Some("/usr/bin/python3"),
+            &argv(&["python3", "-m", "http.server"])
+        ));
+    }
+
+    #[test]
+    fn an_interpreter_outside_a_trusted_path_is_never_recognised() {
+        // The anti-spoof boundary: a renamed interpreter, or a virtualenv python under $HOME
+        // (the realpath gap, #453), is not shielded however first-party the argv looks.
+        assert!(!exec_is_package_manager(
+            Some("/tmp/node"),
+            &argv(&["node", "/usr/bin/npm", "install"])
+        ));
+        assert!(!exec_is_package_manager(
+            Some("/home/bob/venv/bin/python"),
+            &argv(&["python", "-m", "pip", "install", "six"])
+        ));
+    }
+
+    #[test]
+    fn a_plain_interpreter_without_a_first_party_module_is_not_recognised() {
+        // A normal node or python process (not a package manager) is never shielded.
+        assert!(!exec_is_package_manager(
+            Some("/usr/bin/node"),
+            &argv(&["node", "server.js"])
+        ));
+        assert!(!exec_is_package_manager(
+            Some("/usr/bin/python3"),
+            &argv(&["python3"])
+        ));
     }
 }
 

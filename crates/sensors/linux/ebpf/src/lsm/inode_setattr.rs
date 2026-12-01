@@ -73,24 +73,40 @@ fn read_timespec(base: *const u8, offset: u32) -> Option<(i64, i64)> {
     Some((sec, nsec))
 }
 
+/// The hook on a kernel that passes `(struct mnt_idmap *idmap, struct dentry *dentry, struct
+/// iattr *attr, int retval)` (6.3 and later). The program arguments are read by position, so a
+/// kernel with another shape needs [`inode_setattr_legacy`]: userspace reads the hook's
+/// parameters from the kernel BTF and attaches the one that matches.
 #[lsm(hook = "inode_setattr")]
 pub fn inode_setattr(ctx: LsmContext) -> i32 {
-    into_ret(try_inode_setattr(ctx))
+    let dentry: *const u8 = ctx.arg(1);
+    let attr: *const u8 = ctx.arg(2);
+    let retval: i32 = ctx.arg(3);
+    into_ret(try_inode_setattr(dentry, attr, retval))
 }
 
-fn try_inode_setattr(ctx: LsmContext) -> Result<i32, i32> {
-    // `(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr, int retval)`:
-    // `arg(3)` is the verdict of an earlier LSM in the chain. Never override its deny; see
-    // `try_file_open` for why the code is a constant and not forwarded.
-    let retval: i32 = ctx.arg(3);
+/// The hook on a kernel that passes `(struct dentry *dentry, struct iattr *attr, int retval)`:
+/// before the idmap argument (RHEL 9's 5.14). Never attached on a kernel with the shape above,
+/// where its arguments would be read one position off.
+#[lsm(hook = "inode_setattr")]
+pub fn inode_setattr_legacy(ctx: LsmContext) -> i32 {
+    let dentry: *const u8 = ctx.arg(0);
+    let attr: *const u8 = ctx.arg(1);
+    let retval: i32 = ctx.arg(2);
+    into_ret(try_inode_setattr(dentry, attr, retval))
+}
+
+/// The body both hooks share. `retval` is the verdict of an earlier LSM in the chain.
+#[inline(always)]
+fn try_inode_setattr(dentry: *const u8, attr: *const u8, retval: i32) -> Result<i32, i32> {
+    // Never override an earlier LSM's deny; see `try_file_open` for why the code is a constant
+    // and not forwarded.
     if retval != 0 {
         return Ok(-1);
     }
     if INODE_SETATTR_ENABLED.load() == 0 {
         return Ok(0);
     }
-    let dentry: *const u8 = ctx.arg(1);
-    let attr: *const u8 = ctx.arg(2);
     if dentry.is_null() || attr.is_null() {
         return Ok(0);
     }
