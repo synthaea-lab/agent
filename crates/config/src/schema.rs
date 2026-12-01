@@ -64,6 +64,30 @@ pub struct AgentConfig {
     /// absent `[detection]` table turns the rules that need them off.
     #[serde(default)]
     pub detection: DetectionConfig,
+    /// Where the installed service loads its signed response policy from (issue #25). Optional:
+    /// an absent `[response]` table, and an absent policy file, both mean observe-only — the
+    /// installed service never arms a kill or quarantine unless a valid signed policy says so.
+    #[serde(default)]
+    pub response: ResponseConfig,
+}
+
+/// The `[response]` table (issue #25): how the installed service arms automated response.
+///
+/// The service (started by the watchdog as `agent run --alerts <path>`) passes no
+/// `--enable-kill`/`--enable-quarantine` flags, so without this table it observes only. A signed
+/// `policy::Policy` document at [`Self::policy_path`] (or the conventional default beside
+/// `agent.toml`) is verified against the embedded policy key and, only then, may turn an action
+/// on. Nothing here can arm an action by itself: it only says where the signed document lives.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseConfig {
+    /// Absolute path to the signed response-policy document. Absent: the service looks for
+    /// `response-policy.json` beside the resolved `agent.toml`, and if that is absent too it
+    /// stays observe-only. A present-but-unverifiable file (missing, malformed, unsigned, wrong
+    /// key, or wrong schema) never arms anything — it is rejected and the service stays
+    /// observe-only (`delivery::response_policy`, `docs/response.md`).
+    #[serde(default)]
+    pub policy_path: Option<PathBuf>,
 }
 
 /// The `[detection]` table (<https://github.com/synthaea-lab/agent/issues/17>): what the operator knows about this host that no event

@@ -38,10 +38,16 @@ pub(crate) struct RunOptions<'a> {
     /// `run --alert-details` (#319): the whole alert message on stderr, not just
     /// its summary. Every platform reads it.
     pub(crate) alert_details: bool,
+    /// The response policy to enforce: the per-action OR of the hand-start CLI flags and the
+    /// signed policy document the installed service loads (`delivery::response_policy`, #25). Off
+    /// by default — [`policy::ResponsePolicy::default()`] is observe-only. Read only by
+    /// `linux::cmd_run`; the other platforms accept and ignore it (response is Linux-only).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) enable_kill: bool,
+    pub(crate) response: policy::ResponsePolicy,
+    /// Where `response` came from, for the start-up `RESPONSE-POLICY` audit line: a verified
+    /// signed policy (version + signature id), no policy, or a rejected one and why.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) enable_quarantine: bool,
+    pub(crate) response_provenance: delivery::response_policy::Provenance,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) enable_tls_capture: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

@@ -456,13 +456,26 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
             let endpoint = (!standalone).then(|| tls.resolve(server, &cfg.server));
             let content_dir =
                 content_dir.unwrap_or_else(|| content::default_content_dir(&cfg.storage.state_dir));
+            // Off by default is enforced here, in the composition root: the installed service
+            // (watchdog → `agent run --alerts <path>`) passes no flags, so `response` is whatever
+            // a signed, verified policy document says — and nothing if there is none. The hand-start
+            // flags stay an override, combined per action by OR, never able to switch each other
+            // off. See `docs/response.md`, "Why it is built this way".
+            let policy_load =
+                delivery::response_policy::load(cfg.response.policy_path.as_deref(), &config_path);
+            let cli_flags = policy::ResponsePolicy {
+                kill_enabled: enable_kill,
+                quarantine_enabled: enable_quarantine,
+                isolate_enabled: false,
+            };
+            let response = delivery::response_policy::combine(cli_flags, policy_load.policy);
             commands::cmd_run(commands::RunOptions {
                 alerts: &alerts,
                 events: events.as_deref(),
                 storage: &cfg.storage,
                 alert_details,
-                enable_kill,
-                enable_quarantine,
+                response,
+                response_provenance: policy_load.provenance,
                 enable_tls_capture,
                 enable_readline_capture,
                 enable_dns_capture,

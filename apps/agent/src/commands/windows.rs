@@ -462,10 +462,10 @@ pub(crate) fn cmd_status() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `enable_kill`/`enable_quarantine` are accepted for CLI-signature parity with the
-/// Linux path but not wired here yet (issue #25 is Linux-first, matching #71/#103's
-/// precedent) — `DetectionSink::enable_response` is never called, so response stays
-/// fully inactive on Windows regardless of these flags. `enable_tls_capture`/
+/// `response`/`response_provenance` (the combined policy and its origin) are accepted for
+/// CLI-signature parity with the Linux path but not wired here yet (issue #25 is Linux-first,
+/// matching #71/#103's precedent) — `DetectionSink::enable_response` is never called, so response
+/// stays fully inactive on Windows regardless of the policy. `enable_tls_capture`/
 /// `enable_readline_capture` (issue #90) are Linux-uprobe-specific — ETW would need
 /// its own, unrelated mechanism — so they're accepted for parity only, same as the
 /// response flags. `enable_dns_capture` (issue #267) is the same story. The rest of `opts`

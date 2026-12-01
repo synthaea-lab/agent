@@ -1,0 +1,8 @@
+# The response-policy public key, 64 hex characters (Ed25519), included at compile time.
+# Not provisioned yet: until a real policy signer is committed here, a build without the
+# `test-key` feature embeds no policy key, verifies no response-policy document, and automated
+# response stays observe-only on every install however it is configured (fail closed). Only a
+# `test-key` (lab) build trusts a policy document, and against the public test key. Provision
+# this with the real signer before a production fleet is armed from the control plane
+# (docs/response.md, "Response in an installed agent").
+unprovisioned

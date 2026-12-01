@@ -19,6 +19,7 @@ config = { path = "../config" }
 getrandom = "0.4"
 health = { path = "../health" }
 ipc = { path = "../ipc" }
+policy = { path = "../policy" }
 schema = { path = "../schema" }
 serde = { workspace = true }
 serde_json = { workspace = true }

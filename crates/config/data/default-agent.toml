@@ -137,3 +137,18 @@ max_reconnect_backoff_ms = 60000
 # utc_offset_minutes = 120
 # work_hours = [22, 6]
 # odd_hour_exempt_accounts = ["svc_backup|S-1-5-21-1111-2222-3333-1004", "oncall"]
+
+# --- [response] ---------------------------------------------------------------------
+# How the installed service arms automated response (kill, quarantine) — issue #25.
+# OFF BY DEFAULT: the service (started by the watchdog as `agent run --alerts <path>`,
+# with no flags) observes only. An action turns on only when a signed policy::Policy
+# document explicitly enables it AND the document verifies against the embedded policy
+# signing key. A missing, malformed, unsigned, wrongly-signed, or wrong-schema document
+# never arms anything — the service stays observe-only and audits why (RESPONSE-POLICY).
+# Hand-started runs keep their own `--enable-kill`/`--enable-quarantine` flags; the
+# effective policy is the per-action OR of the flags and a signed document.
+# policy_path is absolute. When absent, the service looks for `response-policy.json`
+# beside this file (/etc/synthaea/response-policy.json) and, if that is absent too,
+# stays observe-only.
+# [response]
+# policy_path = "/etc/synthaea/response-policy.json"

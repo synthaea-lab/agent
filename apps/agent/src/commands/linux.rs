@@ -303,8 +303,12 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
         events,
         storage,
         alert_details: _,
-        enable_kill,
-        enable_quarantine,
+        response,
+        // Read through `opts` below (after `start_pipeline` borrows `opts`), not moved out here:
+        // `Provenance` is not `Copy`, so binding it by name would move it and invalidate that
+        // borrow. The other named bindings above are all `Copy`, which is why the destructure
+        // leaves `opts` usable.
+        response_provenance: _,
         enable_tls_capture,
         enable_readline_capture,
         enable_dns_capture,
@@ -329,12 +333,7 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
     // so telemetry reports the correct sensor type.
     let (mut sensor, sensor_name, sensor_totals) =
         select_sensor(enable_dns_capture, &storage.state_dir);
-    let response = policy::ResponsePolicy {
-        kill_enabled: enable_kill,
-        quarantine_enabled: enable_quarantine,
-        isolate_enabled: false,
-    };
-    enable_linux_response(&sink, response, alerts);
+    enable_linux_response(&sink, response, &opts.response_provenance, alerts);
 
     let primary_heartbeat = SensorHeartbeat::new(sensor_name);
     let captures = UprobesCaptures {
@@ -399,13 +398,15 @@ fn spawn_kill_loudness_watcher(
     )
 }
 
-/// Hands `sink` the response `policy` (#25: off by default, observe-only, opted into per
-/// flag) and says on stderr when any response is on.
-/// Quarantine lands next to alerts.ndjson, the same "derived, no separate flag"
+/// Hands `sink` the response `policy` (#25: off by default, observe-only; armed only by the
+/// hand-start flags or a signed, verified policy document) and audits, at start-up, which actions
+/// are armed and where the policy came from, so an operator can see on a live host whether response
+/// is armed. Quarantine lands next to alerts.ndjson, the same "derived, no separate flag"
 /// convention `tamper::progress::heartbeat_path_for` uses for #102.
 fn enable_linux_response(
     sink: &DetectionSink,
     policy: policy::ResponsePolicy,
+    provenance: &delivery::response_policy::Provenance,
     alerts: &std::path::Path,
 ) {
     let enable_kill = policy.kill_enabled;
@@ -415,9 +416,20 @@ fn enable_linux_response(
         terminate_process,
         pipeline::quarantine_cmd::quarantine_dir_for(alerts),
     );
+    // One RESPONSE-POLICY audit line at every start, armed or not, so the alert log always records
+    // the posture in force and its provenance — the fleet can tell an armed host from an
+    // observe-only one, and a rejected policy from an absent one.
+    sink.emit(
+        "RESPONSE-POLICY",
+        &format!(
+            "response armed: kill={enable_kill} quarantine={enable_quarantine}; {}",
+            provenance.describe()
+        ),
+    );
     if enable_kill || enable_quarantine {
         eprintln!(
-            "response: kill={enable_kill} quarantine={enable_quarantine} (see alerts.ndjson for RESPONSE-* entries)"
+            "response: kill={enable_kill} quarantine={enable_quarantine} ({}) — see alerts.ndjson for RESPONSE-* entries",
+            provenance.describe()
         );
     }
 }

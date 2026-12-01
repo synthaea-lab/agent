@@ -1,8 +1,10 @@
-//! The updater's embedded trust set: four Ed25519 public keys, each with one job
+//! The updater's embedded trust set: five Ed25519 public keys, each with one job
 //!. `release` verifies binary release manifests, `content` verifies content
 //! manifests, `snapshot` verifies the common-set snapshot manifest and nothing else (its custody
 //! is not decided, <https://github.com/synthaea-lab/agent/issues/43>), `recovery` is held offline and reserved for a key-rotation release
-//! ([`crate::rotation`]).
+//! ([`crate::rotation`]), and `policy` verifies the signed response-policy document the agent
+//! loads at start-up ([`POLICY_PUBLIC_KEY`]; `docs/response.md`, "Response in an installed agent").
+//! `policy` is its own role so a content signer can never also arm a kill.
 //!
 //! A production build embeds the keys in `crates/updater/keys/*.pub` (hex). Since 2026-11-12 they
 //! hold TEMPORARY `release`, `content` and `recovery` keys, generated outside the signing-key
@@ -40,6 +42,12 @@ const TEST_KEY_SEED: [u8; 32] = [0x42; 32];
 /// Seed of the bundled test `recovery` key.
 #[cfg(any(test, feature = "test-key"))]
 const TEST_RECOVERY_SEED: [u8; 32] = [0x43; 32];
+
+/// Seed of the bundled test `policy` key. Signs the response-policy document a `test-key`
+/// build verifies at start-up; distinct from every other role's seed so a content or release
+/// signer can never pass as a policy signer.
+#[cfg(any(test, feature = "test-key"))]
+const TEST_POLICY_SEED: [u8; 32] = [0x45; 32];
 
 /// Seed of the bundled test `snapshot` key. The server's public test signer
 /// (`server/lib/snapshot-manifest.ts`, `TEST_SNAPSHOT_SEED`) derives the same key from the same
@@ -83,6 +91,18 @@ pub fn test_key_pair() -> Ed25519KeyPair {
         .expect("TEST_KEY_SEED is a fixed, valid 32-byte Ed25519 seed")
 }
 
+/// The test keypair that signs response-policy documents in tests and lab builds.
+///
+/// # Panics
+///
+/// Never: [`TEST_POLICY_SEED`] is a fixed, valid 32-byte Ed25519 seed.
+#[cfg(any(test, feature = "test-key"))]
+#[must_use]
+pub fn test_policy_key_pair() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&TEST_POLICY_SEED)
+        .expect("TEST_POLICY_SEED is a fixed, valid 32-byte Ed25519 seed")
+}
+
 #[cfg(any(test, feature = "test-key"))]
 fn public_of(seed: &[u8; 32]) -> Option<[u8; 32]> {
     Ed25519KeyPair::from_seed_unchecked(seed)
@@ -111,6 +131,7 @@ enum Role {
     Content,
     Snapshot,
     Recovery,
+    Policy,
 }
 
 /// The test set, when this build has one: derived from the seeds, not copied.
@@ -123,6 +144,7 @@ fn embedded(role: Role, _file: &str) -> Option<[u8; 32]> {
         Role::Release | Role::Content => &TEST_KEY_SEED,
         Role::Snapshot => &TEST_SNAPSHOT_SEED,
         Role::Recovery => &TEST_RECOVERY_SEED,
+        Role::Policy => &TEST_POLICY_SEED,
     })
 }
 
@@ -151,6 +173,14 @@ pub static SNAPSHOT_PUBLIC_KEY: LazyLock<Option<[u8; 32]>> =
 /// [`crate::rotation::KeyRotationManifest`] verifies against it. `None` when no key is provisioned.
 pub static RECOVERY_PUBLIC_KEY: LazyLock<Option<[u8; 32]>> =
     LazyLock::new(|| embedded(Role::Recovery, include_str!("../keys/recovery.pub")));
+
+/// Verifies the signed response-policy document the agent loads at start-up
+/// (`delivery::response_policy`). `None` when no key is provisioned, which keeps automated
+/// response observe-only (the document cannot be verified, so it cannot arm a kill: fail
+/// closed). Like [`RECOVERY_PUBLIC_KEY`] it is the embedded key and is not rotated in v1
+/// (`docs/response.md`, "Why it is built this way").
+pub static POLICY_PUBLIC_KEY: LazyLock<Option<[u8; 32]>> =
+    LazyLock::new(|| embedded(Role::Policy, include_str!("../keys/policy.pub")));
 
 #[cfg(test)]
 mod tests {
@@ -183,6 +213,22 @@ mod tests {
     }
 
     #[test]
+    fn the_test_policy_key_is_its_own_key_not_the_content_release_or_recovery_one() {
+        // A content or release signer must never pass as a policy signer: that separation is
+        // the whole reason policy has its own role (it arms a kill).
+        let derived: [u8; 32] = test_policy_key_pair()
+            .public_key()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        assert_eq!(*POLICY_PUBLIC_KEY, Some(derived));
+        assert_ne!(*POLICY_PUBLIC_KEY, *RELEASE_PUBLIC_KEY);
+        assert_ne!(*POLICY_PUBLIC_KEY, *CONTENT_PUBLIC_KEY);
+        assert_ne!(*POLICY_PUBLIC_KEY, *RECOVERY_PUBLIC_KEY);
+        assert_ne!(*POLICY_PUBLIC_KEY, *SNAPSHOT_PUBLIC_KEY);
+    }
+
+    #[test]
     fn a_committed_key_file_is_a_valid_key_and_never_the_public_test_key() {
         // The files are provisioned (temporarily, see their header): each holds a key, and none
         // of them is the public test set, whose seed anyone can read in this file.
@@ -191,14 +237,18 @@ mod tests {
             public_of(&TEST_SNAPSHOT_SEED).unwrap(),
             public_of(&TEST_RECOVERY_SEED).unwrap(),
         ];
-        for file in ["release", "content", "snapshot", "recovery"] {
+        for file in ["release", "content", "snapshot", "recovery", "policy"] {
             let text =
                 std::fs::read_to_string(format!("{}/keys/{file}.pub", env!("CARGO_MANIFEST_DIR")))
                     .unwrap();
-            // `snapshot` stays `unprovisioned` on purpose: a key there turns the agent's snapshot
-            // fetch loop on, which is gated on tenant binding and an undecided custody.
+            // `snapshot` and `policy` stay `unprovisioned` on purpose: a snapshot key turns the
+            // agent's snapshot fetch loop on (undecided custody), and a policy key would let a
+            // production install be armed from a signed document before a real signer exists.
             let Some(key) = parse_key_file(&text) else {
-                assert_eq!(file, "snapshot", "{file}.pub does not hold one 64-hex key");
+                assert!(
+                    file == "snapshot" || file == "policy",
+                    "{file}.pub does not hold one 64-hex key"
+                );
                 continue;
             };
             assert!(
@@ -229,7 +279,7 @@ mod tests {
         // A typo or a truncated key parses to `None`, which at run time reads as "no
         // production key" and hides the real cause. Catch it where the file is committed.
         // `unprovisioned` stays accepted: it is how a file is put back to the fail-closed state.
-        for file in ["release", "content", "snapshot", "recovery"] {
+        for file in ["release", "content", "snapshot", "recovery", "policy"] {
             let text =
                 std::fs::read_to_string(format!("{}/keys/{file}.pub", env!("CARGO_MANIFEST_DIR")))
                     .unwrap();
@@ -249,7 +299,7 @@ mod tests {
     fn committed_keys_are_distinct_per_role_and_not_all_zero() {
         // Identical files would silently collapse the role separation: a
         // content signer could then sign releases. Vacuous for a file that is `unprovisioned`.
-        let keys: Vec<(&str, [u8; 32])> = ["release", "content", "snapshot", "recovery"]
+        let keys: Vec<(&str, [u8; 32])> = ["release", "content", "snapshot", "recovery", "policy"]
             .into_iter()
             .filter_map(|file| {
                 let text = std::fs::read_to_string(format!(
