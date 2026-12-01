@@ -98,20 +98,27 @@ correctly when the event carries them, which is what the tests check. See
 
 Field names are case-insensitive. Values are lowercased once per event and field: a condition
 over many blocks costs at most one allocation per field, not one per field specification
-(`Haystacks`).
+(`Haystacks`). `re` reads the field as the sensor reported it, without lowercasing.
 
 ### Modifiers and values
 
-- `contains`, `startswith`, `endswith`, optionally followed by `|all`. `all` must come last,
-  after exactly one matching modifier.
+- `contains`, `startswith`, `endswith` or `re`, optionally followed by `|all`. `all` must come
+  last, after exactly one matching modifier.
+- `re` is a regular expression, matched anywhere in the field unless anchored, and
+  case-sensitive as in upstream Sigma: SigmaHQ uses it to tell `wget -O` (output file) from
+  `-o` (log file). The syntax is the `regex` crate's, which has no look-around and no
+  backreferences, so a value using them is refused at load, naming it, as is one that compiles
+  over 1 MiB. Matching is linear in the field's length, whatever the pattern. The values of the
+  blocks the condition uses are compiled once per rule (`SigmaRule::regexes`). The `i`, `m` and
+  `s` sub-modifiers are refused.
 - No modifier means an exact match with a `*` wildcard allowed only at the start or the end
   (`glob_match`). A `*` inside a value is refused.
 - A value list is an OR, or an AND with `|all`. An empty list is refused.
 - The same field and modifiers written twice with different case (`Image|endswith` and
   `image|EndsWith`) is refused. Fields are ANDed, so the rule's meaning would be unclear.
-- Matching is case-insensitive. Modifiers are lowercased before dispatch, so validation and
-  evaluation agree on `Image|EndsWith`.
-- Not supported: `windash`, `re`, `base64offset`, `fieldref` and the rest.
+- Matching is case-insensitive, except with `re`. Modifiers are lowercased before dispatch, so
+  validation and evaluation agree on `Image|EndsWith`.
+- Not supported: `windash`, `base64offset`, `fieldref` and the rest.
 
 ### Selections
 

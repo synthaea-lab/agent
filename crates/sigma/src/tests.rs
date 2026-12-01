@@ -583,13 +583,13 @@ detection:
 title: Bad modifier
 detection:
   selection:
-    CommandLine|re: '.*'
+    CommandLine|windash: '-x'
   condition: selection
 "#,
     )
     .unwrap();
     let err = validate(&bad_modifier, "<t>").unwrap_err();
-    assert!(err.to_string().contains("modifier `re`"), "{err}");
+    assert!(err.to_string().contains("modifier `windash`"), "{err}");
 }
 
 /// Robustness: patterns and haystacks are content-supplied (rules) and
@@ -1006,6 +1006,11 @@ fn the_validator_and_the_evaluator_agree_on_modifier_shapes() {
         ("CommandLine|contains|all|startswith", false),
         ("CommandLine|contains|startswith|all", false),
         ("CommandLine|contains|all|all", false),
+        ("CommandLine|re", true),
+        ("CommandLine|re|all", true),
+        ("CommandLine|RE", true),
+        ("CommandLine|re|i", false),
+        ("CommandLine|re|contains", false),
     ] {
         // A complete rule: without `level` and an ATT&CK tag the validator refuses it for its
         // metadata, whatever the modifiers, and the comparison would test nothing.
@@ -1107,4 +1112,84 @@ fn an_interior_wildcard_is_allowed_under_a_matching_modifier() {
         rule_with_detection("  selection:\n    Image|contains: 'a*b'\n  condition: selection\n");
     let rule = parse_rule_yaml(&yaml).unwrap();
     assert!(validate(&rule, "<test>/linux/rule.yml").is_ok());
+}
+
+#[test]
+fn re_is_case_sensitive_and_reads_the_command_line_as_reported() {
+    // SigmaHQ's wget and curl rules use `re` for exactly this: `-O` (output file) is not `-o`
+    // (log file), and every other modifier here compares lowercased text.
+    let rule = field_rule("CommandLine|re", r"'\s-O\s'");
+    assert!(eval_rule_exec(&rule, &exec("/usr/bin/wget", "wget -O /tmp/x http://h/")).is_some());
+    assert!(eval_rule_exec(&rule, &exec("/usr/bin/wget", "wget -o /tmp/log http://h/")).is_none());
+}
+
+#[test]
+fn re_matches_anywhere_in_the_field_unless_the_pattern_is_anchored() {
+    let unanchored = field_rule("Image|re", "'bin/(ba|z)sh'");
+    assert!(eval_rule_exec(&unanchored, &exec("/usr/bin/zsh", "zsh")).is_some());
+    assert!(eval_rule_exec(&unanchored, &exec("/opt/bin/bash5", "bash5")).is_some());
+    let anchored = field_rule("Image|re", "'^/usr/bin/(ba|z)sh$'");
+    assert!(eval_rule_exec(&anchored, &exec("/usr/bin/zsh", "zsh")).is_some());
+    assert!(eval_rule_exec(&anchored, &exec("/opt/bin/bash5", "bash5")).is_none());
+}
+
+#[test]
+fn re_with_all_needs_every_pattern_and_a_list_without_it_needs_one() {
+    let all = field_rule("CommandLine|re|all", r"['\s-i\b', '\s-d\b']");
+    assert!(eval_rule_exec(&all, &exec("/bin/ls", "ls -i -d /")).is_some());
+    assert!(eval_rule_exec(&all, &exec("/bin/ls", "ls -i /")).is_none());
+    let any = field_rule("CommandLine|re", r"['\s-i\b', '\s-d\b']");
+    assert!(eval_rule_exec(&any, &exec("/bin/ls", "ls -d /")).is_some());
+    assert!(eval_rule_exec(&any, &exec("/bin/ls", "ls -l /")).is_none());
+}
+
+#[test]
+fn re_on_parent_image_never_matches_an_event_without_lineage() {
+    let rule = field_rule("ParentImage|re", "'/java$'");
+    let mut event = exec("/bin/sh", "sh -c id");
+    event.parent_image_path = None;
+    assert!(eval_rule_exec(&rule, &event).is_none());
+    event.parent_image_path = Some("/usr/lib/jvm/bin/java".into());
+    assert!(eval_rule_exec(&rule, &event).is_some());
+}
+
+#[test]
+fn a_re_value_outside_the_regex_syntax_is_refused_at_load_not_left_never_matching() {
+    // Look-around and backreferences are PCRE, which SigmaHQ allows and the `regex` crate does
+    // not have: such a rule must fail to load, naming the value.
+    for pattern in ["'foo(?=bar)'", r"'(a)\1'", "'(unclosed'"] {
+        let rule = unvalidated_field_rule("CommandLine|re", pattern);
+        let error = validate(&rule, "<test>/linux/rule.yml").unwrap_err();
+        assert!(
+            error.to_string().contains("`re` value"),
+            "{pattern}: {error}"
+        );
+        assert!(!error.to_string().contains('\n'), "one line: {error}");
+    }
+}
+
+#[test]
+fn a_re_value_that_compiles_too_large_is_refused_at_load() {
+    let rule = unvalidated_field_rule("CommandLine|re", r"'(?:\w{500}){100}'");
+    let error = validate(&rule, "<test>/linux/rule.yml").unwrap_err();
+    assert!(error.to_string().contains("size limit"), "{error}");
+}
+
+#[test]
+fn a_re_value_in_a_block_the_condition_does_not_use_is_not_compiled() {
+    // The same posture as every other check: a block the condition never reads is never
+    // evaluated, so it cannot refuse the rule.
+    let yaml = rule_with_detection(
+        "  selection:\n    Image|endswith: '/wget'\n  unused:\n    CommandLine|re: '(unclosed'\n  condition: selection\n",
+    );
+    let rule = parse_rule_yaml(&yaml).unwrap();
+    validate(&rule, "<test>/linux/rule.yml").unwrap();
+    assert!(eval_rule_exec(&rule, &exec("/usr/bin/wget", "wget x")).is_some());
+}
+
+#[test]
+fn an_unvalidated_rule_with_re_compiles_its_patterns_on_first_evaluation() {
+    let rule = unvalidated_field_rule("CommandLine|re", "'-D$'");
+    assert!(eval_rule_exec(&rule, &exec("/sbin/auditctl", "auditctl -D")).is_some());
+    assert!(eval_rule_exec(&rule, &exec("/sbin/auditctl", "auditctl -l")).is_none());
 }
