@@ -63,12 +63,71 @@ set later.
 a second call is ignored with a warning, so the policy in force never changes under a
 running agent (pinned by `enable_response_twice_keeps_the_first_policy`). Only the
 Linux `run` command calls it ([`commands/linux.rs`](../apps/agent/src/commands/linux.rs)),
-from the `--enable-kill` and `--enable-quarantine` flags of `agent run`
-([`main.rs`](../apps/agent/src/main.rs)). `isolate_enabled` is always `false` there. When
-the cell is empty, every kill and quarantine path returns before doing or logging
+with the policy [`main.rs`](../apps/agent/src/main.rs) computed from two sources: the
+`--enable-kill`/`--enable-quarantine` flags of a hand-started `agent run`, and a signed policy
+document the installed service loads (next section). `isolate_enabled` is always `false` there.
+When the cell is empty, every kill and quarantine path returns before doing or logging
 anything: on Windows and macOS the flags are accepted and ignored, and no
 `RESPONSE-KILL`/`RESPONSE-QUARANTINE` line appears at all (pinned by
 `bayes_crossing_without_response_hooks_alerts_but_never_kills`).
+
+## Response in an installed service
+
+The watchdog starts the agent as `agent run --alerts <path>`
+([`supervise.rs`](../apps/watchdog/src/supervise.rs)), with none of the response flags, so a
+packaged install would observe only forever if the flags were its only way to arm response. The
+installed service arms response instead from a **signed policy document** it loads at start-up
+([`delivery::response_policy`](../crates/delivery/src/response_policy.rs)), read by
+[`main.rs`](../apps/agent/src/main.rs) before the sink is configured:
+
+1. **Where.** `[response] policy_path` in `agent.toml` (absolute), or, when that is unset, the
+   conventional `response-policy.json` beside the `agent.toml` the agent actually read — the same
+   "follow where the config was discovered" rule the agent uses for its other derived paths.
+2. **Verify.** The file is parsed as a [`policy::Policy`](../crates/policy/src/document.rs), its
+   schema version checked, and its Ed25519 signature verified with
+   [`policy::verify`](../crates/policy/src/signature.rs) against the embedded policy key
+   ([`updater::key::POLICY_PUBLIC_KEY`](../crates/updater/src/key.rs)).
+3. **Map.** Only on success is `payload.response` mapped to the
+   [`ResponsePolicy`](../crates/policy/src/lib.rs) fed to the sink. An absent response section is a
+   valid signed policy that arms nothing, not a rejection.
+
+**Off by default is sacred — the loader never fails open.** No policy file, an unreadable one, a
+malformed one, an unsigned or wrongly-signed one, one signed by the wrong key, one whose schema
+does not match, or one the build has no key to verify — every one of these yields
+`ResponsePolicy::default()` (observe-only) and is recorded, with the reason, as
+[`Provenance`](../crates/delivery/src/response_policy.rs). An action is armed only on the single
+happy path (parses, current schema, verifies, flag set). Pinned by the off-by-default suite in
+[`response_policy.rs`](../crates/delivery/src/response_policy.rs) (`an_unsigned_policy_is_observe_only`,
+`a_policy_signed_by_the_wrong_key_is_observe_only`, `a_tampered_signed_policy_is_observe_only`,
+`a_corrupt_document_is_observe_only`, `a_mismatching_schema_version_is_observe_only`,
+`a_build_without_a_trusted_key_never_arms_even_a_valid_signature`, and the valid-policy cases).
+
+**Audit.** `enable_response` writes one `RESPONSE-POLICY` line at every start, armed or not, naming
+the armed actions and the provenance (`no signed policy`, `signed policy vN (sig <id>)`, or
+`policy rejected … <reason>`), so the alert log and the fleet can always tell an armed host from an
+observe-only one. A `test-key` build flags a test-key-verified policy as `[PUBLIC TEST KEY]`.
+
+### Why it is built this way
+
+- **The signed policy is the service's arming path; the flags remain the hand-start override.** The
+  effective policy is the **per-action OR** of the two ([`combine`](../crates/delivery/src/response_policy.rs)):
+  an action is armed if either the signed document or a flag armed it, and neither source can switch
+  off what the other turned on. This keeps `agent run --enable-kill` working unchanged for a local
+  operator (no policy file needed), lets the fleet arm installed services by distributing a signed
+  document, and — because *off* is expressed by withholding an opt-in, never by a second opt-in that
+  disables — leaves the off-by-default guarantee a property of construction: with no flag and no
+  verified document, every action is off. Turning an armed action off is done by removing or
+  replacing the policy, not by a counter-flag.
+- **The verify key is pinned in the binary, not configured.** A kill-arming document is at least as
+  sensitive as a content release, so it reuses the same embedded, role-separated, fail-closed trust
+  set in [`updater::key`](../crates/updater/src/key.rs), with `policy` its own role so a content or
+  release signer can never also arm a kill. Whoever can drop a file at `policy_path` still cannot
+  arm anything without the pinned key's private half. `policy.pub` ships `unprovisioned`: until a
+  real signer exists, **no production build can be armed from a document at all** (fail closed);
+  only a `test-key` (lab) build trusts one, against the public test key. Like `recovery`, the policy
+  key is the embedded one and is not rotated in v1 — policy-key rotation and control-plane
+  distribution of the document are the follow-ups (nothing distributes it over the wire yet; it is a
+  local file an operator or a configuration-management tool places).
 
 ## The kill gate
 
@@ -345,6 +404,7 @@ The Windows enforcement primitive (WFP) is tracked in
 | `RESPONSE-QUARANTINE` | [`quarantine_matched_payload`](../crates/pipeline/src/sink/yara.rs) | `quarantined <path> (<sha256>) to <dir> ...`, `... would have been quarantined ... (observe-only)`, `failed to quarantine <path> ...: <error>` |
 | `RESPONSE-UNQUARANTINE` | [`cmd_quarantine_restore`](../crates/pipeline/src/quarantine_cmd.rs) | restored, or failed with the error |
 | `RESPONSE-ESCALATE` | [`escalate_if_warranted`](../crates/pipeline/src/sink/mod.rs) | `escalated <ppid>:<comm> at <severity> severity across N source(s): <techniques>` |
+| `RESPONSE-POLICY` | [`enable_linux_response`](../apps/agent/src/commands/linux.rs) | `response armed: kill=<b> quarantine=<b>; <provenance>`, once at start — the provenance is `no signed policy (observe-only)`, `signed policy vN (sig <id>)`, or `policy rejected, observe-only: <reason>` |
 
 `<reason>` is `a high-confidence correlated verdict` or
 `a corroborated ransomware signal (burst rule + canary touch)`.
@@ -353,8 +413,9 @@ The Windows enforcement primitive (WFP) is tracked in
 
 | Knob | Where | Default | Effect |
 | --- | --- | --- | --- |
-| `--enable-kill` | `agent run` (Linux) | off | `kill_enabled` |
-| `--enable-quarantine` | `agent run` (Linux) | off | `quarantine_enabled` |
+| `--enable-kill` | `agent run` (Linux) | off | `kill_enabled` (hand-start override, OR'd with the signed policy) |
+| `--enable-quarantine` | `agent run` (Linux) | off | `quarantine_enabled` (hand-start override, OR'd with the signed policy) |
+| `[response] policy_path` | `agent.toml` | unset → `response-policy.json` beside `agent.toml` | the signed policy document the installed service arms from; off unless it verifies |
 | `--alerts` | `agent run`, `agent quarantine` | `alerts.ndjson` | audit log; the quarantine directory is its sibling `quarantine/` |
 | `isolate_enabled` | `ResponsePolicy` | off | no CLI flag; nothing reads it outside the library |
 | `ESCALATION_THRESHOLD` | constant | `High` | lowest fused severity that escalates |
@@ -376,6 +437,11 @@ event capture.
   [`quarantine/`](../crates/response/src/quarantine).
 - Isolation: plan validation, intent persistence, lock discipline, lift, reconcile —
   unit tests in [`isolation.rs`](../crates/response/src/isolation.rs).
+- Signed-policy loading: the off-by-default suite in
+  [`response_policy.rs`](../crates/delivery/src/response_policy.rs) (missing / corrupt / tampered /
+  unsigned / wrong-key / wrong-schema / no-trusted-key → observe-only; a valid signed `kill_enabled`
+  policy → armed; `combine_is_a_per_action_or_and_off_by_default_holds`), and the role-separation
+  pin `the_test_policy_key_is_its_own_key_...` in [`key.rs`](../crates/updater/src/key.rs).
 - Gate and wiring: `bayes_crossing_with_kill_enabled_calls_terminate_on_the_verdict_pid`,
   the shield tests, the ransomware reflex tests
   (`a_burst_then_a_canary_touch_by_the_same_process_kills_it`,

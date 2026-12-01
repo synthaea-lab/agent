@@ -540,6 +540,7 @@ fn validate_absolute_paths(cfg: &AgentConfig, origin: &str) -> Result<(), Config
         ("server.ca_cert", cfg.server.ca_cert.as_ref()),
         ("storage.state_dir", Some(&cfg.storage.state_dir)),
         ("log.dir", Some(&cfg.log.dir)),
+        ("response.policy_path", cfg.response.policy_path.as_ref()),
     ];
     for (field, path) in paths {
         if let Some(path) = path
@@ -1382,6 +1383,33 @@ control_plane_url = "https://cp.example"
         let extra = format!("[deception]\nallow_exe = [{}]\n", many.join(", "));
         match load_with_logs(&extra).unwrap_err() {
             ConfigError::Invalid { field, .. } => assert_eq!(field, "deception.allow_exe"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_response_table_means_no_policy_path() {
+        let cfg = load_with_logs("").unwrap();
+        assert_eq!(cfg.response.policy_path, None);
+    }
+
+    #[test]
+    fn a_configured_policy_path_is_loaded() {
+        let path = abs_log("response-policy.json");
+        let cfg = load_with_logs(&format!(
+            "[response]\npolicy_path = \"{}\"\n",
+            path.replace('\\', "\\\\")
+        ))
+        .unwrap();
+        assert_eq!(cfg.response.policy_path, Some(PathBuf::from(&path)));
+    }
+
+    #[test]
+    fn a_relative_policy_path_is_rejected() {
+        // Resolved by whichever binary reads the config; a relative value has no shared meaning,
+        // so it fails at boot rather than silently naming a file under the wrong directory.
+        match load_with_logs("[response]\npolicy_path = \"response-policy.json\"\n").unwrap_err() {
+            ConfigError::Invalid { field, .. } => assert_eq!(field, "response.policy_path"),
             other => panic!("expected Invalid, got {other:?}"),
         }
     }
