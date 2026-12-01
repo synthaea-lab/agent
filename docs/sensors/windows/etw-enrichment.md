@@ -56,16 +56,45 @@ record the sensor could not read, not an evasion.
 
 ### Why it is built this way
 
-The detection itself is a stateless rule, not sensor logic:
+The detection itself is a rule, not sensor logic:
 [`check_parent_pid_spoof`](../../../crates/rules/src/stateless/privilege_escalation.rs)
-raises T1134.004 whenever the exec event carries a `spoofed_parent_pid`. The sensor's job
-is to surface the mismatch (which only the ETW record header can prove); deciding on it
+raises T1134.004 off the `spoofed_parent_pid` the exec event carries. The sensor's job is
+to surface the mismatch (which only the ETW record header can prove); deciding on it
 belongs in the rules tier with every other technique, fed by the event. An ordinary
-process never has a `spoofed_parent_pid`, so it never fires. Legitimate reparenting flows
-exist (UAC elevation through the AppInfo service spawns the elevated process reparented to
-the requester) and are a known, accepted false-positive surface tracked in
-[#91](https://github.com/synthaea-lab/agent/issues/91) until one is observed and excluded
-on evidence, the same bar the rest of the rules crate holds.
+process never has a `spoofed_parent_pid`, so it never fires.
+
+#### Why legitimate reparenting is excluded by the true creator's image
+
+Legitimate flows produce the very same claimed-vs-creator mismatch an attacker's spoof
+does — the mismatch alone cannot tell them apart. Two were observed in the benign corpus
+on Windows:
+
+- a Windows/Defender platform update has Defender's engine, `MsMpEng.exe` (running from
+  `C:\ProgramData\Microsoft\Windows Defender\Platform\<version>\`), reparent
+  `MpSigStub.exe` and the other platform binaries under the new version directory;
+- UAC elevation has the AppInfo service — hosted by `svchost.exe` in `System32`, with
+  `consent.exe` as the consent UI — create the elevated process with
+  `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` set to the requester, so the elevated app shows
+  up as a child of the app that asked for elevation.
+
+What separates these from an evasion is **who the kernel named as the true creator**. In a
+legitimate reparent it is a trusted Windows service at a system path; in a spoof it is the
+attacker's own process. So
+[`RuleState::check_parent_pid_spoof`](../../../crates/rules/src/state.rs) suppresses the
+alert only when the true creator's image (`meta.ppid`, surfaced as
+[`ExecEvent::parent_image_path`](../../../crates/schema/src/process.rs) — the sensor's read
+of the header creator, see [`remember_process`](../../../crates/sensors/windows/etw/src/providers.rs))
+is one of those services *and* sits at a trusted system path
+([`is_legitimate_reparenting_service`](../../../crates/rules/src/stateless/privilege_escalation.rs),
+gated on `policy::name_exclusion_applies`).
+
+This is anti-spoof: the exclusion keys on the kernel-recorded creator, which the
+`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` attribute cannot forge, never on the spoofable
+claim — and the trusted-path gate means a `MsMpEng.exe` copied into a user directory, or
+any untrusted creator, still raises T1134.004. An unknown creator image is **not** trusted
+(unlike a masquerade check, trust here suppresses a detection, so the absence of evidence
+must not buy it). The `ppid-spoof` scenario, whose creator is the attacker's process at an
+untrusted path, still fires. This closes [#91](https://github.com/synthaea-lab/agent/issues/91).
 
 ## Command line
 
