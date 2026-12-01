@@ -255,7 +255,7 @@ These rules are not style; each one was a verifier rejection on a supported kern
 
 | Event | Syscalls | Captured | Notes |
 | --- | --- | --- | --- |
-| `FileOpenEvent` | `openat`, `openat2`, `open` | raw path, raw flags | Path not resolved against `dfd`. `open` is needed for musl/busybox. `openat2` (5.6+) shares `openat`'s handler, reading its flags from the caller's `struct open_how` (#349); an unreadable `open_how` still emits, with flags unknown. Flags are masked in userspace |
+| `FileOpenEvent` | `openat`, `openat2`, `open` | raw path, raw flags, `dfd` | The kernel does not resolve the path; `dfd` (`AT_FDCWD` for `open`) lets the userspace normalizer resolve a relative one (a process that has exited keeps the raw path). `open` is needed for musl/busybox. `openat2` (5.6+) shares `openat`'s handler, reading its flags from the caller's `struct open_how` (#349); an unreadable `open_how` still emits, with flags unknown. Flags are masked in userspace |
 | `FileWriteEvent` | `write` | fd, requested count | No path (no fd → path resolution). `pwrite64`/`writev` are not routed |
 | `FileDeleteEvent` | `unlink`, `unlinkat` | raw path | |
 | `FileRenameEvent` | `rename`, `renameat`, `renameat2` | both raw paths, both dir fds | Userspace resolves relative paths |

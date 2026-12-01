@@ -9,8 +9,11 @@
 //! instructions than the ceiling (`--max-verified-insns`, default 700 000; kernels without the
 //! count are not checked against it). A build without the embedded probes exits 2.
 //!
-//! `inode_setattr` is expected to be refused where the LSM hook has fewer arguments (5.15, 6.1):
-//! the loader treats it as optional (#1044). Pass `--allow inode_setattr` to accept that.
+//! The `inode_setattr` hook has two argument layouts and one program each; the loader attaches the
+//! one that matches the kernel (#1044). `inode_setattr` is expected to be refused where the hook
+//! has fewer arguments (5.15, 6.1), and `inode_setattr_legacy` where it has the idmap argument
+//! (6.3 and later): the verifier will not let a program read a pointer argument as an integer.
+//! Pass `--allow` with the program whose refusal is expected on the kernel under test.
 //! `--allow` only covers a refusal: a program over the ceiling fails even when allowed.
 //!
 //! Build with the eBPF toolchain, then run as root on a Linux lab host:
@@ -68,9 +71,11 @@ mod linux {
                 Program::UProbe(p) => p.load(),
                 Program::RawTracePoint(p) => p.load(),
                 Program::TracePoint(p) => p.load(),
-                // Each LSM program is named after its hook (`#[lsm(hook = "...")]` on a fn of
-                // the same name), which is also how `attach_inode_setattr` loads it.
-                Program::Lsm(p) => p.load(name, &btf),
+                // An LSM program is named after its hook (`#[lsm(hook = "...")]` on a fn of
+                // the same name), except one for an older argument layout of the same hook,
+                // which carries a `_legacy` suffix: `attach_inode_setattr` loads both by the
+                // hook's name.
+                Program::Lsm(p) => p.load(lsm_hook(name), &btf),
                 // A program type this check cannot load is a failure, not a pass: otherwise a
                 // new kprobe or socket filter would ship without the verifier ever seeing it
                 // (#226). `--allow` still accepts it by name.
@@ -109,6 +114,12 @@ mod linux {
         } else {
             ExitCode::FAILURE
         })
+    }
+
+    /// The LSM hook a program is for: its name without the `_legacy` suffix that marks the
+    /// program for an older argument layout of the same hook (`inode_setattr_legacy`).
+    fn lsm_hook(name: &str) -> &str {
+        name.strip_suffix("_legacy").unwrap_or(name)
     }
 
     /// Prints a failed program and returns 1, or prints it as allowed and returns 0 when

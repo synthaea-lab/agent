@@ -47,9 +47,11 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (MACOS_PATHS_PENDING_REVIEW, "/var/at/tabs/"),
 ];
 
-/// A path captured by the `open` collector can be relative to an unresolved `dfd`
-/// (known limitation of the eBPF collector) — the substring filter tolerates this case
-/// as long as the meaningful path fragment (e.g. `.bashrc`) is present verbatim.
+/// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
+/// relative one absolute from `/proc` (wire v30). A process that has already exited when the event
+/// is normalized leaves the raw relative path, so the substring filter still tolerates it as long
+/// as the meaningful path fragment (e.g. `.bashrc`) is present verbatim: a directory-only
+/// pattern such as `/etc/cron.d/` is then missed.
 #[must_use]
 pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
     let path = &event.path;
