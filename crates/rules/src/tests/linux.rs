@@ -584,6 +584,94 @@ fn linux_persistence_paths_are_tagged_with_their_own_technique() {
     }
 }
 
+// ── cron bypasses (lab, 2026-11-30): each scheduled a job no T1053.003 alert saw ──
+
+#[test]
+fn every_place_cron_reads_a_job_from_is_t1053_003() {
+    for path in [
+        "/etc/crontab",
+        "/etc/cron.hourly/job",
+        "/etc/cron.daily/job",
+        "/etc/cron.weekly/job",
+        "/etc/cron.monthly/job",
+        // Debian's crontab(1) writes a temporary file next to the user's crontab.
+        "/var/spool/cron/crontabs/tmp.1234",
+        // RHEL's cronie keeps the user crontab directly in the spool.
+        "/var/spool/cron/root",
+    ] {
+        let alert = check_persistence_write(&file_open_event(path, O_WRONLY | O_CREAT))
+            .expect("must alert");
+        assert_eq!(alert.technique, "T1053.003", "{path}");
+    }
+}
+
+#[test]
+fn atds_own_queue_and_output_under_the_debian_cron_spool_are_not_cron() {
+    for path in [
+        "/var/spool/cron/atjobs/a0000101a2b3c4",
+        "/var/spool/cron/atspool/=0000101a2b3c4",
+    ] {
+        assert!(
+            check_persistence_write(&file_open_event(path, O_WRONLY | O_CREAT)).is_none(),
+            "{path}"
+        );
+    }
+}
+
+fn rename_event(old_path: &str, new_path: &str) -> schema::FileRenameEvent {
+    schema::FileRenameEvent {
+        old_path: old_path.to_string(),
+        new_path: new_path.to_string(),
+        ..schema::fixtures::file_rename()
+    }
+}
+
+#[test]
+fn a_file_staged_elsewhere_and_renamed_into_cron_d_alerts() {
+    let alert = check_persistence_rename(&rename_event("/etc/synthaea-stage", "/etc/cron.d/job"))
+        .expect("mv into /etc/cron.d/ schedules a job");
+    assert_eq!(alert.technique, "T1053.003");
+    assert!(
+        alert
+            .message
+            .contains("/etc/synthaea-stage -> /etc/cron.d/job")
+    );
+}
+
+#[test]
+fn a_rename_inside_one_persistence_location_is_not_reported_twice() {
+    // crontab(1)'s atomic save: the write of tmp.1234 already alerted.
+    assert!(
+        check_persistence_rename(&rename_event(
+            "/var/spool/cron/crontabs/tmp.1234",
+            "/var/spool/cron/crontabs/root",
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn a_rename_between_two_persistence_locations_alerts() {
+    let alert = check_persistence_rename(&rename_event("/etc/cron.d/job", "/etc/cron.daily/job"))
+        .expect("a new location runs the file another way");
+    assert_eq!(alert.technique, "T1053.003");
+}
+
+#[test]
+fn an_authorized_keys_file_replaced_by_a_rename_alerts() {
+    let alert = check_persistence_rename(&rename_event(
+        "/root/.ssh/staged",
+        "/root/.ssh/authorized_keys",
+    ))
+    .expect("a key file swapped in by mv grants a login");
+    assert_eq!(alert.technique, "T1098.004");
+}
+
+#[test]
+fn a_rename_out_of_a_persistence_location_does_not_alert() {
+    assert!(check_persistence_rename(&rename_event("/etc/cron.d/job", "/tmp/job")).is_none());
+}
+
 #[test]
 fn readonly_bashrc_does_not_alert() {
     // Every interactive shell reads ~/.bashrc on startup: alerting here would be
