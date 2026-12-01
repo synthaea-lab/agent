@@ -25,7 +25,7 @@ pub use records::{
     task_definition::{
         MAX_TASK_ACTIONS, MAX_TASK_DEFINITION_BYTES, TASK_ACTION_SEPARATOR, TASK_ACTION_UNKNOWN,
         TaskAction, decode_task_definition, task_actions, task_actions_display,
-        task_definition_relative_path, task_leaf_name,
+        task_definition_relative_path, task_has_trigger, task_leaf_name,
     },
 };
 pub use scan::{extract_between, split_event_blocks, unescape_xml_entities};
