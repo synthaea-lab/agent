@@ -3005,6 +3005,7 @@ name = "sigma"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "regex",
  "schema",
  "serde",
  "serde-saphyr",

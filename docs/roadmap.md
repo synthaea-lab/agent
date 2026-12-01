@@ -269,7 +269,7 @@ Live status and ordering are on the [project board](https://github.com/orgs/synt
 
 ### [#96](https://github.com/synthaea-lab/agent/issues/96) Detection and output scope extensions (Sigma log sources, IOC on written files, honeypots, Syslog/OCSF)
 
-- Other logsource categories and services, extra fields (ParentCommandLine, Hashes, User, ...), windash/re/base64offset modifiers, aggregations and timeframe (planned, Sigma). See [detection/sigma.md#log-source](detection/sigma.md#log-source).
+- Other logsource categories and services, extra fields (ParentCommandLine, Hashes, User, ...), windash/base64offset modifiers, aggregations and timeframe (planned, Sigma). See [detection/sigma.md#log-source](detection/sigma.md#log-source).
 - IOC hash match on written files (planned, IOC matching). See [detection/ioc.md#where-it-matches](detection/ioc.md#where-it-matches).
 - Honeypot listeners (planned, Deception). See [detection/deception.md#limits](detection/deception.md#limits).
 - Syslog/CEF and OCSF/ECS local outputs (planned, Local outputs). See [local-interfaces.md#jsonl-outputs](local-interfaces.md#jsonl-outputs).

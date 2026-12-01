@@ -48,6 +48,10 @@ pub struct SigmaRule {
     #[serde(skip)]
     compiled:
         std::sync::OnceLock<Result<crate::condition::Compiled, crate::condition::ConditionError>>,
+    /// The `re` values of the blocks the condition refers to, compiled once like the condition
+    /// and keyed by the value as written.
+    #[serde(skip)]
+    regexes: std::sync::OnceLock<Result<crate::eval::Regexes, String>>,
 }
 
 impl SigmaRule {
@@ -58,6 +62,12 @@ impl SigmaRule {
         self.compiled.get_or_init(|| {
             crate::condition::compile(&self.detection.condition, &self.detection.selections)
         })
+    }
+
+    /// The compiled `re` values, or why one of them does not compile.
+    pub(crate) fn regexes(&self) -> &Result<crate::eval::Regexes, String> {
+        self.regexes
+            .get_or_init(|| crate::eval::compile_regexes(self))
     }
 }
 

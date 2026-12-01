@@ -13,6 +13,9 @@
 //!   between the maps, issue #982), keyword lists
 //! - `contains`/`startswith`/`endswith` modifiers, optionally followed by `|all`, and `*`
 //!   wildcards at start/end; case-only duplicate field specs are refused
+//! - the `re` modifier, optionally followed by `|all`: case-sensitive, in the `regex` crate's
+//!   syntax (no look-around or backreferences: such a value is refused at load), compiled once
+//!   per rule
 //! - conditions over any number of named blocks: `and`, `or`, `not` (that precedence),
 //!   parentheses, `1 of` / `all of` a block, a `prefix*` pattern or `them` — see [`condition`]
 //!   for the grammar and its bounds
