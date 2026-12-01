@@ -149,13 +149,33 @@ impl NetworkState {
     }
 
     /// The network rules of a `ConnectEvent`: BEACON, SCAN-SPREAD, SCAN-VERTICAL and the last
-    /// link of ARCHIVE-EXFIL, in that order.
-    pub(crate) fn on_connect(&mut self, event: &ConnectEvent) -> Vec<Alert> {
+    /// link of ARCHIVE-EXFIL, in that order. `package_managers` is the pid → exec-generation
+    /// table the scan rules read to keep a package-manager fan-out from looking like a scan.
+    pub(crate) fn on_connect(
+        &mut self,
+        event: &ConnectEvent,
+        package_managers: &BoundedMap<u32, Option<u64>>,
+    ) -> Vec<Alert> {
         let mut alerts: Vec<Alert> = self.check_beacon(event).into_iter().collect();
-        alerts.extend(self.check_scan_spread(event));
-        alerts.extend(self.check_scan_vertical(event));
+        alerts.extend(self.check_scan_spread(event, package_managers));
+        alerts.extend(self.check_scan_vertical(event, package_managers));
         alerts.extend(self.check_archive_egress(&event.meta, event.daddr));
         alerts
+    }
+
+    /// Whether `pid` was a genuine package manager (`policy::exec_is_package_manager`) for
+    /// the incarnation `generation` names — the scan rules' exclusion, keyed on the
+    /// exec-time image at a trusted path, never on `comm`, so a renamed scanner in `/tmp`
+    /// is not shielded. An unknown pid is not one (positive evidence only), as in
+    /// [`crate::state::RuleState`]'s recording.
+    fn pid_is_package_manager(
+        package_managers: &BoundedMap<u32, Option<u64>>,
+        pid: u32,
+        generation: Option<u64>,
+    ) -> bool {
+        package_managers
+            .peek(&pid)
+            .is_some_and(|&recorded| same_incarnation(recorded, generation))
     }
 
     /// The rules of a conntrack `NetworkFlowEvent`: BEACON (see [`Self::check_beacon_flow`]),
@@ -274,15 +294,32 @@ impl NetworkState {
     /// 23, 3389, …-style ports are exactly what credential-spray/lateral-
     /// movement traffic targets — excluding them here would blind the rule
     /// to the exact case that motivated it) or by name (comm is spoofable,
-    /// same reasoning the rest of this file gives elsewhere). Only pid=4
-    /// (Windows System) is excluded, same guaranteed-false-positive reason
-    /// as `check_beacon`. No other exclusions yet — none of BEACON's own
-    /// carry over cleanly to a distinct-destination shape, and none has been
-    /// calibrated against a real false positive here; the plausible one (a
-    /// mail relay or monitoring agent fanning out to many hosts on one port
-    /// in a burst) is left for a live capture to confirm, not guessed at.
-    fn check_scan_spread(&mut self, event: &ConnectEvent) -> Option<Alert> {
-        if event.meta.pid == 4 {
+    /// same reasoning the rest of this file gives elsewhere).
+    ///
+    /// Three exclusions, each calibrated against a real false positive, none by name:
+    /// - pid=4 (Windows System), same guaranteed-false-positive reason as `check_beacon`.
+    /// - a port-0 destination ([`policy::is_portless_connect`]): glibc's `getaddrinfo`
+    ///   source-address selection fans a port-0 probe to every address an answer resolved
+    ///   to, which this rule read as a scan of N peers on "port 0" (`npm install` on
+    ///   debian12, 2026-12-01, #465). A scanner always names a real port, so this costs
+    ///   nothing.
+    /// - a genuine package manager ([`Self::pid_is_package_manager`]): `npm`/`apt`/`pip`
+    ///   contacting each of its registries and CDN mirrors is a fan-out to many hosts, the
+    ///   same shape as a spreader. Keyed on the exec-time image at a trusted path, never on
+    ///   `comm`, so a renamed scanner is not shielded.
+    fn check_scan_spread(
+        &mut self,
+        event: &ConnectEvent,
+        package_managers: &BoundedMap<u32, Option<u64>>,
+    ) -> Option<Alert> {
+        if event.meta.pid == 4 || policy::is_portless_connect(event.dport) {
+            return None;
+        }
+        if Self::pid_is_package_manager(
+            package_managers,
+            event.meta.pid,
+            event.meta.process_generation,
+        ) {
             return None;
         }
         let key = (event.meta.pid, event.dport);
@@ -311,10 +348,28 @@ impl NetworkState {
     /// SCAN-VERTICAL (T1046, #378): many distinct ports on one host from one pid in a short
     /// window, the vertical mirror of [`Self::check_scan_spread`] (many hosts, one port). A
     /// TCP connect scan of a target; the horizontal rule cannot see it, as it keys on the
-    /// port. Loopback destinations are not counted (see [`SCAN_VERTICAL_THRESHOLD`]). Only
-    /// pid 4 (Windows System) is excluded, as in SCAN-SPREAD.
-    fn check_scan_vertical(&mut self, event: &ConnectEvent) -> Option<Alert> {
-        if event.meta.pid == 4 || event.daddr.is_loopback() || event.daddr.is_unspecified() {
+    /// port. Loopback destinations are not counted (see [`SCAN_VERTICAL_THRESHOLD`]). The
+    /// same exclusions as SCAN-SPREAD beyond that: pid 4 (Windows System), a port-0
+    /// destination (a routing probe names no real port, so it must not count as a distinct
+    /// scanned port either, [`policy::is_portless_connect`]), and a genuine package manager
+    /// ([`Self::pid_is_package_manager`]).
+    fn check_scan_vertical(
+        &mut self,
+        event: &ConnectEvent,
+        package_managers: &BoundedMap<u32, Option<u64>>,
+    ) -> Option<Alert> {
+        if event.meta.pid == 4
+            || event.daddr.is_loopback()
+            || event.daddr.is_unspecified()
+            || policy::is_portless_connect(event.dport)
+        {
+            return None;
+        }
+        if Self::pid_is_package_manager(
+            package_managers,
+            event.meta.pid,
+            event.meta.process_generation,
+        ) {
             return None;
         }
         let ts = event.meta.timestamp_ns;

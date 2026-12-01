@@ -453,6 +453,26 @@ pub fn is_address_selection_probe(daddr: std::net::IpAddr, dport: u16) -> bool {
     daddr.is_unspecified() && dport == ADDRESS_SELECTION_PROBE_PORT
 }
 
+/// Whether a `connect()` names no destination port (`dport == 0`), so it reaches no
+/// remote service — not a connection attempt a scan/spread rule should count.
+///
+/// glibc's `getaddrinfo()` source-address selection (RFC 3484) issues exactly this: for
+/// each candidate address an answer resolved to, it `connect()`s a UDP socket to
+/// `{candidate, port 0}` and reads back the kernel's chosen source address with
+/// `getsockname`, then dissolves the association with a second `connect()` to
+/// `AF_UNSPEC` — sending no packet. The connect sensor hooks `sys_enter_connect` for
+/// every `AF_INET`/`AF_INET6` socket, so one ordinary name resolution that returns N
+/// addresses surfaces as N `ConnectEvent`s to distinct peers all on port 0 (lab:
+/// `npm install` on debian12 resolved the registry CDN to 20 addresses and fanned a
+/// port-0 probe to each, tripping SCAN-SPREAD on "port 0", 2026-12-01, #465).
+///
+/// A genuine host or port scanner always targets a real port — you cannot scan port 0 —
+/// so excluding these costs no real detection.
+#[must_use]
+pub fn is_portless_connect(dport: u16) -> bool {
+    dport == 0
+}
+
 /// Expected parent processes for commonly-impersonated Windows system processes.
 ///
 /// Returns the allowed parent `comm` values (basename, case-insensitive) for a
