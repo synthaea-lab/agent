@@ -36,9 +36,10 @@ pub use indicator_removal::{evaluate_file_set_time, evaluate_log_cleared};
 pub(crate) use initial_access::check_service_write_outside_datadir;
 pub use persistence::evaluate_kernel_module;
 pub(crate) use persistence::{
-    check_account_creation_persistence, check_btm_launch_item_persistence, check_persistence_write,
-    check_scheduled_task_persistence, check_scheduled_task_update_persistence,
-    check_service_install_persistence, check_systemd_service_persistence,
+    check_account_creation_persistence, check_btm_launch_item_persistence,
+    check_persistence_rename, check_persistence_write, check_scheduled_task_persistence,
+    check_scheduled_task_update_persistence, check_service_install_persistence,
+    check_systemd_service_persistence,
 };
 pub(crate) use privilege_escalation::{
     check_ld_preload_hijack, check_parent_pid_spoof, check_proc_root_escape,
@@ -97,6 +98,13 @@ pub fn evaluate_file_delete(event: &schema::FileDeleteEvent) -> Vec<Alert> {
         .into_iter()
         .chain(check_agent_pin_removed(event))
         .collect()
+}
+
+/// Evaluates all stateless rules applicable to a `FileRenameEvent`. The ransomware rename
+/// burst (T1486) needs history and runs from [`crate::RuleState::on_file_rename`].
+#[must_use]
+pub fn evaluate_file_rename(event: &schema::FileRenameEvent) -> Vec<Alert> {
+    check_persistence_rename(event).into_iter().collect()
 }
 
 /// Evaluates all stateless rules applicable to a `SignalEvent`.
