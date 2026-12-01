@@ -20,12 +20,17 @@
 //! grants it with a reduced mask, without `PROCESS_VM_READ`), and a caller whose image is
 //! unknown but whose name is an expected reader's.
 //!
-//! A denied open steps down again, to Low, when the caller's token could never have been
-//! granted: below High integrity (not an administrator's token) or a service account no
-//! default policy gives `SeDebugPrivilege`. That is the shape of a process-enumeration sweep
-//! (WMI's `Win32_Process` provider opens every process with `0x410`), and an unprivileged
-//! dumper that fails the same way has learned nothing. It is graded on the token, never on
-//! the name, so a renamed binary cannot claim it.
+//! A denied open is **suppressed** when the caller's token could never have been granted a
+//! memory right on LSASS: below High integrity (not an administrator's token) or a service
+//! account no default policy gives `SeDebugPrivilege`. That is the shape of a benign
+//! process-enumeration sweep (WMI's `Win32_Process` provider opens every process with `0x410`
+//! as a service account — reproduced every run on an otherwise idle host, benign-browser-launch)
+//! and of an unprivileged dumper that fails the same way and has learned nothing; neither is
+//! worth an alert. Decided on the token, never on the name, so a renamed binary cannot buy the
+//! suppression, and a denied open by an administrator-capable token (the `lsass-open`
+//! scenario's elevated caller) still alerts Medium. Before this it stepped down to Low instead
+//! of being suppressed; a token that structurally cannot reach LSASS makes the failed attempt
+//! noise, not a lead.
 //!
 //! Not calibrated: no capture of who opens LSASS on a real fleet exists yet (#715 measured
 //! volumes, not callers), so the reader list below is the documented one, kept short on
@@ -254,13 +259,18 @@ pub(crate) fn lsass_access_alert(event: &ProcessAccessEvent, image: Option<&str>
     }
     let comm = event.meta.comm.as_str();
     let granted = event.status == 0;
+    // A denied open by a token that could never be granted a memory right on LSASS is noise,
+    // not an attempt that learned anything: the benign WMI `Win32_Process` enumeration sweep,
+    // or an unprivileged dumper failing the same way. Decided on the token, so a renamed binary
+    // cannot buy the suppression; a granted open, or a denied open by an administrator-capable
+    // token (the `lsass-open` attack), is left to the grading below. See the module doc.
+    if !granted && token_cannot_read_lsass(&event.meta.user) {
+        return None;
+    }
     let mut notes = Vec::new();
     let severity = if image.is_none() && is_reader_name(comm) {
         notes.push("caller image unknown, name of an expected reader");
         Severity::Medium
-    } else if !granted && token_cannot_read_lsass(&event.meta.user) {
-        notes.push("the caller's token cannot read LSASS memory");
-        Severity::Low
     } else if !granted {
         Severity::Medium
     } else if only_maximum_allowed(event.desired_access) {

@@ -18,6 +18,17 @@ fn open(path: &str, flags: u32) -> FileOpenEvent {
     event
 }
 
+/// A write-intent open by the `LocalSystem` account (`S-1-5-18`), as the sensor reports
+/// Defender's token.
+fn system_open(path: &str) -> FileOpenEvent {
+    let mut event = open(path, O_WRONLY | O_CREAT);
+    event.meta.user = User::Windows {
+        sid: "S-1-5-18".into(),
+        integrity_level: Some(0x4000),
+    };
+    event
+}
+
 fn unix_open(path: &str, flags: u32) -> FileOpenEvent {
     FileOpenEvent {
         meta: EventMeta {
@@ -75,6 +86,51 @@ fn the_zone_identifier_exclusion_is_case_insensitive_and_ignores_the_type_tag() 
         ))
         .is_none()
     );
+}
+
+#[test]
+fn a_defender_wof_compressed_cache_write_does_not_alert() {
+    // benign-edge-update-check: MsMpEng.exe (LocalSystem) materializes its signature cache as
+    // a WofCompressedData stream, ~10 writes per definition update — the Windows Overlay
+    // Filter's transparent compression, not a hidden payload.
+    assert!(
+        check_alternate_data_stream_write(&system_open(
+            r"C:\ProgramData\Microsoft\Windows Defender\Definition Updates\mpcache-ab12cd.bin.01:WofCompressedData",
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn the_wof_exclusion_is_case_insensitive_and_ignores_the_type_tag() {
+    assert!(
+        check_alternate_data_stream_write(&system_open(
+            r"C:\ProgramData\cache.bin:wofcompresseddata:$DATA",
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn a_wof_stream_written_by_a_non_system_user_still_alerts() {
+    // Anti-spoof: the stream name alone is not evidence — a payload hiding in a
+    // `:WofCompressedData` stream as an ordinary (or even administrator) user, not
+    // LocalSystem, must still fire. `open` is an interactive-user token.
+    let alert = check_alternate_data_stream_write(&open(
+        r"C:\Users\u\invoice.pdf:WofCompressedData",
+        O_WRONLY | O_CREAT,
+    ))
+    .expect("a non-SYSTEM WofCompressedData write must alert");
+    assert_eq!(alert.technique, "T1564.004");
+}
+
+#[test]
+fn a_system_payload_in_an_evil_stream_still_alerts() {
+    // The exclusion is scoped to the WofCompressedData stream name: LocalSystem writing a
+    // genuinely hidden `:evil` stream is still the T1564.004 signal.
+    let alert = check_alternate_data_stream_write(&system_open(r"C:\Windows\Temp\host.exe:evil"))
+        .expect("a SYSTEM write to a non-WOF named stream must alert");
+    assert!(alert.message.contains("\"evil\""), "{}", alert.message);
 }
 
 #[test]

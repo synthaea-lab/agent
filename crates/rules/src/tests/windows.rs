@@ -452,6 +452,55 @@ fn a_script_host_child_matches_case_insensitively() {
     assert_eq!(alerts.len(), 1);
 }
 
+// ── SELF-SPAWN browser allowance (benign-browser-launch) ──────────────────
+
+const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+
+#[test]
+fn a_browser_forking_its_renderer_children_does_not_alert() {
+    // msedge.exe forks ~10 same-named GPU/crashpad/utility/renderer children of its
+    // own broker on an ordinary launch — past SELF_SPAWN_TRUSTED_THRESHOLD, but a
+    // benign multi-process browser, not a self-spawn storm.
+    assert!(spawn_burst(EDGE, Some(EDGE), SELF_SPAWN_TRUSTED_THRESHOLD + 2).is_empty());
+}
+
+#[test]
+fn every_known_browser_at_its_install_path_is_allowed() {
+    for browser in [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+    ] {
+        assert!(
+            spawn_burst(browser, Some(browser), SELF_SPAWN_TRUSTED_THRESHOLD + 2).is_empty(),
+            "{browser}"
+        );
+    }
+}
+
+#[test]
+fn a_spoofed_browser_from_an_untrusted_path_still_alerts() {
+    // Anti-spoof: a payload renamed msedge.exe in %TEMP% forking same-named children
+    // must not inherit the browser allowance (untrusted path → base threshold).
+    let spoof = r"C:\Windows\Temp\msedge.exe";
+    assert_eq!(
+        spawn_burst(spoof, Some(spoof), SELF_SPAWN_THRESHOLD).len(),
+        1
+    );
+}
+
+#[test]
+fn a_browser_child_of_a_non_browser_parent_still_alerts() {
+    // The allowance needs *both* sides to be a trusted-path browser: a real msedge.exe
+    // driven in a loop by a non-browser parent is not the broker/renderer shape.
+    let alerts = spawn_burst(
+        EDGE,
+        Some(r"C:\Windows\System32\cmd.exe"),
+        SELF_SPAWN_TRUSTED_THRESHOLD,
+    );
+    assert_eq!(alerts.len(), 1);
+}
+
 #[test]
 fn a_dropped_parent_spawning_a_system_child_alerts_at_the_base_threshold() {
     // The 2026-09-07 malware3 capture: malware3.exe → powershell.exe, 20 in 30s.

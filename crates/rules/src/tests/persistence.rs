@@ -41,6 +41,28 @@ fn scheduled_task_alert_carries_action_path_and_task_name() {
 }
 
 #[test]
+fn a_triggerless_task_creation_is_not_persistence() {
+    // benign-scheduled-task: Register-ScheduledTask with no trigger runs only on demand, so
+    // the sensor marks it triggerless and T1053.005 must stay silent — on the rule and through
+    // the full dispatcher.
+    let mut event = file_open_event_scheduled_task("SynthaeaBenignTask", "cmd.exe /c exit");
+    event.flags |= schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS;
+    assert!(check_scheduled_task_persistence(&event).is_none());
+    assert!(all_file_open_alerts(&event).is_empty());
+}
+
+#[test]
+fn a_triggered_task_creation_still_fires() {
+    // scheduled-task-persistence: a `schtasks /Create /SC ONCE` task carries a trigger, so the
+    // sensor leaves the triggerless bit unset and the persistence alert still fires.
+    let event =
+        file_open_event_scheduled_task("SynthaeaDemoTask1", r"C:\Windows\System32\notepad.exe");
+    assert_eq!(event.flags & schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS, 0);
+    let alert = check_scheduled_task_persistence(&event).expect("a triggered task is persistence");
+    assert_eq!(alert.technique, "T1053.005");
+}
+
+#[test]
 fn file_open_without_persistence_flag_does_not_alert() {
     // Ordinary `FileOpenEvent` without the high-bit persistence marker — must
     // not fire T1053.005 even if `path` looks scheduled-task-shaped (the flag

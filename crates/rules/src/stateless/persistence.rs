@@ -134,6 +134,14 @@ pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert>
 /// audit-subcategory guessing (the sensor also enables the required subcategory
 /// itself, "Other Object Access Events").
 ///
+/// A creation the sensor marked triggerless (`FLAG_PERSISTENCE_TASK_TRIGGERLESS`: a readable
+/// definition with no `<Triggers>` child) is not persistence — a task with no trigger runs only
+/// when something starts it on demand (`schtasks /Run`, `Start-ScheduledTask`) and never
+/// re-executes on its own, so it is suppressed (benign-scheduled-task corpus scenario). The
+/// discriminator is authoritative: Windows writes the full task definition into the 4698, a
+/// persistence task must carry a trigger to re-execute, and the sensor leaves the bit unset
+/// when it could not read the definition, so an uncertain creation still alerts.
+///
 /// Alert content carries the task's action path (`event.path`) and the task's
 /// leaf name (`event.meta.comm`) so an analyst can jump straight from the alert
 /// to the persistence artifact for triage/removal via
@@ -141,6 +149,9 @@ pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert>
 #[must_use]
 pub(crate) fn check_scheduled_task_persistence(event: &FileOpenEvent) -> Option<Alert> {
     if event.flags & FLAG_PERSISTENCE_TASK_ARTIFACT == 0 {
+        return None;
+    }
+    if event.flags & schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS != 0 {
         return None;
     }
     Some(Alert {

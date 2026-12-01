@@ -72,13 +72,24 @@ pub(crate) fn normalize_task(task: xml::ScheduledTaskEvent, flag: u32) -> BlockO
     // it with a placeholder path instead of dropping it (#422). Every action is
     // read, not only the first (#443): a benign first action must not hide a
     // malicious second one — on creation or on update alike.
-    let (path, flags) = match xml::task_actions_display(&task.task_content) {
+    let (path, mut flags) = match xml::task_actions_display(&task.task_content) {
         Some(actions) => (actions, flag),
         None => (
             xml::TASK_ACTION_UNKNOWN.to_string(),
             flag | schema::FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN,
         ),
     };
+    // A creation (4698/106) whose definition we could read but that carries no trigger is an
+    // on-demand-only task — it never runs on its own, so it is not persistence. Marked for
+    // `check_scheduled_task_persistence` to suppress; an unreadable definition (empty content)
+    // is left unmarked, so an uncertain creation still alerts. The update path (4702) has its
+    // own gate and is not marked.
+    if flag == FLAG_PERSISTENCE_TASK_ARTIFACT
+        && !task.task_content.is_empty()
+        && !xml::task_has_trigger(&task.task_content)
+    {
+        flags |= schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS;
+    }
     let event = persistence_file_open(task.pid, xml::task_leaf_name(&task.task_name), path, flags);
     BlockOutcome::Event { record_id, event }
 }
@@ -221,9 +232,12 @@ mod tests {
             panic!("a 4698 must never be dropped (#422)");
         };
         assert_eq!(event.path, xml::TASK_ACTION_UNKNOWN);
+        // No <Triggers> in this definition, so the sensor also marks it triggerless.
         assert_eq!(
             event.flags,
-            FLAG_PERSISTENCE_TASK_ARTIFACT | schema::FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN
+            FLAG_PERSISTENCE_TASK_ARTIFACT
+                | schema::FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN
+                | schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS
         );
         assert_eq!(event.meta.comm, "HiddenTask");
         assert_eq!(event.meta.pid, 1234);
@@ -242,7 +256,46 @@ mod tests {
             panic!("expected a FileOpen event");
         };
         assert_eq!(event.path, "a.exe | com:{X}");
+        // No <Triggers> in this definition, so the sensor also marks it triggerless.
+        assert_eq!(
+            event.flags,
+            FLAG_PERSISTENCE_TASK_ARTIFACT | schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS
+        );
+    }
+
+    #[test]
+    fn a_creation_with_a_trigger_is_not_marked_triggerless() {
+        let block = block_4698(
+            "&lt;Task&gt;&lt;Triggers&gt;&lt;TimeTrigger&gt;&lt;StartBoundary&gt;2096-01-01T23:59:00&lt;/StartBoundary&gt;&lt;/TimeTrigger&gt;&lt;/Triggers&gt;&lt;Actions&gt;&lt;Exec&gt;&lt;Command&gt;notepad.exe&lt;/Command&gt;&lt;/Exec&gt;&lt;/Actions&gt;&lt;/Task&gt;",
+        );
+        let BlockOutcome::Event {
+            event: Event::FileOpen(event),
+            ..
+        } = normalize_scheduled_task(&block)
+        else {
+            panic!("expected a FileOpen event");
+        };
         assert_eq!(event.flags, FLAG_PERSISTENCE_TASK_ARTIFACT);
+        assert_eq!(event.flags & schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS, 0);
+    }
+
+    #[test]
+    fn a_triggerless_creation_is_marked() {
+        // Register-ScheduledTask with no -Trigger (the benign-scheduled-task shape).
+        let block = block_4698(
+            "&lt;Task&gt;&lt;Triggers /&gt;&lt;Actions&gt;&lt;Exec&gt;&lt;Command&gt;cmd.exe&lt;/Command&gt;&lt;Arguments&gt;/c exit&lt;/Arguments&gt;&lt;/Exec&gt;&lt;/Actions&gt;&lt;/Task&gt;",
+        );
+        let BlockOutcome::Event {
+            event: Event::FileOpen(event),
+            ..
+        } = normalize_scheduled_task(&block)
+        else {
+            panic!("expected a FileOpen event");
+        };
+        assert_eq!(
+            event.flags,
+            FLAG_PERSISTENCE_TASK_ARTIFACT | schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS
+        );
     }
 
     /// Minimal 4702 block: same fields as [`block_4698`], content in `TaskContentNew`.
@@ -324,7 +377,11 @@ mod tests {
             panic!("expected a FileOpen event");
         };
         assert_eq!(event.path, r"C:\Users\Public\evil.exe -q");
-        assert_eq!(event.flags, FLAG_PERSISTENCE_TASK_ARTIFACT);
+        // The read-back definition has no <Triggers>, so it is marked triggerless.
+        assert_eq!(
+            event.flags,
+            FLAG_PERSISTENCE_TASK_ARTIFACT | schema::FLAG_PERSISTENCE_TASK_TRIGGERLESS
+        );
         assert_eq!(event.meta.comm, "EvilTask");
     }
 

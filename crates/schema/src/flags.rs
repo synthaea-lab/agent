@@ -136,13 +136,30 @@ pub const FLAG_APPLICATION_BLOCKED: u32 = 0x0100_0000;
 /// reasoning as [`FLAG_PERSISTENCE_ARTIFACT`]).
 pub const FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT: u32 = 0x0080_0000;
 
+/// Set alongside [`FLAG_PERSISTENCE_TASK_ARTIFACT`] on a 4698/106 creation whose task
+/// definition the sensor could read and that carries **no trigger** — an empty or absent
+/// `<Triggers>` container. Such a task runs only when something starts it on demand
+/// (`schtasks /Run`, `Start-ScheduledTask`), so it provides no persistence: it never
+/// re-executes on its own. `check_scheduled_task_persistence` suppresses T1053.005 when this
+/// bit is set.
+///
+/// A positive marker, set only when the sensor read the definition and found no trigger: an
+/// unreadable definition (an already-deleted task, a 106 whose file is gone) leaves it unset,
+/// so an uncertain creation still alerts. A persistence task must carry a trigger to
+/// re-execute, and any trigger clears this bit, so the gate cannot be evaded without defeating
+/// the persistence itself. Only the 4698/106 creation path sets it; the 4702 update path
+/// (`FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT`) has its own suspicious-action gate and is
+/// unaffected. Not serialization-visible (a bit in the existing `flags`), so no
+/// [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) bump; same reasoning as [`FLAG_PERSISTENCE_ARTIFACT`].
+pub const FLAG_PERSISTENCE_TASK_TRIGGERLESS: u32 = 0x8000_0000;
+
 /// Every synthetic `FLAG_*` bit above, checked pairwise-disjoint at compile time.
 /// A new flag goes here in the same edit (a unit test fails if a `pub const
 /// FLAG_*` is missing). Lives next to the constants, not in a
 /// consumer's test: the first cut of [`FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT`]
 /// took `0x0200_0000`, already [`FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN`], and the
 /// hardcoded list in `rules`' collision test missed it (#399 review).
-pub const SYNTHETIC_FLAGS: [u32; 8] = [
+pub const SYNTHETIC_FLAGS: [u32; 9] = [
     FLAG_PERSISTENCE_ARTIFACT,
     FLAG_PERSISTENCE_TASK_ARTIFACT,
     FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN,
@@ -151,6 +168,7 @@ pub const SYNTHETIC_FLAGS: [u32; 8] = [
     FLAG_PERSISTENCE_BTM_ARTIFACT,
     FLAG_APPLICATION_BLOCKED,
     FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT,
+    FLAG_PERSISTENCE_TASK_TRIGGERLESS,
 ];
 
 const _: () = {

@@ -108,29 +108,28 @@ fn severity_of(event: &ProcessAccessEvent) -> Severity {
 }
 
 #[test]
-fn a_denied_open_from_network_service_alerts_low() {
+fn a_denied_sweep_from_network_service_is_silent() {
+    // benign-browser-launch FP: WmiPrvSE's `Win32_Process` enumeration opens LSASS with 0x410
+    // as NETWORK SERVICE and is denied. That token could never read LSASS, so the failed open
+    // is noise — no alert, not a Low one.
     let event = windows_open_of_lsass(
         NETWORK_SERVICE,
         Some(SYSTEM_INTEGRITY),
         STATUS_ACCESS_DENIED,
     );
-    assert_eq!(severity_of(&event), Severity::Low);
+    assert!(RuleState::new().on_process_access(&event).is_empty());
 }
 
 #[test]
-fn a_denied_open_from_a_medium_integrity_token_alerts_low_and_says_why() {
+fn a_denied_open_from_a_medium_integrity_token_is_silent() {
+    // A non-administrator token (UAC-filtered, Medium integrity) is refused LSASS whatever its
+    // protection — a failed attempt that learned nothing, suppressed like the WMI sweep.
     let event = windows_open_of_lsass(
         INTERACTIVE_USER,
         Some(MEDIUM_INTEGRITY),
         STATUS_ACCESS_DENIED,
     );
-    let alerts = RuleState::new().on_process_access(&event);
-    assert_eq!(alerts[0].severity, Severity::Low);
-    assert!(
-        alerts[0].message.contains("token cannot read LSASS memory"),
-        "{}",
-        alerts[0].message
-    );
+    assert!(RuleState::new().on_process_access(&event).is_empty());
 }
 
 #[test]
@@ -149,6 +148,36 @@ fn a_denied_open_from_an_unknown_integrity_level_stays_medium() {
 fn a_granted_open_stays_high_whatever_the_token() {
     let event = windows_open_of_lsass(NETWORK_SERVICE, Some(MEDIUM_INTEGRITY), 0);
     assert_eq!(severity_of(&event), Severity::High);
+}
+
+#[test]
+fn a_granted_sweep_from_network_service_still_alerts() {
+    // The suppression is denied-only: a service account that is actually *granted* a memory
+    // right on LSASS is a real read, never noise, whatever its token.
+    let event = windows_open_of_lsass(NETWORK_SERVICE, Some(SYSTEM_INTEGRITY), 0);
+    assert_eq!(severity_of(&event), Severity::High);
+}
+
+#[test]
+fn the_lsass_open_attack_denied_by_an_elevated_admin_still_alerts() {
+    // The `lsass-open` scenario: an elevated (High-integrity administrator) caller opens LSASS
+    // with Mimikatz's sekurlsa mask and is denied by a RunAsPPL LSASS. That token *could* be
+    // granted, so the attempt is not suppressed — it stays a Medium finding.
+    const HIGH_INTEGRITY: u32 = 0x3000;
+    let mut event = open_of_lsass(4242, "powershell.exe", STATUS_ACCESS_DENIED, 0);
+    event.meta.user = schema::User::Windows {
+        sid: INTERACTIVE_USER.to_string(),
+        integrity_level: Some(HIGH_INTEGRITY),
+    };
+    let alerts = RuleState::new().on_process_access(&event);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].technique, "T1003.001");
+    assert_eq!(alerts[0].severity, Severity::Medium);
+    assert!(
+        alerts[0].message.contains("0xc0000022"),
+        "{}",
+        alerts[0].message
+    );
 }
 
 #[test]

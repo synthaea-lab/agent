@@ -146,6 +146,31 @@ fn exec_command_line(body: &str) -> Option<String> {
     }
 }
 
+/// Whether a task definition carries at least one trigger — a `<Triggers>` container
+/// with a trigger element inside it. A task with an empty or absent container runs only
+/// on demand (`schtasks /Run`, `Start-ScheduledTask`), so it provides no persistence:
+/// `check_scheduled_task_persistence` suppresses T1053.005 on a creation that has none.
+///
+/// Every trigger element's name ends in `Trigger` (`<TimeTrigger>`, `<BootTrigger>`,
+/// `<LogonTrigger>`, `<CalendarTrigger>`, `<EventTrigger>`, `<RegistrationTrigger>`,
+/// `<IdleTrigger>`, `<SessionStateChangeTrigger>`, `<WnfStateChangeTrigger>`), while the
+/// container is `Triggers` (ends in `s`), so a start or close tag whose name ends in
+/// `Trigger` anywhere in the definition is a trigger — no need to scope to the container,
+/// which dodges a `<Triggers>` carrying attributes. Attacker-controlled content only ever
+/// *adds* an apparent trigger (text is XML-escaped, so a literal `<FakeTrigger>` can appear
+/// only after unescaping an injected entity), which keeps the alert, never hides it.
+#[must_use]
+pub fn task_has_trigger(task_content: &str) -> bool {
+    task_content.match_indices('<').any(|(at, _)| {
+        let after = &task_content[at + 1..];
+        let after = after.strip_prefix('/').unwrap_or(after);
+        let name_end = after
+            .find(|c: char| c == '>' || c == '/' || c.is_whitespace())
+            .unwrap_or(after.len());
+        after[..name_end].ends_with("Trigger")
+    })
+}
+
 /// Task Scheduler paths are tree paths (`\Microsoft\Windows\...\MyTask`); rules and
 /// alert messages want just the leaf name, consistent with how `comm` reads
 /// elsewhere in the codebase (a short name, not a full path).
@@ -300,6 +325,48 @@ mod tests {
             task_actions(content),
             vec![TaskAction::Exec("a.exe".into())]
         );
+    }
+
+    #[test]
+    fn a_time_triggered_task_has_a_trigger() {
+        let content = r"<Task><Triggers><TimeTrigger><StartBoundary>2096-01-01T23:59:00</StartBoundary></TimeTrigger></Triggers><Actions><Exec><Command>notepad.exe</Command></Exec></Actions></Task>";
+        assert!(task_has_trigger(content));
+    }
+
+    #[test]
+    fn every_trigger_kind_counts_including_self_closing_and_attributed_tags() {
+        for trigger in [
+            "<BootTrigger/>",
+            r#"<LogonTrigger id="A"><Enabled>true</Enabled></LogonTrigger>"#,
+            "<CalendarTrigger>",
+            "<EventTrigger>",
+            "<RegistrationTrigger/>",
+            "<SessionStateChangeTrigger>",
+        ] {
+            assert!(
+                task_has_trigger(&format!("<Task><Triggers>{trigger}</Triggers></Task>")),
+                "{trigger}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_on_demand_task_with_no_trigger_has_none() {
+        // Register-ScheduledTask with no -Trigger: an empty or self-closed container.
+        for content in [
+            r"<Task><Triggers></Triggers><Actions><Exec><Command>cmd.exe</Command><Arguments>/c exit</Arguments></Exec></Actions></Task>",
+            r"<Task><Triggers />><Actions><Exec><Command>cmd.exe</Command></Exec></Actions></Task>",
+            r"<Task><Actions><Exec><Command>cmd.exe</Command></Exec></Actions></Task>",
+        ] {
+            assert!(!task_has_trigger(content), "{content}");
+        }
+    }
+
+    #[test]
+    fn the_triggers_container_alone_is_not_a_trigger() {
+        // `Triggers` ends in `s`, not `Trigger`: the container without a child is no trigger.
+        assert!(!task_has_trigger("<Triggers></Triggers>"));
+        assert!(!task_has_trigger(""));
     }
 
     #[test]
