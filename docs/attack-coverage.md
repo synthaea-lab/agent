@@ -11,7 +11,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | --- | --- | --- |
 | T1078 | 3 | `rules:crates/rules/src/auth_state.rs` |
 | T1189 | 3 | `sigma:rules/sigma/linux/browser_spawned_shell.yml`, `sigma:rules/sigma/windows/browser_spawned_interpreter.yml` |
-| T1190 | 3 | `rules:crates/rules/src/stateless/initial_access.rs`, `sigma:rules/sigma/macos/web_server_spawned_shell.yml`, `sigma:rules/sigma/windows/iis_worker_spawned_interpreter.yml`, `sigma:rules/sigma/windows/web_server_spawned_interpreter.yml` |
+| T1190 | 3 | `rules:crates/rules/src/stateless/initial_access.rs`, `sigma:rules/sigma/linux/java_spawned_shell_or_downloader.yml`, `sigma:rules/sigma/macos/web_server_spawned_shell.yml`, `sigma:rules/sigma/windows/iis_worker_spawned_interpreter.yml`, `sigma:rules/sigma/windows/web_server_spawned_interpreter.yml` |
 | T1566.001 | 3 | `rules:crates/rules/src/download_state.rs` |
 
 ## Execution
@@ -22,7 +22,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1059 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/state.rs`, `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml`, `sigma:rules/sigma/windows/web_server_spawned_interpreter.yml` |
 | T1059.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/stateless/execution.rs`, `sigma:rules/sigma/windows/browser_spawned_interpreter.yml`, `sigma:rules/sigma/windows/iis_worker_spawned_interpreter.yml`, `sigma:rules/sigma/windows/office_spawned_interpreter.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
 | T1059.002 | 3 | `rules:crates/rules/src/osascript.rs` |
-| T1059.004 | 3 | `rules:crates/rules/src/stateless/execution.rs`, `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/browser_spawned_shell.yml`, `sigma:rules/sigma/linux/lolbin_shell_breakout.yml`, `sigma:rules/sigma/linux/reverse_shell.yml`, `sigma:rules/sigma/linux/shell_pipe_to_shell.yml`, `sigma:rules/sigma/macos/web_server_spawned_shell.yml` |
+| T1059.004 | 3 | `rules:crates/rules/src/stateless/execution.rs`, `sigma:rules/sigma/linux/apt_hook_shell.yml`, `sigma:rules/sigma/linux/awk_shell_escape.yml`, `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/base64_shebang_in_cli.yml`, `sigma:rules/sigma/linux/bpftrace_unsafe.yml`, `sigma:rules/sigma/linux/browser_spawned_shell.yml`, `sigma:rules/sigma/linux/capsh_shell.yml`, `sigma:rules/sigma/linux/download_to_tmp_and_run.yml`, `sigma:rules/sigma/linux/env_shell.yml`, `sigma:rules/sigma/linux/find_exec_shell.yml`, `sigma:rules/sigma/linux/flock_shell.yml`, `sigma:rules/sigma/linux/gcc_wrapper_shell.yml`, `sigma:rules/sigma/linux/java_spawned_shell_or_downloader.yml`, `sigma:rules/sigma/linux/lolbin_shell_breakout.yml`, `sigma:rules/sigma/linux/nice_shell.yml`, `sigma:rules/sigma/linux/nohup_from_tmp.yml`, `sigma:rules/sigma/linux/reverse_shell.yml`, `sigma:rules/sigma/linux/rsync_remote_shell_option.yml`, `sigma:rules/sigma/linux/rsync_spawned_shell.yml`, `sigma:rules/sigma/linux/shell_pipe_to_shell.yml`, `sigma:rules/sigma/linux/ssh_command_shell.yml`, `sigma:rules/sigma/linux/vim_shell_escape.yml`, `sigma:rules/sigma/macos/web_server_spawned_shell.yml` |
 | T1204 | 3 | `rules:crates/rules/src/state.rs`, `sigma:rules/sigma/windows/office_spawned_interpreter.yml` |
 | T1204.002 | 3 | `rules:crates/rules/src/download_state.rs` |
 
@@ -55,12 +55,12 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
 | T1006 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
-| T1027 | 3 | `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
+| T1027 | 3 | `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
 | T1036 | 3 | `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml` |
 | T1036.005 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1055 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/lsass.rs`, `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1070.001 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/windows/eventlog_cleared.yml` |
-| T1070.002 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs` |
+| T1070.002 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/linux/syslog_cleared.yml` |
 | T1070.003 | 3 | `sigma:rules/sigma/linux/history_file_deleted.yml` |
 | T1070.006 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/linux/touch_timestomp_service.yml` |
 | T1127 | 3 | `rules:crates/rules/src/state.rs` |
@@ -70,8 +70,8 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1218.010 | 3 | `sigma:rules/sigma/windows/regsvr32_remote_share.yml` |
 | T1218.011 | 3 | `sigma:rules/sigma/windows/lolbas_rundll32.yml` |
 | T1553.005 | 3 | `rules:crates/rules/src/download_state.rs` |
-| T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
-| T1562.004 | 3 | `sigma:rules/sigma/linux/firewall_flush.yml`, `sigma:rules/sigma/windows/firewall_allprofiles_disabled.yml` |
+| T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/linux/kaspersky_stopped.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
+| T1562.004 | 3 | `sigma:rules/sigma/linux/firewall_flush.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/linux/ufw_disabled.yml`, `sigma:rules/sigma/windows/firewall_allprofiles_disabled.yml` |
 | T1562.010 | 3 | `sigma:rules/sigma/windows/powershell_v2_downgrade.yml` |
 | T1574.006 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 | T1620 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/memfd_state.rs` |
@@ -88,7 +88,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1056.002 | 3 | `rules:crates/rules/src/osascript.rs` |
 | T1110 | 3 | `rules:crates/rules/src/auth_state.rs` |
 | T1552 | 3 | `rules:crates/rules/src/ldap.rs` |
-| T1552.001 | 3 | `rules:crates/rules/src/credfiles.rs` |
+| T1552.001 | 3 | `rules:crates/rules/src/credfiles.rs`, `sigma:rules/sigma/linux/node_spawned_credential_scanner.yml`, `sigma:rules/sigma/linux/suid_or_htpasswd_search.yml`, `sigma:rules/sigma/linux/trufflehog_scan.yml` |
 | T1552.004 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1555.001 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1555.003 | 3 | `rules:crates/rules/src/credfiles.rs` |
@@ -99,7 +99,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | --- | --- | --- |
 | T1016 | 3 | `rules:crates/rules/src/recon.rs` |
 | T1057 | 3 | `rules:crates/rules/src/recon.rs` |
-| T1082 | 3 | `rules:crates/rules/src/recon.rs` |
+| T1082 | 3 | `rules:crates/rules/src/recon.rs`, `sigma:rules/sigma/linux/gobrat_payload_discovery.yml` |
 | T1087 | 3 | `rules:crates/rules/src/recon.rs` |
 | T1482 | 3 | `rules:crates/rules/src/ldap.rs`, `sigma:rules/sigma/windows/nltest_domain_trust_discovery.yml` |
 | T1518.001 | 3 | `rules:crates/rules/src/state.rs` |
@@ -124,7 +124,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | --- | --- | --- |
 | T1071 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/network_state.rs`, `rules:crates/rules/src/stateless/command_and_control.rs`, `sigma:rules/sigma/linux/reverse_shell.yml` |
 | T1071.004 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/stateless/command_and_control.rs` |
-| T1105 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/download_state.rs`, `sigma:rules/sigma/windows/certutil_download.yml`, `yara:rules/yara/lab/synthaea_lab_payload.yar` |
+| T1105 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/download_state.rs`, `sigma:rules/sigma/linux/download_to_tmp_and_run.yml`, `sigma:rules/sigma/windows/certutil_download.yml`, `yara:rules/yara/lab/synthaea_lab_payload.yar` |
 | T1571 | 3 | `rules:crates/rules/src/drift_state.rs` |
 
 ## Exfiltration
@@ -148,6 +148,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
+| T1014 | 3 | `sigma:rules/sigma/linux/triple_cross_execve_hijack.yml`, `sigma:rules/sigma/linux/triple_cross_tc_install.yml` |
 | T1021.001 | 3 | `rules:crates/rules/src/rdp.rs` |
 | T1027.010 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1046 | 3 | `rules:crates/rules/src/network_state.rs` |
@@ -155,16 +156,23 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1055.008 | 3 | `rules:crates/rules/src/ptrace_state.rs` |
 | T1055.009 | 3 | `rules:crates/rules/src/proc_mem_state.rs` |
 | T1059.005 | 3 | `rules:crates/rules/src/amsi.rs` |
+| T1059.006 | 3 | `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/linux/python_os_system_shell.yml`, `sigma:rules/sigma/linux/python_pty_spawn.yml` |
 | T1059.007 | 3 | `rules:crates/rules/src/amsi.rs` |
+| T1083 | 3 | `sigma:rules/sigma/linux/suid_or_htpasswd_search.yml` |
 | T1087.002 | 3 | `rules:crates/rules/src/ldap.rs` |
-| T1098 | 3 | `sigma:rules/sigma/windows/net_add_local_administrator.yml`, `sigma:rules/sigma/windows/powershell_add_sid_to_local_group.yml` |
+| T1098 | 3 | `sigma:rules/sigma/linux/user_added_to_root_group.yml`, `sigma:rules/sigma/windows/net_add_local_administrator.yml`, `sigma:rules/sigma/windows/powershell_add_sid_to_local_group.yml` |
 | T1110.001 | 3 | `rules:crates/rules/src/sudo.rs` |
+| T1140 | 3 | `sigma:rules/sigma/linux/base64_shebang_in_cli.yml` |
 | T1187 | 3 | `rules:crates/rules/src/ntlm.rs` |
 | T1210 | 3 | `rules:crates/rules/src/network_state.rs` |
+| T1219 | 3 | `sigma:rules/sigma/linux/ssm_agent_reregistered.yml` |
+| T1222.002 | 3 | `sigma:rules/sigma/linux/chattr_immutable_removed.yml` |
 | T1486 | 3 | `rules:crates/rules/src/impact_state.rs` |
+| T1496 | 3 | `sigma:rules/sigma/linux/crypto_miner_arguments.yml` |
 | T1505.003 | 1, 6 | `correlator:crates/correlator/src/rules.rs`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1548.003 | 3 | `rules:crates/rules/src/sudo.rs`, `sigma:rules/sigma/linux/sudo_vim_shell_escape.yml` |
+| T1552.003 | 3 | `sigma:rules/sigma/linux/shell_history_read.yml` |
 | T1557 | 3 | `rules:crates/rules/src/ntlm.rs` |
 | T1558 | 3 | `rules:crates/rules/src/stateless/credential_access.rs` |
 | T1558.003 | 3 | `rules:crates/rules/src/ldap.rs` |
@@ -173,7 +181,11 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1560.001 | 3 | `sigma:rules/sigma/linux/passworded_home_archive.yml`, `sigma:rules/sigma/windows/passworded_user_data_archive.yml` |
 | T1562 | 3 | `rules:crates/rules/src/drift_state.rs` |
 | T1562.002 | 3 | `rules:crates/rules/src/stateless/impair_defenses.rs` |
+| T1564 | 3 | `sigma:rules/sigma/linux/proc_mounted_hidepid.yml` |
 | T1564.004 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
+| T1588.002 | 3 | `sigma:rules/sigma/linux/offensive_tool_executed.yml` |
+| T1588.005 | 3 | `sigma:rules/sigma/linux/exploit_repo_cloned.yml` |
+| T1653 | 3 | `sigma:rules/sigma/linux/sleep_targets_masked.yml` |
 
 ## Not verified
 
