@@ -182,6 +182,11 @@ pub struct RuleState {
     /// T1055.008, writes into a process after attaching to it: see [`PtraceState`].
     ptrace: PtraceState,
 }
+/// The deepest package-manager ancestry the base64-decode suppression walks
+/// ([`RuleState::lineage_rooted_in_package_manager`]): apt's longest benign shape is
+/// `apt-get → dpkg → <maintainer-script shell> → base64`, three hops, so this leaves
+/// generous headroom while keeping the walk bounded — a recycled-pid link cannot loop it.
+pub(crate) const PACKAGE_MANAGER_ANCESTRY_DEPTH: usize = 16;
 /// Same bound as the correlator's entity table: the realistic live-pid space.
 pub(crate) const PID_COMM_CAP: usize = 65_536;
 /// Counter/write-history bounds — one logical entity per key, far fewer than pids.
@@ -853,6 +858,70 @@ impl RuleState {
         None
     }
 
+    /// T1059.004 — a base64 decode on the command line (the stateless
+    /// [`check_base64_decode`](crate::stateless::check_base64_decode) heuristic),
+    /// suppressed when the process sits inside a package manager's tree. `apt-get
+    /// update`/`install` decodes its signing keys with 36 `base64 -d` children per run
+    /// (benign-apt corpus, debian12, 2026-11-30: the tree is `apt-get →
+    /// /usr/lib/apt/methods/gpgv → /usr/bin/apt-key → base64 -d`), identical at the
+    /// single-exec level to an attacker's stager; the clean separator is the lineage, read by
+    /// **image** so a spoofed `comm` cannot borrow the suppression.
+    ///
+    /// Two sources of that image, both anti-spoof and neither trusting `comm`:
+    /// - the **direct parent**, from [`ExecEvent::parent_image_path`] — the sensor's live
+    ///   `/proc/<ppid>/exe` read at exec time, present even when the parent's own exec event
+    ///   was lost. It has to be: under the apt burst every one of the 36 `apt-key` parents is
+    ///   so short-lived that none of their exec events survived the ring buffer, so the
+    ///   recorded lineage could not climb to them (lab finding, 2026-12-01).
+    /// - the **recorded lineage** ([`Self::lineage_rooted_in_package_manager`]), which climbs
+    ///   past one-shot shell wrappers to cover a deeper ancestor whose exec *was* seen (a
+    ///   `dpkg → <maintainer-script shell> → base64` install path).
+    ///
+    /// Runs here, not in [`evaluate_exec`](crate::evaluate_exec), because it needs the
+    /// process-fact tables — the same reason as
+    /// [`check_ld_preload_hijack`](crate::stateless::check_ld_preload_hijack).
+    fn check_base64_decode(
+        &self,
+        event: &ExecEvent,
+        lineage: crate::recon::Lineage,
+    ) -> Option<Alert> {
+        let alert = crate::stateless::check_base64_decode(event)?;
+        if crate::stateless::image_is_package_manager(event.parent_image_path.as_deref())
+            || self.lineage_rooted_in_package_manager(lineage)
+        {
+            return None;
+        }
+        Some(alert)
+    }
+
+    /// Whether walking the exec lineage upward from `lineage` reaches a genuine
+    /// package-manager process, identified by its exec-time **image** at a trusted system
+    /// path ([`crate::stateless::image_is_package_manager`]), never by `comm`.
+    ///
+    /// The walk follows the real ppid lineage the recon rules already track
+    /// ([`crate::recon`]), with one-shot shell wrappers collapsed, so both `apt-get → sh -c
+    /// → base64` and `dpkg → <postinst shell> → base64` resolve to the package manager,
+    /// while the attack shapes (`base64 … | sh` and `sh -c '… | base64 -d'` from a scenario
+    /// shell) never do. An attacker cannot make their payload a descendant of a genuine apt
+    /// transaction, nor forge an ancestor's image path. Bounded by
+    /// [`PACKAGE_MANAGER_ANCESTRY_DEPTH`]; a process the rules never saw exec'd (started
+    /// before the agent, or whose exec the ring buffer dropped) has no recorded lineage and
+    /// ends the walk — the direct-parent check above is what then carries the decision.
+    fn lineage_rooted_in_package_manager(&self, lineage: crate::recon::Lineage) -> bool {
+        let mut ancestor = Some(lineage);
+        for _ in 0..PACKAGE_MANAGER_ANCESTRY_DEPTH {
+            let Some((pid, generation)) = ancestor else {
+                return false;
+            };
+            let image = PidFact::current(&self.pid_image_path, pid, generation);
+            if crate::stateless::image_is_package_manager(image) {
+                return true;
+            }
+            ancestor = crate::recon::ExecLineage::current(self.exec_lineage.peek(&pid), generation);
+        }
+        false
+    }
+
     /// To be called for every `ExecEvent` in the stream, in chronological order.
     /// Updates the state (pid→comm table) after evaluation, so a process cannot match
     /// itself.
@@ -865,6 +934,7 @@ impl RuleState {
         alerts.extend(self.check_lolbin(event));
         alerts.extend(self.memfd.check_memfd_exec(event));
         let lineage = self.record_lineage(event);
+        alerts.extend(self.check_base64_decode(event, lineage));
         alerts.extend(self.check_recon_burst(event, lineage));
         alerts.extend(self.check_security_discovery(event, lineage));
         alerts.extend(self.check_service_stop_burst(event, lineage));

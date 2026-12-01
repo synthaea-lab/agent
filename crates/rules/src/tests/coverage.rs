@@ -174,7 +174,10 @@ fn shadow_copy_deletion_alerts() {
 #[test]
 fn severity_is_assigned_per_rule_not_flat() {
     use schema::detection::Severity;
-    let base64 = crate::evaluate_exec(&exec_event("bash -c echo cGF5bG9hZAo= | base64 -d | sh"));
+    // base64-decode moved to the stateful path (it gates on package-manager lineage), so it
+    // fires from `on_exec`, not `evaluate_exec` — a fresh state has no such ancestry here.
+    let base64 =
+        RuleState::new().on_exec(&exec_event("bash -c echo cGF5bG9hZAo= | base64 -d | sh"));
     assert!(
         base64
             .iter()
@@ -456,6 +459,31 @@ fn unblocking_a_downloaded_evtx_is_not_a_log_deletion() {
 fn ordinary_deletions_stay_silent() {
     assert!(check_log_file_delete(&file_delete("/tmp/build.o")).is_none());
     assert!(evaluate_file_delete(&file_delete("/home/u/notes.txt")).is_empty());
+}
+
+#[test]
+fn deleting_an_apt_housekeeping_log_is_not_indicator_removal() {
+    // apt-get deletes a file in its own /var/log/apt/ subtree on every install
+    // (benign-apt-install corpus) — housekeeping, not clearing the shared forensic record.
+    assert!(check_log_file_delete(&file_delete("/var/log/apt/eipp.log.xz")).is_none());
+    assert!(evaluate_file_delete(&file_delete("/var/log/apt/history.log")).is_empty());
+}
+
+#[test]
+fn clearing_a_shared_system_log_still_alerts_beside_the_apt_exclusion() {
+    // The exclusion is scoped to the application subtree: the shared auth/system logs live
+    // directly under /var/log/ and must still be detected (the exclusion weakens nothing here).
+    for path in [
+        "/var/log/auth.log",
+        "/var/log/syslog",
+        "/var/log/secure",
+        "/var/log/wtmp",
+        "/var/log/btmp",
+        "/var/log/lastlog",
+    ] {
+        let alert = check_log_file_delete(&file_delete(path)).expect(path);
+        assert_eq!(alert.technique, "T1070.002", "{path}");
+    }
 }
 
 // --- T1110 auth-failure burst -----------------------------------------------

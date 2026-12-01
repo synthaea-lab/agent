@@ -11,7 +11,7 @@ The rule for all of it: **every Win32 call is best-effort.** A failure degrades 
 | Field | Source | When it is unknown |
 | --- | --- | --- |
 | `pid` | record header or a payload field, depending on the provider | 0 |
-| `ppid` | `ProcessStart` only; other events pass 0 | 0 |
+| `ppid` | `ProcessStart` only, the record header's creator (see [Parent PID spoofing](#parent-pid-spoofing)); other events pass 0 | 0 |
 | `comm` | basename of the pid store's image path, or a live lookup | event dropped for network events with no resolvable process |
 | `user` | the process token: SID and integrity level ([`read_process_user`](../../../crates/sensors/windows/etw/src/winapi.rs)) | `User::Unknown`. The agent runs as SYSTEM, so it never falls back to its own token. |
 | `process_generation` | the kernel's process sequence number | `None` (consumers read it as "cannot tell") |
@@ -33,6 +33,39 @@ The rule for all of it: **every Win32 call is best-effort.** A failure degrades 
 ### Incarnation stamps
 
 `ProcessStart` v4 and later carries `ProcessSequenceNumber` and `ParentProcessSequenceNumber`, a per-boot unique id for each process. The exec event takes both from the record, so the parent stamp is the one the kernel recorded at that creation, not whatever process holds `ppid` in the store by then. Processes that predate the trace are read with `NtQueryInformationProcess` class 92 ([`read_process_sequence_number`](../../../crates/sensors/windows/etw/src/winapi.rs)). An older record version, an unreadable process or a 0 value leaves the stamp `None`. Unlike Linux, the value survives an agent restart.
+
+## Parent PID spoofing
+
+A `ProcessStart` record carries the parent in two independent places, and they only
+agree for an ordinary process:
+
+- `ParentProcessID`, a payload field copied from the new process's `EPROCESS`. A child
+  created with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` sets this to any process it has a
+  handle to, so it is attacker-controlled (MITRE T1134.004, Parent PID Spoofing: a
+  payload reparented to `explorer.exe` or a signed service breaks lineage detection and
+  inherits that process's token and context).
+- the record **header**, which the kernel stamps with the process that actually issued
+  the creation. The attribute cannot change it.
+
+So the header is the trustworthy parent. [`ParentLineage::resolve`](../../../crates/sensors/windows/etw/src/kernel_process.rs)
+reconciles the two: `meta.ppid` is attributed to the header creator (keeping lineage
+correct), and a `ParentProcessID` that disagrees with it is carried on the exec event as
+[`ExecEvent::spoofed_parent_pid`](../../../crates/schema/src/process.rs). A claim is only
+flagged when both pids are known (non-zero) and differ — a zero on either side is a
+record the sensor could not read, not an evasion.
+
+### Why it is built this way
+
+The detection itself is a stateless rule, not sensor logic:
+[`check_parent_pid_spoof`](../../../crates/rules/src/stateless/privilege_escalation.rs)
+raises T1134.004 whenever the exec event carries a `spoofed_parent_pid`. The sensor's job
+is to surface the mismatch (which only the ETW record header can prove); deciding on it
+belongs in the rules tier with every other technique, fed by the event. An ordinary
+process never has a `spoofed_parent_pid`, so it never fires. Legitimate reparenting flows
+exist (UAC elevation through the AppInfo service spawns the elevated process reparented to
+the requester) and are a known, accepted false-positive surface tracked in
+[#91](https://github.com/synthaea-lab/agent/issues/91) until one is observed and excluded
+on evidence, the same bar the rest of the rules crate holds.
 
 ## Command line
 

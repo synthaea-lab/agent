@@ -21,7 +21,9 @@ pub use defense_evasion::evaluate_raw_volume_open;
 pub(crate) use defense_evasion::{
     check_alternate_data_stream_write, check_masquerading, check_truncated_cmdline,
 };
-pub(crate) use execution::{check_base64_decode, check_encoded_powershell};
+pub(crate) use execution::{
+    check_base64_decode, check_encoded_powershell, image_is_package_manager,
+};
 pub(crate) use impact::check_recovery_inhibit;
 pub(crate) use impair_defenses::{
     check_agent_pin_removed, check_apparmor_profile_removed, check_event_logging_disable_exec,
@@ -38,20 +40,24 @@ pub(crate) use persistence::{
     check_scheduled_task_persistence, check_scheduled_task_update_persistence,
     check_service_install_persistence, check_systemd_service_persistence,
 };
-pub(crate) use privilege_escalation::{check_ld_preload_hijack, check_proc_root_escape};
+pub(crate) use privilege_escalation::{
+    check_ld_preload_hijack, check_parent_pid_spoof, check_proc_root_escape,
+};
 use schema::{ConnectEvent, ExecEvent, FileOpenEvent};
 
 use crate::Alert;
 
-/// Evaluates all stateless rules applicable to an `ExecEvent`. T1620 memfd-exec
-/// (`MemfdState::check_memfd_exec`) is not among them: it now needs
-/// `MemfdCreateEvent` correlation state, see that method's doc (#497).
+/// Evaluates all stateless rules applicable to an `ExecEvent`. Two exec rules are not
+/// among them because they need correlation state and run from
+/// [`crate::RuleState::on_exec`] instead: T1620 memfd-exec
+/// (`MemfdState::check_memfd_exec`, #497) and T1059.004 base64-decode, which gates on the
+/// process's package-manager lineage (`RuleState::check_base64_decode`).
 #[must_use]
 pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
-    check_base64_decode(event)
+    check_encoded_powershell(event)
         .into_iter()
-        .chain(check_encoded_powershell(event))
         .chain(check_masquerading(event))
+        .chain(check_parent_pid_spoof(event))
         .chain(check_recovery_inhibit(event))
         .chain(check_log_clear_exec(event))
         .chain(check_event_logging_disable_exec(event))

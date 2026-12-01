@@ -124,6 +124,60 @@ X" applies only when the process's image is under a trusted system location
 running from `%TEMP%` or `/tmp` does not inherit the exclusion. An unknown image path keeps
 the exclusion, because a sensor limitation is not evidence of masquerade.
 
+### Linux package-management false positives
+
+Installing a package is routine administration, and three of its steps look like attacker
+behaviour to a single-event rule. All three exclusions below are keyed on the **image path**,
+never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update`,
+`benign-apt-install`, debian12, 2026-11-30):
+
+- **`dpkg-preconfigure` reading `/etc/shadow` (T1003.008).** `apt-get` runs `debconf` through
+  `dpkg-preconfigure` on every install; debconf's `Debconf::Config::load` calls `getpwuid($>)`
+  to find the per-user `~/.debconfrc`, and Perl's `getpwuid`, run as root, fills the password
+  field from `/etc/shadow` through `getspnam` (the nsswitch.conf → passwd → shadow sequence seen
+  under `strace`). It is a user-database lookup, not authentication, so it is a *separate* reader
+  set (`PACKAGE_CONFIG_TOOLS` in [`credfiles.rs`](../../crates/rules/src/credfiles.rs)) rather
+  than an entry in the authentication stack (`AUTH_STACK`): lumping a tool that authenticates
+  nobody into "the auth stack" would misname it. The tool is a `#!`-interpreter script, so the
+  kernel records the script path (`/usr/sbin/dpkg-preconfigure`) as the image and `comm` as the
+  spoofable script name; the exclusion therefore keys on the image basename at a trusted system
+  path ([`policy::name_exclusion_applies`](../../crates/policy/src/lib.rs)) **only**, with no
+  `comm` fallback. A renamed interpreter, a copy under `/tmp`, or an unknown image is not
+  excluded and still raises T1003.008 — the `proc-name-spoof` and `openat2-open` scenarios prove
+  it.
+- **`apt-get` deleting `/var/log/apt/eipp.log.xz` (T1070.002).** The log-clear rule flags a
+  delete under `/var/log/`, whose real target is an intruder wiping the shared auth/system logs.
+  A delete inside an application's *own* log subtree (`APPLICATION_LOG_DIRS` in
+  [`indicator_removal.rs`](../../crates/rules/src/stateless/indicator_removal.rs), currently
+  `/var/log/apt/`) is housekeeping. The shared forensic logs (`auth.log`, `syslog`, `secure`,
+  the wtmp/btmp/lastlog family) sit directly under `/var/log/`, never in an application subtree,
+  so clearing them is still detected and an attacker cannot evade by moving a real log there
+  (the `log-clear` scenario still fires).
+- **`base64 -d` under an apt key verification (T1059.004).** APT decodes its signing keys with
+  `base64 -d` on every `apt-get update`/`install` — 36 children per run, in the tree `apt-get →
+  /usr/lib/apt/methods/gpgv → /usr/bin/apt-key → base64 -d` (lab, debian12, 2026-12-01). The
+  base64-decode rule ([`check_base64_decode`](../../crates/rules/src/stateless/execution.rs)) is
+  a pure cmdline-substring heuristic (`base64` + a decode flag), and apt's `base64 -d` is
+  byte-for-byte the attacker's — the only separator is the **process lineage**. So this rule is
+  the one stateless exec rule that runs from [`RuleState::on_exec`](../../crates/rules/src/state.rs)
+  rather than `evaluate_exec`: it keeps the alert only when the process's lineage is *not* an apt
+  one. Lineage is read by **image** at a trusted system path (`apt`/`apt-get`/`dpkg`, the
+  `apt-key` helper, or a back end under `/usr/lib/apt/methods/` —
+  [`image_is_package_manager`](../../crates/rules/src/stateless/execution.rs), gated by
+  [`policy::name_exclusion_applies`](../../crates/policy/src/lib.rs)), from two sources: the
+  **direct parent's live image** (`ExecEvent::parent_image_path`, the sensor's `/proc/<ppid>/exe`
+  read, which is what identifies `apt-key` — under the burst its 36 exec events are all dropped
+  by the ring buffer, so the recorded lineage never sees them), and the **recorded ancestry
+  walk** (one-shot `sh -c` wrappers collapsed) for a deeper ancestor whose exec did survive (a
+  `dpkg → <maintainer-script shell> → base64` install path). Keying on the image, not `comm`,
+  makes it anti-spoof: a `prctl(PR_SET_NAME, "dpkg")`, a renamed copy under `/tmp`, or an unknown
+  parent image does not grant the suppression, and an attacker cannot forge their parent's
+  `/proc/<pid>/exe` nor make their stager a child of a genuine apt helper. The `encoded-stager`
+  and `argv` scenarios (a `base64 … | sh` and an `sh -c '… | base64 -d'` from a scenario shell)
+  keep firing T1059.004, because their parent is a shell, never an apt process. The
+  complementary, non-deterministic signal stays the ML model's (`threat-model.md`); demoting this
+  heuristic to belief-evidence is the roadmap's longer-term path.
+
 ### Incarnation-aware facts
 
 The process-fact tables store [`PidFact`](../../crates/rules/src/state.rs) values: the fact and

@@ -402,6 +402,26 @@ mod tests {
         assert_eq!(open(0x0020_0000 | 0o2_000_000), 0x0020_0000 | 0o2_000_000);
     }
 
+    /// #349: an `openat2` whose `open_how` could not be read is still reported, with the probe's
+    /// `FILE_OPEN_FLAGS_UNREAD` marker. The marker is outside the open-flag mask, so userspace
+    /// reports `flags = 0` (unknown) and the event survives — never dropped.
+    #[test]
+    fn an_openat2_with_unread_flags_is_reported_with_zero_flags() {
+        let mut path = [0u8; wire::MAX_PATH_LEN];
+        path[..11].copy_from_slice(b"/etc/shadow");
+        let event = wire::FileOpenEvent {
+            meta: wire_meta(b"reader"),
+            path,
+            path_len: 11,
+            flags: wire::FILE_OPEN_FLAGS_UNREAD,
+        };
+        let Event::FileOpen(e) = file_open(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "/etc/shadow");
+        assert_eq!(e.flags, 0);
+    }
+
     #[test]
     fn hostile_comm_is_lossy_not_fatal() {
         let event = wire::FileOpenEvent {

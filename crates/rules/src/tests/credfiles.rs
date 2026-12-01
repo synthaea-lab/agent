@@ -184,6 +184,40 @@ fn a_process_with_no_known_image_is_excluded_by_name_only() {
 }
 
 #[test]
+fn a_package_configuration_tool_reading_etc_shadow_does_not_alert() {
+    // dpkg-preconfigure (debconf) reads /etc/shadow incidentally via getpwuid on every apt
+    // install (benign-apt-install corpus). Its exec-time image is the script path at a trusted
+    // system location, so the read is excluded — the benign false positive silenced.
+    let mut state = state_with(&[(200, 1, "dpkg-preconfigur", "/usr/sbin/dpkg-preconfigure")]);
+    assert!(read(&mut state, 200, "dpkg-preconfigur", "/etc/shadow").is_empty());
+}
+
+#[test]
+fn the_package_configuration_exclusion_is_image_keyed_not_comm_keyed() {
+    // The exclusion must open no comm-spoof hole: only the real tool at a trusted system image
+    // path is excluded, never a process that merely calls itself dpkg-preconfigure.
+    let mut spoofed = state_with(&[(200, 1, "dpkg-preconfigur", "/usr/bin/python3")]);
+    assert_eq!(
+        techniques(&read(&mut spoofed, 200, "dpkg-preconfigur", "/etc/shadow")),
+        ["T1003.008"],
+        "a renamed interpreter is not the package tool"
+    );
+    let mut copied = state_with(&[(201, 1, "dpkg-preconfigur", "/tmp/dpkg-preconfigure")]);
+    assert_eq!(
+        techniques(&read(&mut copied, 201, "dpkg-preconfigur", "/etc/shadow")),
+        ["T1003.008"],
+        "a copy outside the system directories is not trusted"
+    );
+    // Unlike AUTH_STACK, no comm fallback: with no known image the exclusion does not apply.
+    let mut no_image = RuleState::new();
+    assert_eq!(
+        techniques(&read(&mut no_image, 202, "dpkg-preconfigur", "/etc/shadow")),
+        ["T1003.008"],
+        "comm is never trusted for the package-config exclusion"
+    );
+}
+
+#[test]
 fn a_write_only_open_of_etc_shadow_is_not_a_read() {
     let mut state = state_with(&[(200, 1, "vim", "/usr/bin/vim")]);
     assert!(open(&mut state, 200, 1, "vim", "/etc/shadow", O_WRONLY, 0).is_empty());

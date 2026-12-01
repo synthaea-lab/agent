@@ -59,13 +59,62 @@ pub(crate) fn loaded_image(field: Option<String>) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcessStart {
     pub(crate) pid: u32,
+    /// The true parent: the record header's creator, not the attacker-controlled
+    /// `ParentProcessID` field (see [`ParentLineage`]).
     pub(crate) ppid: u32,
+    /// The claimed parent pid when it is a proven spoof of [`Self::ppid`]
+    /// (T1134.004); see [`ParentLineage`].
+    pub(crate) spoofed_parent_pid: Option<u32>,
     pub(crate) image_path: String,
     pub(crate) timestamp_ns: u64,
     /// #725: `ProcessStart` v4+ carries both incarnation stamps; an older version leaves
     /// them unset rather than guessed.
     pub(crate) generation: Option<u64>,
     pub(crate) parent_generation: Option<u64>,
+}
+
+/// The parent lineage of a `ProcessStart`, once the attacker-controlled
+/// `ParentProcessID` payload field is reconciled with the creator the kernel
+/// names in the record header.
+///
+/// A child created with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` carries any pid it
+/// likes in `ParentProcessID` (MITRE T1134.004, Parent PID Spoofing), but the
+/// record header still names the process that actually issued the creation. So
+/// the header is the trustworthy parent for lineage, and a `ParentProcessID` that
+/// disagrees with it is the spoof signal itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParentLineage {
+    /// The parent to attribute the child to: the header creator when known.
+    pub(crate) parent_pid: u32,
+    /// The pid the child claimed as its parent, when that claim is a proven spoof
+    /// of [`Self::parent_pid`]; `None` in the ordinary, non-spoofed case.
+    pub(crate) spoofed_parent_pid: Option<u32>,
+}
+
+impl ParentLineage {
+    /// Reconciles the claimed `ParentProcessID` with the record header's creator.
+    ///
+    /// The header creator is the true parent whenever the header carries one. A
+    /// claim is called out as a spoof only when both pids are known (non-zero) and
+    /// differ: a zero on either side is a record the sensor could not read, not an
+    /// evasion, and must not be attributed to an attacker. A header without a
+    /// creator (`header_creator_pid == 0`) leaves the claimed field as the only
+    /// lineage available, trusted as before rather than guessed.
+    pub(crate) fn resolve(claimed_parent_pid: u32, header_creator_pid: u32) -> Self {
+        if header_creator_pid == 0 {
+            return Self {
+                parent_pid: claimed_parent_pid,
+                spoofed_parent_pid: None,
+            };
+        }
+        let spoofed_parent_pid = (claimed_parent_pid != 0
+            && claimed_parent_pid != header_creator_pid)
+            .then_some(claimed_parent_pid);
+        Self {
+            parent_pid: header_creator_pid,
+            spoofed_parent_pid,
+        }
+    }
 }
 
 /// What the sensor learns about a started process outside its record.
@@ -165,6 +214,7 @@ impl ProcessStart {
             env_security: Vec::new(), // no exec-environment capture on Windows yet (#363 is Linux-only)
             parent_comm: parent_image_path.as_deref().map(basename),
             parent_image_path,
+            spoofed_parent_pid: self.spoofed_parent_pid,
             sha256: None, // filled by the agent's enrichment stage
             signature: None,
             original_file_name: None, // filled by the agent's enrichment stage (#983)
@@ -246,6 +296,7 @@ mod tests {
         ProcessStart {
             pid: 4242,
             ppid: 100,
+            spoofed_parent_pid: None,
             image_path: image_path.to_owned(),
             timestamp_ns: 7,
             generation: None,
@@ -291,6 +342,50 @@ mod tests {
         let event = start(r"C:\a.exe").exec_event(context(meta(Some(1), Some(2))));
         assert_eq!(event.meta.process_generation, Some(1));
         assert_eq!(event.meta.parent_process_generation, Some(2));
+    }
+
+    #[test]
+    fn a_claimed_parent_matching_the_creator_is_not_a_spoof() {
+        let lineage = ParentLineage::resolve(100, 100);
+        assert_eq!(lineage.parent_pid, 100);
+        assert_eq!(lineage.spoofed_parent_pid, None);
+    }
+
+    #[test]
+    fn a_claimed_parent_differing_from_the_creator_is_a_spoof_attributed_to_the_creator() {
+        // T1134.004: the child names pid 100 as its parent, the kernel header names
+        // 5000 as the real creator. The creator wins for lineage, the claim is flagged.
+        let lineage = ParentLineage::resolve(100, 5000);
+        assert_eq!(lineage.parent_pid, 5000);
+        assert_eq!(lineage.spoofed_parent_pid, Some(100));
+    }
+
+    #[test]
+    fn a_header_without_a_creator_trusts_the_claimed_parent_without_crying_spoof() {
+        let lineage = ParentLineage::resolve(100, 0);
+        assert_eq!(lineage.parent_pid, 100);
+        assert_eq!(lineage.spoofed_parent_pid, None);
+    }
+
+    #[test]
+    fn an_unreadable_claimed_parent_is_not_a_spoof() {
+        let lineage = ParentLineage::resolve(0, 5000);
+        assert_eq!(lineage.parent_pid, 5000);
+        assert_eq!(lineage.spoofed_parent_pid, None);
+    }
+
+    #[test]
+    fn the_exec_event_carries_the_spoofed_parent() {
+        let mut process = start(r"C:\a.exe");
+        process.spoofed_parent_pid = Some(100);
+        let event = process.exec_event(context(meta(None, None)));
+        assert_eq!(event.spoofed_parent_pid, Some(100));
+    }
+
+    #[test]
+    fn the_exec_event_of_an_ordinary_process_claims_no_spoof() {
+        let event = start(r"C:\a.exe").exec_event(context(meta(None, None)));
+        assert_eq!(event.spoofed_parent_pid, None);
     }
 
     #[test]
