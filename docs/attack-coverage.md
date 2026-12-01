@@ -58,7 +58,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1027 | 3 | `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
 | T1036 | 3 | `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml` |
 | T1036.005 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
-| T1055 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/lsass.rs`, `rules:crates/rules/src/stateless/defense_evasion.rs` |
+| T1055 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/lsass.rs`, `rules:crates/rules/src/remote_thread.rs`, `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1070.001 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/windows/eventlog_cleared.yml` |
 | T1070.002 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/linux/syslog_cleared.yml` |
 | T1070.003 | 3 | `sigma:rules/sigma/linux/history_file_deleted.yml` |
@@ -70,7 +70,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1218.010 | 3 | `sigma:rules/sigma/windows/regsvr32_remote_share.yml` |
 | T1218.011 | 3 | `sigma:rules/sigma/windows/lolbas_rundll32.yml` |
 | T1553.005 | 3 | `rules:crates/rules/src/download_state.rs` |
-| T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/linux/kaspersky_stopped.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
+| T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_rules_deleted.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/linux/kaspersky_stopped.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
 | T1562.004 | 3 | `sigma:rules/sigma/linux/firewall_flush.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/linux/ufw_disabled.yml`, `sigma:rules/sigma/windows/firewall_allprofiles_disabled.yml` |
 | T1562.010 | 3 | `sigma:rules/sigma/windows/powershell_v2_downgrade.yml` |
 | T1574.006 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |

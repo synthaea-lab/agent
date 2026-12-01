@@ -100,8 +100,13 @@ pub struct MemfdCreateEvent {
 /// clients look the same (#715 measured about 1 to 2 per second on an idle host).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteThreadEvent {
-    /// The acting process; see [`EventMeta`].
+    /// The acting process (the thread's creator); see [`EventMeta`].
     pub meta: EventMeta,
+    /// The creator's full image path, when the sensor could resolve it: what an
+    /// expected-creator exclusion decides on, since `meta.comm` is only its file name, which a
+    /// renamed tool chooses. `None` when unresolved; never a bare name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_image_path: Option<String>,
     /// The process that owns the new thread.
     pub target_pid: u32,
     /// The owning process's image, as the sensor's pid store knew it; `None` when it did not.

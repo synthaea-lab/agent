@@ -32,6 +32,7 @@ use crate::{
     privesc::IdentityRequests,
     proc_mem_state::ProcMemState,
     ptrace_state::PtraceState,
+    remote_thread::{self, REMOTE_THREAD_ALERT_WINDOW_NS},
     signature_gate::SignatureGatedAlert,
     sliding::{SlidingCounter, SlidingDistinct},
     staging::StagingState,
@@ -174,6 +175,9 @@ pub struct RuleState {
     /// (creator pid, process generation) → the last alert, for LSASS-REMOTE-THREAD (T1055,
     /// <https://github.com/synthaea-lab/agent/issues/45>): one alert per injector per window. LRU-bounded like every other counter.
     lsass_threads: BoundedMap<(u32, Option<u64>), SlidingCounter>,
+    /// (creator pid, process generation, owner pid) → the last alert, for REMOTE-THREAD (T1055):
+    /// one alert per creator and owner per window. LRU-bounded like every other counter.
+    remote_threads: BoundedMap<(u32, Option<u64>, u32), SlidingCounter>,
     /// Distinct LDAP searches per process for the enumeration-sweep rule
     /// (T1087.002, #364).
     ldap_burst: crate::ldap::LdapBurst,
@@ -243,6 +247,7 @@ impl RuleState {
             credential_reads: CredentialReads::new(),
             lsass_access: BoundedMap::new(COUNTER_CAP),
             lsass_threads: BoundedMap::new(COUNTER_CAP),
+            remote_threads: BoundedMap::new(COUNTER_CAP),
             task_registrations: TaskRegistrations::new(),
             own_pid: None,
             ld_trust_extra: Vec::new(),
@@ -1256,21 +1261,31 @@ impl RuleState {
     }
 
     /// To be called for every `RemoteThreadEvent` in the stream (Windows, <https://github.com/synthaea-lab/agent/issues/41>):
-    /// LSASS-REMOTE-THREAD (T1055, <https://github.com/synthaea-lab/agent/issues/45>), see [`crate::lsass`]. Other remote threads stay
-    /// telemetry until calibrated. One alert per (creator pid, process generation) per
-    /// [`LSASS_THREAD_ALERT_WINDOW_NS`].
+    /// LSASS-REMOTE-THREAD (T1055, High, <https://github.com/synthaea-lab/agent/issues/45>, see [`crate::lsass`]) for a
+    /// thread into LSASS, one per (creator pid, process generation) per
+    /// [`LSASS_THREAD_ALERT_WINDOW_NS`]; REMOTE-THREAD (T1055, Medium, see
+    /// [`crate::remote_thread`]) for any other, one per (creator pid, process generation, owner
+    /// pid) per [`REMOTE_THREAD_ALERT_WINDOW_NS`].
     pub fn on_remote_thread(&mut self, event: &schema::RemoteThreadEvent) -> Vec<Alert> {
-        let Some(alert) = lsass::lsass_remote_thread_alert(event) else {
+        let at = event.meta.timestamp_ns;
+        let creator = (event.meta.pid, event.meta.process_generation);
+        if let Some(alert) = lsass::lsass_remote_thread_alert(event) {
+            let counter = self
+                .lsass_threads
+                .get_or_insert_with(creator, SlidingCounter::default);
+            return alert_once(counter, at, LSASS_THREAD_ALERT_WINDOW_NS, alert);
+        }
+        let creator_image = PidFact::current(&self.pid_image_path, creator.0, creator.1)
+            .filter(|path| !path.is_empty())
+            .or(event.creator_image_path.as_deref());
+        let Some(alert) = remote_thread::remote_thread_alert(event, creator_image) else {
             return Vec::new();
         };
-        let counter = self.lsass_threads.get_or_insert_with(
-            (event.meta.pid, event.meta.process_generation),
+        let counter = self.remote_threads.get_or_insert_with(
+            (creator.0, creator.1, event.target_pid),
             SlidingCounter::default,
         );
-        if !counter.try_alert(event.meta.timestamp_ns, LSASS_THREAD_ALERT_WINDOW_NS) {
-            return Vec::new();
-        }
-        vec![alert]
+        alert_once(counter, at, REMOTE_THREAD_ALERT_WINDOW_NS, alert)
     }
 
     /// To be called for every `UnitStopEvent` (the journal's report of a security unit stopping,
@@ -1399,4 +1414,18 @@ fn is_trusted_browser(path: Option<&str>) -> bool {
         .iter()
         .any(|&browser| leaf.eq_ignore_ascii_case(browser))
         && is_known_trusted(Some(path))
+}
+
+/// `alert`, unless `counter` already alerted within `window_ns` of `at_ns`.
+fn alert_once(
+    counter: &mut SlidingCounter,
+    at_ns: u64,
+    window_ns: u64,
+    alert: Alert,
+) -> Vec<Alert> {
+    if counter.try_alert(at_ns, window_ns) {
+        vec![alert]
+    } else {
+        Vec::new()
+    }
 }

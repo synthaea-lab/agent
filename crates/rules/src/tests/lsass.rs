@@ -523,21 +523,3 @@ fn one_lsass_thread_alert_per_injector_per_window() {
         "a new window alerts again"
     );
 }
-
-#[test]
-fn a_thread_started_in_another_process_or_an_unknown_one_is_telemetry_only() {
-    let mut state = RuleState::new();
-    for target in [
-        Some(r"C:\Windows\System32\notepad.exe".to_string()),
-        Some(r"C:\Users\Public\lsass.exe".to_string()),
-        Some(r"C:\Windows\System32\spool\drivers\color\System32\lsass.exe".to_string()),
-        None,
-    ] {
-        let event = RemoteThreadEvent {
-            target_pid: 5000,
-            target_image_path: target.clone(),
-            ..schema::fixtures::remote_thread()
-        };
-        assert!(state.on_remote_thread(&event).is_empty(), "{target:?}");
-    }
-}

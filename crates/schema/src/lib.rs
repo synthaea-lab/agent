@@ -379,7 +379,11 @@ pub mod time;
 /// sensor cannot name in full (opened relative to a root handle that predates its session,
 /// about 80% of a live host's writes) is emitted with the part of the name it knows instead
 /// of being dropped. First claimed 69; agent#323 merged first and took it, so this takes 70.
-pub const SCHEMA_VERSION: u32 = 70;
+///
+/// Bumped 70 → 71 for [`RemoteThreadEvent::creator_image_path`]: the creator's full image, so
+/// the REMOTE-THREAD rule can tell the Win32 subsystem's console control threads (`csrss.exe`
+/// at its system path, started before the agent) from a creator that only took its name.
+pub const SCHEMA_VERSION: u32 = 71;
 
 mod auth;
 mod event;
