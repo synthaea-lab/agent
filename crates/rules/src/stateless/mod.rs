@@ -17,10 +17,10 @@ mod privilege_escalation;
 pub(crate) use command_and_control::{check_doh_dot_connection, check_service_unusual_outbound};
 pub(crate) use credential_access::check_kerberos_from_non_lsass;
 pub use credential_access::evaluate_kerberos_delegation_failure;
-pub use defense_evasion::evaluate_raw_volume_open;
 pub(crate) use defense_evasion::{
     check_alternate_data_stream_write, check_masquerading, check_truncated_cmdline,
 };
+pub use defense_evasion::{evaluate_process_vm_write, evaluate_raw_volume_open};
 pub(crate) use execution::{
     check_base64_decode, check_encoded_powershell, image_is_package_manager,
 };

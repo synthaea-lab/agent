@@ -58,7 +58,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1027 | 3 | `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
 | T1036 | 3 | `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml` |
 | T1036.005 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
-| T1055 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/lsass.rs` |
+| T1055 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/lsass.rs`, `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1070.001 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs` |
 | T1070.002 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs` |
 | T1070.006 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs` |

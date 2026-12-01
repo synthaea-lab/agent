@@ -914,6 +914,9 @@ impl EventSink for DetectionSink {
             Event::Ptrace(e) => {
                 self.rule_alerts(&event, |state| state.on_ptrace(e));
             }
+            Event::ProcessVmWrite(e) => {
+                self.record_rule_alerts(&event, rules::evaluate_process_vm_write(e));
+            }
             Event::RemoteThread(e) => {
                 self.rule_alerts(&event, |state| state.on_remote_thread(e));
             }
