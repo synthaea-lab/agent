@@ -93,6 +93,16 @@ pub(crate) fn check_ld_preload_hijack(event: &ExecEvent, extra_trust: &[String])
 /// is the mismatch itself — not a heuristic — and fires for no ordinary process,
 /// whose claimed parent is its creator.
 ///
+/// Legitimate reparenting flows produce the same mismatch — Windows and Defender
+/// reparent `MpSigStub.exe` on a platform update, and UAC elevation reparents the
+/// elevated process to the requester — so the raw mismatch is wrapped by
+/// [`RuleState::check_parent_pid_spoof`](crate::RuleState) and suppressed when the
+/// **true creator's** image is a known reparenting Windows service at a trusted
+/// system path ([`is_legitimate_reparenting_service`]). That is why this runs from
+/// [`crate::RuleState::on_exec`] and not from
+/// [`evaluate_exec`](super::evaluate_exec): the true creator's image is read from
+/// the process-fact tables, never from the spoofable claim.
+///
 /// Windows only: `spoofed_parent_pid` is always `None` on platforms whose sensors
 /// cannot observe the creator (Linux/macOS).
 #[must_use]
@@ -109,11 +119,58 @@ pub(crate) fn check_parent_pid_spoof(event: &ExecEvent) -> Option<Alert> {
     })
 }
 
+/// Windows services that legitimately reparent a process they create, producing the
+/// same claimed-vs-creator mismatch an attacker's spoof does. Matched against the
+/// **basename of the true creator's image** at a trusted system path (see
+/// [`is_legitimate_reparenting_service`]):
+/// - `msmpeng.exe` — the Defender antimalware engine. A Windows/Defender platform
+///   update has it reparent `MpSigStub.exe` (and other platform binaries) under a new
+///   version directory.
+/// - `svchost.exe` — hosts the `AppInfo` service, which creates a UAC-elevated process
+///   with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` set to the requester, so the elevated
+///   app shows up as a child of the app that asked for elevation.
+/// - `consent.exe` — the UAC consent UI `AppInfo` runs; included for the flows where the
+///   creator the header names is the consent process rather than its `svchost` host.
+///
+/// Observed true-creator images are recorded in
+/// `docs/sensors/windows/etw-enrichment.md`.
+const REPARENTING_SERVICE_IMAGES: &[&str] = &["msmpeng.exe", "svchost.exe", "consent.exe"];
+
+/// The last path component of a Windows or Unix image path, lowercased for the
+/// case-insensitive compare NTFS names demand.
+fn image_basename(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase()
+}
+
+/// Whether the **true creator's** image (the kernel-recorded creator, never the
+/// spoofable claim) is one of the [`REPARENTING_SERVICE_IMAGES`] running from a
+/// trusted system path — the shape of a legitimate reparent, not an evasion.
+///
+/// Anti-spoof, and deliberately stricter than [`policy::name_exclusion_applies`]: an
+/// unknown or empty creator image is **not** excluded, because here trust suppresses a
+/// detection, so the absence of evidence must not buy it (the posture of
+/// `is_known_trusted`). A known image must both sit at a trusted system path *and* have
+/// a reparenting service as its basename — so a `MsMpEng.exe` copied into a user
+/// directory, or any untrusted creator, still raises T1134.004. An attacker cannot
+/// forge the kernel's creator, nor write their payload into the Defender platform tree
+/// or `System32`, so no reachable spoof matches.
+#[must_use]
+pub(crate) fn is_legitimate_reparenting_service(true_creator_image: Option<&str>) -> bool {
+    let Some(path) = true_creator_image.filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    policy::name_exclusion_applies(Some(path))
+        && REPARENTING_SERVICE_IMAGES.contains(&image_basename(path).as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use schema::ExecEvent;
 
-    use super::check_parent_pid_spoof;
+    use super::{check_parent_pid_spoof, is_legitimate_reparenting_service};
 
     fn exec_with_spoofed_parent(spoofed_parent_pid: Option<u32>) -> ExecEvent {
         ExecEvent {
@@ -143,5 +200,53 @@ mod tests {
     #[test]
     fn an_ordinary_process_whose_parent_is_its_creator_is_silent() {
         assert!(check_parent_pid_spoof(&exec_with_spoofed_parent(None)).is_none());
+    }
+
+    #[test]
+    fn defender_platform_engine_is_a_legitimate_reparenting_creator() {
+        assert!(is_legitimate_reparenting_service(Some(
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0\MsMpEng.exe"
+        )));
+    }
+
+    #[test]
+    fn the_appinfo_service_host_in_system32_is_a_legitimate_reparenting_creator() {
+        assert!(is_legitimate_reparenting_service(Some(
+            r"C:\Windows\System32\svchost.exe"
+        )));
+        assert!(is_legitimate_reparenting_service(Some(
+            r"C:\Windows\System32\consent.exe"
+        )));
+    }
+
+    #[test]
+    fn a_reparenting_service_name_outside_a_trusted_path_is_not_excluded() {
+        // A renamed MsMpEng.exe in a user directory is the masquerade the path gate closes.
+        assert!(!is_legitimate_reparenting_service(Some(
+            r"C:\Users\bob\Downloads\MsMpEng.exe"
+        )));
+    }
+
+    #[test]
+    fn an_untrusted_true_creator_is_not_excluded() {
+        assert!(!is_legitimate_reparenting_service(Some(
+            r"C:\Users\bob\AppData\Local\Temp\payload.exe"
+        )));
+    }
+
+    #[test]
+    fn an_unknown_true_creator_is_not_excluded() {
+        // Unlike `policy::name_exclusion_applies`, absence of an image does not buy trust
+        // here: trust suppresses the alert, so an unknown creator still fires.
+        assert!(!is_legitimate_reparenting_service(None));
+        assert!(!is_legitimate_reparenting_service(Some("")));
+    }
+
+    #[test]
+    fn an_ordinary_trusted_binary_that_is_not_a_reparenting_service_is_not_excluded() {
+        // A trusted-path creator still has to be one of the reparenting services.
+        assert!(!is_legitimate_reparenting_service(Some(
+            r"C:\Windows\System32\cmd.exe"
+        )));
     }
 }
