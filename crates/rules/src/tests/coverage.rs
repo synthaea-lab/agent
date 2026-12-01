@@ -458,6 +458,31 @@ fn ordinary_deletions_stay_silent() {
     assert!(evaluate_file_delete(&file_delete("/home/u/notes.txt")).is_empty());
 }
 
+#[test]
+fn deleting_an_apt_housekeeping_log_is_not_indicator_removal() {
+    // apt-get deletes a file in its own /var/log/apt/ subtree on every install
+    // (benign-apt-install corpus) — housekeeping, not clearing the shared forensic record.
+    assert!(check_log_file_delete(&file_delete("/var/log/apt/eipp.log.xz")).is_none());
+    assert!(evaluate_file_delete(&file_delete("/var/log/apt/history.log")).is_empty());
+}
+
+#[test]
+fn clearing_a_shared_system_log_still_alerts_beside_the_apt_exclusion() {
+    // The exclusion is scoped to the application subtree: the shared auth/system logs live
+    // directly under /var/log/ and must still be detected (the exclusion weakens nothing here).
+    for path in [
+        "/var/log/auth.log",
+        "/var/log/syslog",
+        "/var/log/secure",
+        "/var/log/wtmp",
+        "/var/log/btmp",
+        "/var/log/lastlog",
+    ] {
+        let alert = check_log_file_delete(&file_delete(path)).expect(path);
+        assert_eq!(alert.technique, "T1070.002", "{path}");
+    }
+}
+
 // --- T1110 auth-failure burst -----------------------------------------------
 
 fn auth_failure(target: &str, source: Option<&str>, ts: u64) -> AuthEvent {

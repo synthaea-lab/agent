@@ -42,6 +42,16 @@ pub(crate) fn check_log_clear_exec(event: &ExecEvent) -> Option<Alert> {
 /// [`check_persistence_write`](super::check_persistence_write)'s patterns.
 const UNIX_LOG_DIRS: &[&str] = &["/var/log/", "/private/var/log/", "/log/journal/"];
 
+/// Application-owned log subdirectories under the Unix log roots: a file a package manager or
+/// service keeps and rotates inside its *own* subtree is housekeeping, not the shared forensic
+/// record an intruder clears. `apt-get` deletes `/var/log/apt/eipp.log.xz` on every install
+/// (benign-apt-install corpus, debian12, 2026-11-30). Path-keyed, so it cannot be spoofed: the
+/// shared auth/system logs (`auth.log`, `syslog`, `secure`, the wtmp/btmp/lastlog family) live
+/// directly under `/var/log/`, never in one of these subtrees, so clearing them is still
+/// detected and an attacker cannot evade by moving a real log here. Grows as the corpus finds
+/// more; see `docs/detection/rules.md`.
+const APPLICATION_LOG_DIRS: &[&str] = &["/var/log/apt/"];
+
 /// A Windows event log, matched on its extension at the very end of the path
 /// (any case): `Security.evtx:Zone.Identifier` is a stream of the file, and
 /// its deletion is `Unblock-File` on a downloaded `.evtx`, not a log deleted.
@@ -49,6 +59,9 @@ const WINDOWS_EVENT_LOG_EXTENSION: &str = ".evtx";
 
 /// The technique and the matched pattern when `path` is a log file.
 fn log_file_technique(path: &str) -> Option<(&'static str, &'static str)> {
+    if APPLICATION_LOG_DIRS.iter().any(|dir| path.contains(dir)) {
+        return None;
+    }
     if let Some(dir) = UNIX_LOG_DIRS.iter().find(|dir| path.contains(**dir)) {
         return Some((CLEAR_UNIX_SYSTEM_LOGS, dir));
     }

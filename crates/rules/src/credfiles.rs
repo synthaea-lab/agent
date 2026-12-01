@@ -352,6 +352,36 @@ pub(crate) fn is_auth_stack(comm: &str, image: Option<&str>) -> bool {
     }
 }
 
+/// Package-configuration tools that open the shadow files incidentally, not to authenticate.
+/// `dpkg-preconfigure` runs `debconf` on every `apt-get install`; debconf's
+/// `Debconf::Config::load` calls `getpwuid($>)` to locate the per-user `~/.debconfrc`
+/// (`/usr/share/perl5/Debconf/Config.pm`), and Perl's `getpwuid`, run as root, fills the
+/// password field from `/etc/shadow` through `getspnam` — the nsswitch.conf → passwd → shadow
+/// sequence seen on every install (benign-apt-install corpus, debian12, 2026-11-30). Kept apart
+/// from [`AUTH_STACK`] because these tools authenticate nobody; the decision is in
+/// `docs/detection/rules.md`.
+///
+/// Matched **only** against the basename of the exec-time image at a trusted system path, never
+/// against `comm`: these are `#!`-interpreter scripts, so the kernel records the script path as
+/// the image (`bprm->filename`) while `comm` is the spoofable script name. A copy under `/tmp`,
+/// or a `prctl(PR_SET_NAME, "dpkg-preconfigure")` on an attacker binary, does not match — and,
+/// unlike [`AUTH_STACK`], an unknown image is not excluded here, because `comm` is never trusted.
+const PACKAGE_CONFIG_TOOLS: &[&str] = &["dpkg-preconfigure"];
+
+/// Whether the shadow reader is a package-configuration tool reading the file incidentally
+/// (see [`PACKAGE_CONFIG_TOOLS`]). Image-keyed only: a known image must sit at a trusted system
+/// path ([`policy::name_exclusion_applies`]) and have one of the tools as its basename; an
+/// unknown image is not excluded, so a renamed process cannot take the exclusion by its `comm`.
+fn reads_shadow_for_package_config(image: Option<&str>) -> bool {
+    match image {
+        Some(path) if !path.is_empty() => {
+            policy::name_exclusion_applies(Some(path))
+                && PACKAGE_CONFIG_TOOLS.contains(&basename(path))
+        }
+        _ => false,
+    }
+}
+
 /// Whether an image path the sensor reported lies outside the system directories, where only
 /// a privileged installer writes: a home directory, `/tmp`, `/var/tmp`, `/dev/shm`. An unknown
 /// path is not "outside": the absence of evidence is not evidence.
@@ -382,7 +412,8 @@ impl CredentialReads {
     /// the file) is not one. Who may read differs by file, because who legitimately does
     /// differs:
     /// - The **shadow files** have a short, fixed list of readers (the authentication stack,
-    ///   `AUTH_STACK`); anything else that opens them alerts. Medium, not High:
+    ///   `AUTH_STACK`, and the package-configuration tools of `PACKAGE_CONFIG_TOOLS` that read
+    ///   them incidentally); anything else that opens them alerts. Medium, not High:
     ///   an administrator's `cat`, a backup or integrity tool (`tar`, `rsync`, `rpm -V`,
     ///   AIDE) and a PAM service the list lacks look the same, and none is excluded here
     ///   because each is also what an attacker runs.
@@ -413,7 +444,11 @@ impl CredentialReads {
         let image = reader_image(pid_image_path, &event.meta);
         let comm = event.meta.comm.as_str();
         let why = match kind {
-            CredFile::Shadow if is_auth_stack(comm, image) => return None,
+            CredFile::Shadow
+                if is_auth_stack(comm, image) || reads_shadow_for_package_config(image) =>
+            {
+                return None;
+            }
             CredFile::Shadow => "outside the authentication stack",
             CredFile::PrivateKey
             | CredFile::HomeCredentials
