@@ -19,7 +19,7 @@ const SUPPORTED_FIELDS: &[&str] = &[
 /// [`SUPPORTED_FIELDS`] as the error message spells them.
 const SUPPORTED_FIELD_NAMES: &str =
     "Image, CommandLine, ParentImage, OriginalFileName, Company, Description, Product";
-const SUPPORTED_MODIFIERS: &[&str] = &["contains", "startswith", "endswith"];
+const SUPPORTED_MODIFIERS: &[&str] = &["contains", "startswith", "endswith", "re"];
 
 /// `OriginalFileName`, `Company`, `Description` and `Product` are PE version-resource
 /// metadata (issues #983, #719): a Windows/PE concept with no Mach-O or ELF equivalent.
@@ -147,6 +147,11 @@ fn validate_with(
             }
             other => other,
         })?;
+    }
+    // Compiled here, once, so that a pattern outside the `regex` crate's syntax refuses the rule
+    // at load instead of making it match nothing.
+    if let Err(what) = rule.regexes() {
+        return Err(unsupported(path, what.clone()));
     }
     validate_metadata(rule, path, platform.is_some())
 }
@@ -381,7 +386,7 @@ fn validate_modifiers<'a>(
                 return Err(unsupported(
                     path,
                     format!(
-                        "modifier `{modifier}` (supported: contains, startswith, endswith, all)"
+                        "modifier `{modifier}` (supported: contains, startswith, endswith, re, all)"
                     ),
                 ));
             }
@@ -389,7 +394,7 @@ fn validate_modifiers<'a>(
                 return Err(unsupported(
                     path,
                     format!(
-                        "multiple matching modifiers in `{spec}`; only one of contains, startswith, endswith is supported"
+                        "multiple matching modifiers in `{spec}`; only one of contains, startswith, endswith, re is supported"
                     ),
                 ));
             }

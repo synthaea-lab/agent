@@ -2,8 +2,9 @@
 //! passed [`crate::validate`] — the defensive `false` arms exist only for direct
 //! evaluation of hand-constructed rules in tests.
 
-use std::cell::OnceCell;
+use std::{cell::OnceCell, collections::HashMap};
 
+use regex::Regex;
 use schema::{ExecEvent, detection::Severity};
 
 use crate::{
@@ -11,13 +12,20 @@ use crate::{
     validate::technique_id,
 };
 
+/// A rule's compiled `re` values, keyed by the value as written in the rule.
+pub(crate) type Regexes = HashMap<String, Regex>;
+
+/// Upper bound on one compiled `re` value. The `regex` crate's default is 10 MiB per pattern;
+/// a rule set of a few hundred rules must not be able to reach that per value.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
 /// Evaluates a validated rule against an `ExecEvent`: its condition over its blocks. A rule
 /// whose condition is outside the grammar (never validated) matches nothing.
 pub(crate) fn eval_rule_exec(rule: &SigmaRule, event: &ExecEvent) -> Option<SigmaAlert> {
-    let Ok(compiled) = rule.compiled() else {
+    let (Ok(compiled), Ok(regexes)) = (rule.compiled(), rule.regexes()) else {
         return None;
     };
-    let haystacks = Haystacks::new(event);
+    let haystacks = Haystacks::new(event, regexes);
     let matched = compiled.eval(|index| {
         rule.detection
             .selections
@@ -40,11 +48,109 @@ pub(crate) fn eval_rule_exec(rule: &SigmaRule, event: &ExecEvent) -> Option<Sigm
     }
 }
 
+/// Compiles the `re` values of the blocks `rule`'s condition refers to; a block it does not refer
+/// to is never evaluated, the same as for every other check. A rule whose condition does not
+/// parse has none: its condition error is what refuses it.
+///
+/// # Errors
+///
+/// A value the `regex` crate refuses (look-around and backreferences are not in its syntax) or
+/// that compiles over [`REGEX_SIZE_LIMIT`], named with the crate's reason on one line.
+pub(crate) fn compile_regexes(rule: &SigmaRule) -> Result<Regexes, String> {
+    let mut regexes = Regexes::new();
+    let Ok(compiled) = rule.compiled() else {
+        return Ok(regexes);
+    };
+    let maps = compiled
+        .blocks
+        .iter()
+        .filter_map(|name| rule.detection.selections.get(name))
+        .flat_map(|selection| match selection {
+            Selection::FieldMap(fields) => std::slice::from_ref(fields),
+            Selection::OrOfMaps(maps) => maps.as_slice(),
+            Selection::Keywords(_) => &[],
+        });
+    for fields in maps {
+        for (spec, values) in fields {
+            if !is_regex_spec(spec) {
+                continue;
+            }
+            for value in values.as_slice() {
+                if regexes.contains_key(value) {
+                    continue;
+                }
+                let regex = regex::RegexBuilder::new(value)
+                    .size_limit(REGEX_SIZE_LIMIT)
+                    .build()
+                    .map_err(|error| {
+                        let reason = error.to_string();
+                        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+                        format!("`re` value `{value}` in `{spec}`: {reason}")
+                    })?;
+                regexes.insert(value.to_string(), regex);
+            }
+        }
+    }
+    Ok(regexes)
+}
+
+/// Whether a field specification's matching modifier is `re`.
+fn is_regex_spec(spec: &str) -> bool {
+    parse_field_spec(spec)
+        .modifiers
+        .next()
+        .is_some_and(|modifier| modifier.eq_ignore_ascii_case("re"))
+}
+
+/// A field this engine reads from an `ExecEvent`.
+#[derive(Clone, Copy)]
+enum Field {
+    Image,
+    CommandLine,
+    ParentImage,
+    OriginalFileName,
+    Company,
+    Description,
+    Product,
+}
+
+impl Field {
+    /// The field a Sigma field name designates, ignoring case; `None` for a field this engine
+    /// does not read.
+    fn parse(name: &str) -> Option<Self> {
+        [
+            ("image", Self::Image),
+            ("commandline", Self::CommandLine),
+            ("parentimage", Self::ParentImage),
+            ("originalfilename", Self::OriginalFileName),
+            ("company", Self::Company),
+            ("description", Self::Description),
+            ("product", Self::Product),
+        ]
+        .into_iter()
+        .find_map(|(known, field)| name.eq_ignore_ascii_case(known).then_some(field))
+    }
+
+    /// The field's value as the sensor reported it; `None` when the event lacks it.
+    fn raw(self, event: &ExecEvent) -> Option<&str> {
+        match self {
+            Self::Image => Some(&event.image_path),
+            Self::CommandLine => Some(&event.cmdline),
+            Self::ParentImage => event.parent_image_path.as_deref(),
+            Self::OriginalFileName => event.original_file_name.as_deref(),
+            Self::Company => event.company_name.as_deref(),
+            Self::Description => event.file_description.as_deref(),
+            Self::Product => event.product_name.as_deref(),
+        }
+    }
+}
+
 /// The lowercased fields of one event, each made at most once however many blocks and field
 /// specifications read it: a condition over many blocks costs three allocations, not one per
-/// field specification.
+/// field specification. `re` reads the fields as reported instead, without allocating.
 struct Haystacks<'a> {
     event: &'a ExecEvent,
+    regexes: &'a Regexes,
     image: OnceCell<String>,
     cmdline: OnceCell<String>,
     parent_image: OnceCell<Option<String>>,
@@ -55,9 +161,10 @@ struct Haystacks<'a> {
 }
 
 impl<'a> Haystacks<'a> {
-    fn new(event: &'a ExecEvent) -> Self {
+    fn new(event: &'a ExecEvent, regexes: &'a Regexes) -> Self {
         Self {
             event,
+            regexes,
             image: OnceCell::new(),
             cmdline: OnceCell::new(),
             parent_image: OnceCell::new(),
@@ -73,27 +180,17 @@ impl<'a> Haystacks<'a> {
     /// `Description`, `Product`) when enrichment found none (no PE version resource, parse
     /// failure, or the image was over `enrich`'s size budget — #983), and for a field no
     /// validated rule uses.
-    fn get(&self, field: &str) -> Option<&str> {
+    fn get(&self, field: Field) -> Option<&str> {
         let event = self.event;
-        if field.eq_ignore_ascii_case("image") {
-            Some(self.image.get_or_init(|| event.image_path.to_lowercase()))
-        } else if field.eq_ignore_ascii_case("commandline") {
-            Some(self.cmdline.get_or_init(|| event.cmdline.to_lowercase()))
-        } else if field.eq_ignore_ascii_case("parentimage") {
-            lowered(&self.parent_image, event.parent_image_path.as_deref())
-        } else if field.eq_ignore_ascii_case("originalfilename") {
-            lowered(
-                &self.original_file_name,
-                event.original_file_name.as_deref(),
-            )
-        } else if field.eq_ignore_ascii_case("company") {
-            lowered(&self.company, event.company_name.as_deref())
-        } else if field.eq_ignore_ascii_case("description") {
-            lowered(&self.description, event.file_description.as_deref())
-        } else if field.eq_ignore_ascii_case("product") {
-            lowered(&self.product, event.product_name.as_deref())
-        } else {
-            None
+        let raw = field.raw(event);
+        match field {
+            Field::Image => Some(self.image.get_or_init(|| event.image_path.to_lowercase())),
+            Field::CommandLine => Some(self.cmdline.get_or_init(|| event.cmdline.to_lowercase())),
+            Field::ParentImage => lowered(&self.parent_image, raw),
+            Field::OriginalFileName => lowered(&self.original_file_name, raw),
+            Field::Company => lowered(&self.company, raw),
+            Field::Description => lowered(&self.description, raw),
+            Field::Product => lowered(&self.product, raw),
         }
     }
 }
@@ -150,25 +247,42 @@ fn eval_field(field_spec: &str, values: &ValueList, haystacks: &Haystacks<'_>) -
     let Some((modifier, all)) = parse_modifiers(parsed.modifiers) else {
         return false;
     };
-    // `None`: no lineage, or (unreachable for validated rules; defensive for direct eval of a
-    // hand-constructed rule) a field this engine does not know.
-    let Some(haystack) = haystacks.get(parsed.field) else {
+    // `None` (unreachable for validated rules; defensive for direct eval of a hand-constructed
+    // rule): a field this engine does not know.
+    let Some(field) = Field::parse(parsed.field) else {
         return false;
     };
     let modifier = modifier.map(str::to_lowercase);
     let modifier = modifier.as_deref();
 
+    if modifier == Some("re") {
+        // Sigma's `re` is case-sensitive: it reads the field as reported, not lowercased. A
+        // value missing from the compiled set (a hand-constructed rule) matches nothing.
+        let Some(raw) = field.raw(haystacks.event) else {
+            return false;
+        };
+        return any_or_all(values, all, |value| {
+            haystacks
+                .regexes
+                .get(value)
+                .is_some_and(|regex| regex.is_match(raw))
+        });
+    }
+    // `None`: no lineage, or no PE version resource.
+    let Some(haystack) = haystacks.get(field) else {
+        return false;
+    };
+    any_or_all(values, all, |value| match_value(haystack, value, modifier))
+}
+
+/// A value list's OR, or its AND with `|all`, of `matches`.
+fn any_or_all(values: &ValueList, all: bool, matches: impl Fn(&str) -> bool) -> bool {
     match values {
-        ValueList::Single(value) => match_value(haystack, value, modifier),
+        ValueList::Single(value) => matches(value),
         ValueList::Many(values) if all => {
-            !values.is_empty()
-                && values
-                    .iter()
-                    .all(|value| match_value(haystack, value, modifier))
+            !values.is_empty() && values.iter().all(|value| matches(value))
         }
-        ValueList::Many(values) => values
-            .iter()
-            .any(|value| match_value(haystack, value, modifier)),
+        ValueList::Many(values) => values.iter().any(|value| matches(value)),
     }
 }
 
