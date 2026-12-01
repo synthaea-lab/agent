@@ -24,6 +24,247 @@ fn benign_curl_does_not_match_base64() {
     assert!(check_base64_decode(&event).is_none());
 }
 
+// ── T1059.004 base64 decode, package-manager lineage gate (#446 follow-up) ───
+//
+// `apt-get update`/`install` decodes its signing keys with 36 `base64 -d` children per run
+// (tree: `apt-get → /usr/lib/apt/methods/gpgv → /usr/bin/apt-key → base64 -d`), each identical
+// to an attacker's stager at the single-exec level. The false positive is removed by the
+// lineage, read by image (never the spoofable `comm`) from `RuleState::check_base64_decode` —
+// from the direct parent's live image (`parent_image_path`, present even when its exec event
+// was dropped) and from the recorded ancestry walk. Found by the no-false-kills corpus
+// (benign-apt, debian12, 2026-11-30; the apt-key tree confirmed in the lab 2026-12-01).
+
+/// An exec with an explicit image path — the fact the lineage walk reads. Timestamps are
+/// irrelevant to the base64 rule, so they are derived from the pid to stay distinct.
+fn exec_with_image(pid: u32, ppid: u32, comm: &str, image_path: &str, cmdline: &str) -> ExecEvent {
+    let mut event = exec_event_full(pid, ppid, comm, cmdline, u64::from(pid));
+    event.image_path = image_path.to_string();
+    event
+}
+
+/// An exec that also carries the sensor's live `/proc/<ppid>/exe` read of its direct parent —
+/// the reliable evidence for apt's `base64 -d`, whose `apt-key` parent exec the ring buffer drops.
+fn exec_with_parent_image(
+    pid: u32,
+    ppid: u32,
+    comm: &str,
+    image_path: &str,
+    parent_image_path: &str,
+    cmdline: &str,
+) -> ExecEvent {
+    let mut event = exec_with_image(pid, ppid, comm, image_path, cmdline);
+    event.parent_image_path = Some(parent_image_path.to_string());
+    event
+}
+
+fn raises_base64_decode(alerts: &[crate::Alert]) -> bool {
+    alerts.iter().any(|a| a.technique == "T1059.004")
+}
+
+#[test]
+fn base64_decode_whose_live_parent_image_is_apt_key_is_silent() {
+    // The real apt keyring decode: `apt-key` is the direct parent of every `base64 -d`, but
+    // under the burst none of the 36 apt-key exec events survive the ring buffer, so the
+    // recorded lineage cannot climb to them. The sensor's live /proc read of the parent image
+    // carries the suppression. A fresh state has no recorded ancestry — exactly the lab shape
+    // (debian12, 2026-12-01); the regression this fix would have needed to catch.
+    let alerts = RuleState::new().on_exec(&exec_with_parent_image(
+        259629,
+        259627,
+        "base64",
+        "/usr/bin/base64",
+        "/usr/bin/apt-key",
+        "base64 -d",
+    ));
+    assert!(!raises_base64_decode(&alerts));
+}
+
+#[test]
+fn base64_decode_whose_live_parent_image_is_an_apt_method_is_silent() {
+    // An apt transport/verification back end (/usr/lib/apt/methods/gpgv) as the direct parent.
+    let alerts = RuleState::new().on_exec(&exec_with_parent_image(
+        300,
+        299,
+        "base64",
+        "/usr/bin/base64",
+        "/usr/lib/apt/methods/gpgv",
+        "base64 -d",
+    ));
+    assert!(!raises_base64_decode(&alerts));
+}
+
+#[test]
+fn a_package_manager_name_as_parent_outside_system_dirs_does_not_silence_base64() {
+    // The direct parent's image is a copy named `dpkg` under /tmp: not a trusted path, so the
+    // inline parent-image check keys it out and the alert fires.
+    let alerts = RuleState::new().on_exec(&exec_with_parent_image(
+        101,
+        100,
+        "base64",
+        "/usr/bin/base64",
+        "/tmp/dpkg",
+        "base64 -d /tmp/x",
+    ));
+    assert!(raises_base64_decode(&alerts));
+}
+
+#[test]
+fn base64_decode_under_a_package_manager_is_silent() {
+    // apt-get → base64 -d: an index decode of a single `apt-get update`.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "apt-get",
+        "/usr/bin/apt-get",
+        "apt-get update",
+    ));
+    let alerts = state.on_exec(&exec_with_image(
+        101,
+        100,
+        "base64",
+        "/usr/bin/base64",
+        "base64 -d /var/lib/apt/lists/partial/x",
+    ));
+    assert!(!raises_base64_decode(&alerts));
+}
+
+#[test]
+fn base64_decode_under_dpkg_through_a_maintainer_script_shell_is_silent() {
+    // dpkg → /bin/sh <postinst> → base64 -d: the shell ancestor is a non-wrapper, so the walk
+    // must climb past it to dpkg. A one-hop parent check would see only the shell — the very
+    // shape the attack also has — and could not tell the two apart.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --configure x",
+    ));
+    state.on_exec(&exec_with_image(
+        101,
+        100,
+        "sh",
+        "/bin/sh",
+        "/bin/sh /var/lib/dpkg/info/x.postinst configure",
+    ));
+    let alerts = state.on_exec(&exec_with_image(
+        102,
+        101,
+        "base64",
+        "/usr/bin/base64",
+        "base64 -d /tmp/x",
+    ));
+    assert!(!raises_base64_decode(&alerts));
+}
+
+#[test]
+fn base64_decode_under_an_apt_method_is_silent() {
+    // apt-get's transport back end (/usr/lib/apt/methods) decoding an index it fetched.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "store",
+        "/usr/lib/apt/methods/store",
+        "/usr/lib/apt/methods/store",
+    ));
+    let alerts = state.on_exec(&exec_with_image(
+        101,
+        100,
+        "base64",
+        "/usr/bin/base64",
+        "base64 -d /tmp/index",
+    ));
+    assert!(!raises_base64_decode(&alerts));
+}
+
+#[test]
+fn base64_decode_with_a_shell_ancestor_still_fires() {
+    // The encoded-stager attack shape: `base64 --decode file | sh` from a scenario shell.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "bash",
+        "/usr/bin/bash",
+        "bash encoded-stager.sh",
+    ));
+    let alerts = state.on_exec(&exec_with_parent_image(
+        101,
+        100,
+        "base64",
+        "/usr/bin/base64",
+        "/usr/bin/bash",
+        "base64 --decode /tmp/stage.b64",
+    ));
+    assert!(raises_base64_decode(&alerts));
+}
+
+#[test]
+fn base64_decode_with_unknown_ancestry_still_fires() {
+    // A process whose parent the rules never saw exec'd: no recorded lineage, so the walk
+    // ends at once and the alert fires — the safe default.
+    let alerts = RuleState::new().on_exec(&exec_with_image(
+        101,
+        100,
+        "base64",
+        "/usr/bin/base64",
+        "base64 -d /tmp/x",
+    ));
+    assert!(raises_base64_decode(&alerts));
+}
+
+#[test]
+fn a_spoofed_package_manager_comm_does_not_silence_base64() {
+    // The ancestor calls itself `dpkg`, but its image is a copy under /tmp: the walk keys on
+    // the image at a trusted system path, never `comm`, so the masquerade buys nothing.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(100, 1, "dpkg", "/tmp/dpkg", "dpkg"));
+    let alerts = state.on_exec(&exec_with_image(
+        101,
+        100,
+        "base64",
+        "/usr/bin/base64",
+        "base64 -d /tmp/x",
+    ));
+    assert!(raises_base64_decode(&alerts));
+}
+
+#[test]
+fn the_argv_scenario_shape_fires_on_both_the_wrapper_and_its_base64_child() {
+    // argv.sh: `sh -c '… | base64 -d'` from a scenario shell. Both the one-shot wrapper (its
+    // cmdline carries the decode) and the base64 child alert; neither has a package-manager
+    // ancestor, and the wrapper collapse attributes the child to the scenario shell, not apt.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "bash",
+        "/usr/bin/bash",
+        "bash argv.sh",
+    ));
+    let wrapper = state.on_exec(&exec_with_parent_image(
+        101,
+        100,
+        "sh",
+        "/usr/bin/dash",
+        "/usr/bin/bash",
+        "sh -c sleep 0.2; echo X | base64 -d",
+    ));
+    let child = state.on_exec(&exec_with_parent_image(
+        102,
+        101,
+        "base64",
+        "/usr/bin/base64",
+        "/usr/bin/dash",
+        "base64 -d",
+    ));
+    assert!(raises_base64_decode(&wrapper), "the sh -c wrapper");
+    assert!(raises_base64_decode(&child), "the base64 child");
+}
+
 // ── T1027.010 command line cut at capture (#1112, stateless) ──────────────
 
 /// The exec a sensor emits for `sh -c "<pad>; echo X | base64 -d | sh"` once the

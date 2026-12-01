@@ -174,7 +174,10 @@ fn shadow_copy_deletion_alerts() {
 #[test]
 fn severity_is_assigned_per_rule_not_flat() {
     use schema::detection::Severity;
-    let base64 = crate::evaluate_exec(&exec_event("bash -c echo cGF5bG9hZAo= | base64 -d | sh"));
+    // base64-decode moved to the stateful path (it gates on package-manager lineage), so it
+    // fires from `on_exec`, not `evaluate_exec` — a fresh state has no such ancestry here.
+    let base64 =
+        RuleState::new().on_exec(&exec_event("bash -c echo cGF5bG9hZAo= | base64 -d | sh"));
     assert!(
         base64
             .iter()

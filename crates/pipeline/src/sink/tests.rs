@@ -4445,7 +4445,9 @@ fn base64_alert_message() -> String {
     exec.meta.pid = 4242;
     exec.meta.comm = "bash".into();
     exec.cmdline = "base64 -d payload.b64 --token=S3cret".into();
-    let alerts = rules::evaluate_exec(&exec);
+    // base64-decode fires from the stateful dispatcher (it gates on package-manager
+    // lineage), so route the event through a fresh `RuleState`, which has no such ancestry.
+    let alerts = rules::RuleState::new().on_exec(&exec);
     let alert = alerts
         .iter()
         .find(|a| a.technique == "T1059.004")
