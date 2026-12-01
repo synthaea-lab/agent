@@ -124,6 +124,35 @@ X" applies only when the process's image is under a trusted system location
 running from `%TEMP%` or `/tmp` does not inherit the exclusion. An unknown image path keeps
 the exclusion, because a sensor limitation is not evidence of masquerade.
 
+### Linux package-management false positives
+
+Installing a package is routine administration, and two of its steps look like attacker
+behaviour to a single-event rule. Both exclusions below are **path-keyed**, not comm-keyed, and
+were found by the no-false-kills corpus (`benign-apt-install`, debian12, 2026-11-30):
+
+- **`dpkg-preconfigure` reading `/etc/shadow` (T1003.008).** `apt-get` runs `debconf` through
+  `dpkg-preconfigure` on every install; debconf's `Debconf::Config::load` calls `getpwuid($>)`
+  to find the per-user `~/.debconfrc`, and Perl's `getpwuid`, run as root, fills the password
+  field from `/etc/shadow` through `getspnam` (the nsswitch.conf → passwd → shadow sequence seen
+  under `strace`). It is a user-database lookup, not authentication, so it is a *separate* reader
+  set (`PACKAGE_CONFIG_TOOLS` in [`credfiles.rs`](../../crates/rules/src/credfiles.rs)) rather
+  than an entry in the authentication stack (`AUTH_STACK`): lumping a tool that authenticates
+  nobody into "the auth stack" would misname it. The tool is a `#!`-interpreter script, so the
+  kernel records the script path (`/usr/sbin/dpkg-preconfigure`) as the image and `comm` as the
+  spoofable script name; the exclusion therefore keys on the image basename at a trusted system
+  path ([`policy::name_exclusion_applies`](../../crates/policy/src/lib.rs)) **only**, with no
+  `comm` fallback. A renamed interpreter, a copy under `/tmp`, or an unknown image is not
+  excluded and still raises T1003.008 — the `proc-name-spoof` and `openat2-open` scenarios prove
+  it.
+- **`apt-get` deleting `/var/log/apt/eipp.log.xz` (T1070.002).** The log-clear rule flags a
+  delete under `/var/log/`, whose real target is an intruder wiping the shared auth/system logs.
+  A delete inside an application's *own* log subtree (`APPLICATION_LOG_DIRS` in
+  [`indicator_removal.rs`](../../crates/rules/src/stateless/indicator_removal.rs), currently
+  `/var/log/apt/`) is housekeeping. The shared forensic logs (`auth.log`, `syslog`, `secure`,
+  the wtmp/btmp/lastlog family) sit directly under `/var/log/`, never in an application subtree,
+  so clearing them is still detected and an attacker cannot evade by moving a real log there
+  (the `log-clear` scenario still fires).
+
 ### Incarnation-aware facts
 
 The process-fact tables store [`PidFact`](../../crates/rules/src/state.rs) values: the fact and
