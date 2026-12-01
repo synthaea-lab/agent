@@ -852,3 +852,93 @@ fn with_no_supplied_credentials_or_owner_only_the_server_is_named() {
         alerts[0].message
     );
 }
+
+// ── T1134.004: parent-PID spoofing, legitimate reparenting excluded (#91) ──────────
+// `RuleState::check_parent_pid_spoof` suppresses the sensor's claimed-vs-creator
+// mismatch only when the TRUE creator (never the spoofable claim) is a known
+// reparenting Windows service at a trusted system path. The sensor side (how
+// `spoofed_parent_pid` is set) is covered in the etw crate's `ParentLineage` tests.
+
+const DEFENDER_ENGINE: &str =
+    r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26070.9-0\MsMpEng.exe";
+const APPINFO_HOST: &str = r"C:\Windows\System32\svchost.exe";
+
+/// A reparented child: the sensor attributed `meta.ppid` to the true creator (pid
+/// 5000) and carried the claimed parent pid 1234 as the spoof. `true_creator_image`
+/// is what the sensor read for the creator (`ExecEvent::parent_image_path`).
+fn reparented_child(child_comm: &str, true_creator_image: Option<&str>) -> ExecEvent {
+    let mut event = exec_event_win(6000, 5000, child_comm, child_comm, 1_000_000_000);
+    event.spoofed_parent_pid = Some(1234);
+    event.parent_image_path = true_creator_image.map(str::to_string);
+    event
+}
+
+fn parent_pid_spoof_alerts(state: &mut RuleState, event: &ExecEvent) -> usize {
+    state
+        .on_exec(event)
+        .into_iter()
+        .filter(|a| a.technique == "T1134.004")
+        .count()
+}
+
+#[test]
+fn a_defender_platform_reparent_does_not_raise_parent_pid_spoofing() {
+    // Windows/Defender update: MsMpEng.exe reparents MpSigStub.exe under a new platform
+    // version directory. The true creator is Defender's engine at its platform path.
+    let mut state = RuleState::new();
+    let child = reparented_child("MpSigStub.exe", Some(DEFENDER_ENGINE));
+    assert_eq!(parent_pid_spoof_alerts(&mut state, &child), 0);
+}
+
+#[test]
+fn a_uac_appinfo_reparent_does_not_raise_parent_pid_spoofing() {
+    // UAC elevation: the AppInfo service (svchost) creates the elevated process
+    // reparented to the requester. The true creator is svchost.exe in System32.
+    let mut state = RuleState::new();
+    let child = reparented_child("mmc.exe", Some(APPINFO_HOST));
+    assert_eq!(parent_pid_spoof_alerts(&mut state, &child), 0);
+}
+
+#[test]
+fn a_real_parent_pid_spoof_still_raises_t1134_004() {
+    // The ppid-spoof scenario: the attacker's own process is the true creator, at an
+    // untrusted path. The exclusion must not reach it.
+    let mut state = RuleState::new();
+    let child = reparented_child(
+        "rundll32.exe",
+        Some(r"C:\Users\bob\AppData\Local\Temp\spoofer.exe"),
+    );
+    assert_eq!(parent_pid_spoof_alerts(&mut state, &child), 1);
+}
+
+#[test]
+fn a_renamed_defender_engine_in_a_user_directory_still_raises_t1134_004() {
+    // Masquerade: a copy of MsMpEng.exe under a user profile has the service name but
+    // not its trusted path, so the name buys no exclusion.
+    let mut state = RuleState::new();
+    let child = reparented_child("MpSigStub.exe", Some(r"C:\Users\bob\Downloads\MsMpEng.exe"));
+    assert_eq!(parent_pid_spoof_alerts(&mut state, &child), 1);
+}
+
+#[test]
+fn a_reparent_whose_true_creator_image_is_unknown_still_raises_t1134_004() {
+    // No image for the creator and nothing in the pid→image table: trust suppresses the
+    // alert, so the absence of evidence must not buy it.
+    let mut state = RuleState::new();
+    let child = reparented_child("rundll32.exe", None);
+    assert_eq!(parent_pid_spoof_alerts(&mut state, &child), 1);
+}
+
+#[test]
+fn the_true_creator_image_falls_back_to_the_pid_table_when_the_event_omits_it() {
+    // The creator's own exec was seen (pid 5000 = the Defender engine), so the pid→image
+    // table carries it; a later child whose event omits `parent_image_path` still resolves
+    // the true creator and is excluded.
+    let mut state = RuleState::new();
+    let mut creator = exec_event_win(5000, 1, "MsMpEng.exe", "MsMpEng.exe", 500_000_000);
+    creator.image_path = DEFENDER_ENGINE.to_string();
+    state.on_exec(&creator);
+
+    let child = reparented_child("MpSigStub.exe", None);
+    assert_eq!(parent_pid_spoof_alerts(&mut state, &child), 0);
+}

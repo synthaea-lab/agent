@@ -42,22 +42,24 @@ pub(crate) use persistence::{
 };
 pub(crate) use privilege_escalation::{
     check_ld_preload_hijack, check_parent_pid_spoof, check_proc_root_escape,
+    is_legitimate_reparenting_service,
 };
 use schema::{ConnectEvent, ExecEvent, FileOpenEvent};
 
 use crate::Alert;
 
-/// Evaluates all stateless rules applicable to an `ExecEvent`. Two exec rules are not
+/// Evaluates all stateless rules applicable to an `ExecEvent`. Three exec rules are not
 /// among them because they need correlation state and run from
 /// [`crate::RuleState::on_exec`] instead: T1620 memfd-exec
-/// (`MemfdState::check_memfd_exec`, #497) and T1059.004 base64-decode, which gates on the
-/// process's package-manager lineage (`RuleState::check_base64_decode`).
+/// (`MemfdState::check_memfd_exec`, #497), T1059.004 base64-decode, which gates on the
+/// process's package-manager lineage (`RuleState::check_base64_decode`), and T1134.004
+/// parent-PID spoofing, which gates on the true creator's image to exclude legitimate
+/// reparenting (`RuleState::check_parent_pid_spoof`, #91).
 #[must_use]
 pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
     check_encoded_powershell(event)
         .into_iter()
         .chain(check_masquerading(event))
-        .chain(check_parent_pid_spoof(event))
         .chain(check_recovery_inhibit(event))
         .chain(check_log_clear_exec(event))
         .chain(check_event_logging_disable_exec(event))

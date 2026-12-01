@@ -922,6 +922,43 @@ impl RuleState {
         false
     }
 
+    /// T1134.004 — Parent PID Spoofing, gated on the true creator's image so a
+    /// legitimate reparent does not read as an evasion (#91, the agent#444 follow-up).
+    ///
+    /// The sensor flags the claimed-vs-creator mismatch
+    /// ([`crate::stateless::check_parent_pid_spoof`]); the same mismatch arises
+    /// innocently when a trusted Windows service reparents a process it creates —
+    /// Defender's `MsMpEng.exe` reparents `MpSigStub.exe` on a platform update, UAC's
+    /// `AppInfo` reparents the elevated process to the requester. The alert is suppressed
+    /// only when the **true creator's** image (never the spoofable claim) is one of those
+    /// services at a trusted system path
+    /// ([`crate::stateless::is_legitimate_reparenting_service`]).
+    ///
+    /// Runs here, not in [`evaluate_exec`](crate::evaluate_exec), because it needs the
+    /// true creator's image — the same reason as [`Self::check_base64_decode`]. That image
+    /// is [`ExecEvent::parent_image_path`], which on Windows is the sensor's read of the
+    /// header creator (`meta.ppid`) at the child's start, present even when the long-lived
+    /// service's own exec predates the agent; the pid→image table is the fallback for the
+    /// incarnation the rules did see.
+    fn check_parent_pid_spoof(&self, event: &ExecEvent) -> Option<Alert> {
+        let alert = crate::stateless::check_parent_pid_spoof(event)?;
+        let true_creator_image = event
+            .parent_image_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .or_else(|| {
+                PidFact::current(
+                    &self.pid_image_path,
+                    event.meta.ppid,
+                    event.meta.parent_process_generation,
+                )
+            });
+        if crate::stateless::is_legitimate_reparenting_service(true_creator_image) {
+            return None;
+        }
+        Some(alert)
+    }
+
     /// To be called for every `ExecEvent` in the stream, in chronological order.
     /// Updates the state (pid→comm table) after evaluation, so a process cannot match
     /// itself.
@@ -930,6 +967,7 @@ impl RuleState {
         alerts.extend(self.check_web_server_spawns_shell(event));
         alerts.extend(self.downloads.on_exec(event));
         alerts.extend(self.check_self_spawn(event));
+        alerts.extend(self.check_parent_pid_spoof(event));
         alerts.extend(self.check_parent_suspect(event));
         alerts.extend(self.check_lolbin(event));
         alerts.extend(self.memfd.check_memfd_exec(event));
