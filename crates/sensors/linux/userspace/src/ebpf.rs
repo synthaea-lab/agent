@@ -132,6 +132,22 @@ const INODE_SETATTR: GatedPath<5> = GatedPath {
     ],
 };
 
+/// The caller's working directory for a relative open (agent#443 thread): the `task_struct`,
+/// `fs_struct`, `path` and `dentry` offsets the probe's walk reads through.
+#[cfg(ebpf_embedded)]
+const OPEN_CWD: GatedPath<7> = GatedPath {
+    enabled: "OPEN_CWD_ENABLED",
+    offsets: [
+        "OPEN_CWD_TASK_FS_OFFSET",
+        "OPEN_CWD_FS_PWD_OFFSET",
+        "OPEN_CWD_FS_ROOT_OFFSET",
+        "OPEN_CWD_PATH_MNT_OFFSET",
+        "OPEN_CWD_PATH_DENTRY_OFFSET",
+        "OPEN_CWD_DENTRY_PARENT_OFFSET",
+        "OPEN_CWD_DENTRY_NAME_PTR_OFFSET",
+    ],
+};
+
 /// argv read at exec (#48): `task_struct.mm` and `mm_struct.arg_{start,end}` offsets.
 #[cfg(ebpf_embedded)]
 const EXEC_ARGV: GatedPath<3> = GatedPath {
@@ -173,6 +189,7 @@ pub fn verifier_loader() -> aya::EbpfLoader<'static> {
     let mut loader = aya::EbpfLoader::new();
     enable_gated(&mut loader, &INODE_SETATTR, &[STAND_IN_OFFSET; 5]);
     enable_gated(&mut loader, &EXEC_ARGV, &[STAND_IN_OFFSET; 3]);
+    enable_gated(&mut loader, &OPEN_CWD, &[STAND_IN_OFFSET; 7]);
     loader
 }
 
@@ -199,7 +216,25 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
             tracing::warn!(error = %e, "exec argv offsets unavailable: argv read from /proc only");
         })
         .ok();
+    // The working directory of a relative open is optional the same way: without the offsets the
+    // probe stores none and the normalizer resolves it from `/proc/<pid>/cwd`, as before.
+    let cwd = crate::btf::read_open_cwd_offsets()
+        .map_err(|e| {
+            tracing::warn!(error = %e, "open cwd offsets unavailable: relative opens resolved from /proc only");
+        })
+        .ok();
     // In `GatedPath` field order; bound before the loader, which keeps the references.
+    let cwd = cwd.map(|o| {
+        [
+            o.task_fs,
+            o.fs_pwd,
+            o.fs_root,
+            o.path_mnt,
+            o.path_dentry,
+            o.dentry_parent,
+            o.dentry_name_ptr,
+        ]
+    });
     let setattr = setattr.map(|o| {
         [
             o.ia_valid,
@@ -226,6 +261,9 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
     }
     if let Some(values) = &argv {
         enable_gated(&mut loader, &EXEC_ARGV, values);
+    }
+    if let Some(values) = &cwd {
+        enable_gated(&mut loader, &OPEN_CWD, values);
     }
     if let Some(path) = tamper_pin {
         loader.map_pin_path("SIGNAL_TAMPER_LAST", path);

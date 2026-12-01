@@ -116,6 +116,7 @@ and writes the offsets into `#[no_mangle]` globals before load with `EbpfLoader:
 | `TASK_PID_OFFSET`, `TASK_TGID_OFFSET`, `TASK_COMM_OFFSET`, `BINPRM_FILENAME_OFFSET`, `SYSCALL_ARG_OFFSETS`, `SYSCALL_NR_OFFSET` | `task_struct.{pid,tgid,comm}`, `linux_binprm.filename`, `pt_regs` argument registers and syscall number (`orig_ax` on x86, `syscallno` on arm64) | yes | Sensor start fails: "could not read required fields from kernel BTF" |
 | `EXEC_ARGV_ENABLED`, `TASK_MM_OFFSET`, `MM_ARG_START_OFFSET`, `MM_ARG_END_OFFSET` | `task_struct.mm`, `mm_struct.arg_start/arg_end` | no | Exec probe reads no argv; userspace falls back to `/proc` |
 | `INODE_SETATTR_ENABLED`, `IATTR_*_OFFSET`, `DENTRY_PARENT_OFFSET`, `DENTRY_NAME_PTR_OFFSET` | `iattr`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | `inode_setattr` emits nothing |
+| `OPEN_CWD_ENABLED`, `OPEN_CWD_*_OFFSET` (seven) | `task_struct.fs`, `fs_struct.{pwd,root}`, `path.{mnt,dentry}`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | The probe stores no working directory; a relative open is resolved from `/proc` as in wire v30 |
 
 The optional groups each have an `*_ENABLED` flag that stays 0 unless every member resolved, so a
 kernel whose layout was not understood emits nothing rather than reading at a wrong offset. The
@@ -255,7 +256,7 @@ These rules are not style; each one was a verifier rejection on a supported kern
 
 | Event | Syscalls | Captured | Notes |
 | --- | --- | --- | --- |
-| `FileOpenEvent` | `openat`, `openat2`, `open` | raw path, raw flags, `dfd` | The kernel does not resolve the path; `dfd` (`AT_FDCWD` for `open`) lets the userspace normalizer resolve a relative one (a process that has exited keeps the raw path). `open` is needed for musl/busybox. `openat2` (5.6+) shares `openat`'s handler, reading its flags from the caller's `struct open_how` (#349); an unreadable `open_how` still emits, with flags unknown. Flags are masked in userspace |
+| `FileOpenEvent` | `openat`, `openat2`, `open` | raw path, raw flags, `dfd`, the working directory of a relative `AT_FDCWD` open (`cwd`) | The kernel does not resolve the path; `dfd` (`AT_FDCWD` for `open`) says what a relative one is relative to. For `AT_FDCWD` the probe stores the working directory at the open ([below](#working-directory-of-a-relative-open)); for a directory fd the userspace normalizer resolves it from `/proc` (a process that has exited keeps the raw path). `open` is needed for musl/busybox. `openat2` (5.6+) shares `openat`'s handler, reading its flags from the caller's `struct open_how` (#349); an unreadable `open_how` still emits, with flags unknown. Flags are masked in userspace |
 | `FileWriteEvent` | `write` | fd, requested count | No path (no fd → path resolution). `pwrite64`/`writev` are not routed |
 | `FileDeleteEvent` | `unlink`, `unlinkat` | raw path | |
 | `FileRenameEvent` | `rename`, `renameat`, `renameat2` | both raw paths, both dir fds | Userspace resolves relative paths |
@@ -270,6 +271,34 @@ These rules are not style; each one was a verifier rejection on a supported kern
 | `BpfEvent`, `PrctlEvent` | `bpf`, `prctl` | command / option, arg2 | filtered in kernel |
 | `PtraceEvent`, `ProcessVm{Read,Write}Event`, `MemfdCreateEvent` | `ptrace`, `process_vm_readv/writev`, `memfd_create` | request, target, iovec counts and first length, memfd name/flags/fd | ptrace unfiltered |
 | `IdentityChangeEvent`, `CapSetEvent`, `NamespaceEvent` | setuid family, `capset`, `setns`/`unshare` | requested ids, both capability words, flags | `capset` reads the high word unless the header is version 1 |
+
+### Working directory of a relative open
+
+A path opened relative to the working directory (`AT_FDCWD`, which includes `open(2)` and a bare
+`openat`) is only meaningful with that directory, and the userspace normalizer needs it to give a
+path-prefix rule `/etc/cron.d/x` rather than the bare `x`. Reading `/proc/<pid>/cwd` when the event is
+normalized (wire v30) races the process: a shell that wrote `cron.d/x` and then ran `cd /` had the
+path joined to `/`, a wrong absolute path no rule matches, and the open was lost (agent#443:
+T1053.003 in 6 of 10 runs on Debian 12, 0 of 5 on Rocky 9.7).
+
+Since wire v31 the probe reads the directory at the open, from `current->fs->pwd`, when the path is
+relative, the fd is `AT_FDCWD` and the path is shorter than `OPEN_CWD_OFFSET` (128) bytes. It walks
+`d_parent`/`d_name` up to the root of the filesystem, one name per slot, the directory first, into the
+second half of the event's `path` buffer (`OPEN_CWD_SLOTS` = 6 slots of `OPEN_CWD_SLOT_LEN` = 21
+bytes, at constant offsets: the verifier refuses a variable-offset copy into one buffer), and sets
+`cwd` to `OPEN_CWD_COMPLETE` plus the number of slots. The event keeps its 336 bytes, which the
+`FILE_OPEN_EVENTS` ring was sized on. The walk runs after the path filter, so a dropped open costs
+nothing.
+
+`cwd` stays 0, the slots are cleared and userspace falls back to `/proc` when the walk is not
+complete: a name of 20 bytes or more, more than six directories, a directory on another mount than
+the process's root (`fs->root`; its path would miss the mount point's prefix, a wrong path again), a
+process with another root than the walk ends at (a chroot), a failed kernel read, or the offsets
+missing from the kernel's BTF (the group above stays disabled). The root mount is not required to be
+its own parent: a system booted through an initramfs keeps the `rootfs` mount above the real root,
+which is why the probe compares with `fs->root` instead (the first version checked the parent and
+stored nothing on Rocky 9.7). A
+directory fd (`dfd` >= 0) is not covered: its directory is not the working directory.
 
 ### openat2: flags from user memory, fail-open
 

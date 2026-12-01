@@ -76,7 +76,10 @@ use crate::redact;
 /// query path maps it in `sensor-linux`'s `normalize`, not in this crate.
 ///
 /// v27 (#1036) added `FileSetTimeEvent` — not imported here either (`sensor-linux`'s `normalize`).
-const _: () = assert!(wire::WIRE_VERSION == 30);
+///
+/// v31 changed `FileOpenEvent` (its `reserved` word became `cwd`, the working directory of a relative
+/// open) — not imported here either (`sensor-linux`'s `normalize`).
+const _: () = assert!(wire::WIRE_VERSION == 31);
 
 /// `container` is resolved by the caller (`sensor_linux_container::container_context`,
 /// issue #312) from `EventMeta::cgroup_id` against cgroupfs, with image/name filled
