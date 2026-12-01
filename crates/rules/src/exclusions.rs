@@ -513,6 +513,25 @@ pub(crate) const SELF_SPAWN_EXCLUSIONS: &[&str] = &[
 /// (notifications, policies) — false positive observed in lab 2026-08-25.
 pub(crate) const SELF_SPAWN_PARENT_EXCLUSIONS: &[&str] = &["RuntimeBroker.exe"];
 
+/// Multi-process browsers whose broker forks a burst of same-named GPU, crashpad,
+/// utility and renderer children of itself — ~10 within the SELF-SPAWN window on an
+/// ordinary launch, well past [`SELF_SPAWN_TRUSTED_THRESHOLD`] since both the broker
+/// and its children run from the same trusted install path (benign-browser-launch,
+/// msedge.exe observed; the others share the identical Chromium/Gecko
+/// one-process-per-tab architecture). Excluded only when both the child and the
+/// forking parent are one of these images **at a trusted install path**
+/// (`is_trusted_browser`): a renamed `msedge.exe` in %TEMP% (`name_exclusion_applies`
+/// false) still alerts, as does any non-browser self-spawn burst. Full file names, so
+/// a payload named after one at an untrusted path cannot borrow the allowance.
+pub(crate) const SELF_SPAWN_BROWSER_IMAGES: &[&str] = &[
+    "msedge.exe",
+    "chrome.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+];
+
 /// The agent's own known children — narrower than [`SELF_SPAWN_EXCLUSIONS`]: only
 /// applies when the spawning `ppid` is the agent's own seeded pid (issue #403).
 /// `wevtutil.exe`: the Event Log sensor's `wevtutil qe` poll loop, one spawn every

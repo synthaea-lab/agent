@@ -19,10 +19,11 @@ use crate::{
     download_state::DownloadState,
     drift_state::DriftState,
     exclusions::{
-        AGENT_CHILD_EXCLUSIONS, LOLBIN_LEGIT_PARENTS, LOLBINS, SELF_SPAWN_EXCLUSIONS,
-        SELF_SPAWN_PARENT_EXCLUSIONS, SELF_SPAWN_SCRIPT_HOSTS, SELF_SPAWN_THRESHOLD,
-        SELF_SPAWN_TRUSTED_THRESHOLD, SELF_SPAWN_WINDOW_NS, SERVICE_COMM_PREFIXES, SERVICE_COMMS,
-        SHELL_COMMS, SUSPECT_CHILDREN_WIN, SUSPECT_PARENTS_WIN,
+        AGENT_CHILD_EXCLUSIONS, LOLBIN_LEGIT_PARENTS, LOLBINS, SELF_SPAWN_BROWSER_IMAGES,
+        SELF_SPAWN_EXCLUSIONS, SELF_SPAWN_PARENT_EXCLUSIONS, SELF_SPAWN_SCRIPT_HOSTS,
+        SELF_SPAWN_THRESHOLD, SELF_SPAWN_TRUSTED_THRESHOLD, SELF_SPAWN_WINDOW_NS,
+        SERVICE_COMM_PREFIXES, SERVICE_COMMS, SHELL_COMMS, SUSPECT_CHILDREN_WIN,
+        SUSPECT_PARENTS_WIN,
     },
     impact_state::ImpactState,
     lsass::{self, LSASS_ACCESS_ALERT_WINDOW_NS, LSASS_THREAD_ALERT_WINDOW_NS},
@@ -483,6 +484,16 @@ impl RuleState {
             .iter()
             .any(|&e| parent_comm.eq_ignore_ascii_case(e))
             && policy::name_exclusion_applies(event.parent_image_path.as_deref())
+        {
+            return None;
+        }
+        // A multi-process browser forks a burst of same-named renderer/GPU/utility
+        // children of its own broker (benign-browser-launch, #432-style). Excluded
+        // only when both the child and the forking parent are a browser image at a
+        // trusted install path: a renamed msedge.exe in %TEMP% still alerts, as does
+        // any non-browser self-spawn burst (`SELF_SPAWN_BROWSER_IMAGES`).
+        if is_trusted_browser(Some(&event.image_path))
+            && is_trusted_browser(event.parent_image_path.as_deref())
         {
             return None;
         }
@@ -1367,4 +1378,18 @@ pub(crate) fn written_file_is(path: &str, comm: &str) -> bool {
 /// raises an alert threshold, so the absence of evidence must not buy it.
 fn is_known_trusted(path: Option<&str>) -> bool {
     path.is_some_and(|p| !p.is_empty() && policy::name_exclusion_applies(Some(p)))
+}
+
+/// Whether `path` is one of [`SELF_SPAWN_BROWSER_IMAGES`] living at a trusted install
+/// path. The file name decides which browser, and the trusted path is the anti-spoof:
+/// a payload named `msedge.exe` at an untrusted location is not a browser here.
+fn is_trusted_browser(path: Option<&str>) -> bool {
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let leaf = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    SELF_SPAWN_BROWSER_IMAGES
+        .iter()
+        .any(|&browser| leaf.eq_ignore_ascii_case(browser))
+        && is_known_trusted(Some(path))
 }
