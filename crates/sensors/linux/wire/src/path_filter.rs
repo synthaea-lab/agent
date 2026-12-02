@@ -26,12 +26,13 @@
 //! not the only way to reach a real file through procfs — `/proc/self/root/...`
 //! and `/proc/self/cwd/...` resolve through the kernel exactly the same way
 //! (`/proc/self/root/etc/cron.d/x` *is* `/etc/cron.d/x`), and `self` isn't
-//! numeric, so [`is_proc_pid_root`]'s pid check never recognises it. Special-casing
-//! `self` (and `cwd`) would only chase the next alias; conditioning the whole
-//! `/proc/` prefix on write intent, like `/tmp/`, closes the class instead: a
-//! write/mutation reaching a real path through *any* procfs alias now always
-//! passes, and plain reads of procfs pseudo-files (`/proc/self/status`,
-//! `/proc/sys/...`) — the volume #325 was written to cut — stay filtered.
+//! numeric, so [`is_proc_pid_root`]'s pid check did not recognise it. Special-casing
+//! `self` would only chase the next alias, so conditioning the whole `/proc/` prefix on write
+//! intent, like `/tmp/`, closes the class for writes: a write/mutation reaching a real path
+//! through *any* procfs alias always passes, and plain reads of procfs pseudo-files
+//! (`/proc/self/status`, `/proc/sys/...`) — the volume #325 was written to cut — stay filtered.
+//! A *read* through an alias is let through by name instead (#357): [`is_proc_pid_root`]
+//! accepts `self` and `thread-self` besides a pid, and `cwd` besides `root`.
 //!
 //! [`is_filtered_path`] takes plain `(flags: i64, is_mutation: bool)` rather than a
 //! payload-carrying `enum` — an earlier version used `enum PathAccess { Open(i64),
@@ -71,8 +72,14 @@ fn is_write_intent(flags: i64) -> bool {
     flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | FLAGS_UNREAD) != 0
 }
 
-/// Whether `path` is `/proc/<pid>/root` or anything under it — a numeric pid
-/// segment, nothing else. `no_std`-safe: byte-slice parsing only, no allocation.
+/// Whether `path` is `/proc/<pid>/root` or `/proc/<pid>/cwd`, or anything under either: the
+/// kernel resolves both straight to a real file, so a read through them is a read of that file
+/// (#357). `<pid>` is a numeric segment, or `self` / `thread-self`, which name the caller's own
+/// process and thread (`/proc/self/root/etc/shadow` *is* `/etc/shadow`). `no_std`-safe:
+/// byte-slice parsing only, no allocation.
+///
+/// `fd/<n>/...` is left out: it needs the digit scan a second time, and the aliases it names
+/// (`/proc/self/fd/63` for a bash process substitution) are the volume the filter exists to cut.
 ///
 /// `.get()` throughout, never `path[i]`/`&path[a..b]`: a direct index/range panics
 /// (and generates a panic branch) on out-of-bounds, and the `no_std` bpfel target's
@@ -103,36 +110,59 @@ fn is_proc_pid_root(path: &[u8]) -> bool {
     if matches!(path.get(i), Some(&b'/')) {
         return true;
     }
-    let pid_start = i;
-    loop {
-        let Some(&b) = path.get(i) else {
-            return false;
-        };
-        if b == b'/' {
-            break;
+    // `self` and `thread-self` are fixed spellings: a few constant compares, no loop, so the
+    // pid scan below stays the one loop this function has.
+    if let Some(end) = names_own_process(path, i) {
+        i = end;
+    } else {
+        let pid_start = i;
+        loop {
+            let Some(&b) = path.get(i) else {
+                return false;
+            };
+            if b == b'/' {
+                break;
+            }
+            if !b.is_ascii_digit() {
+                return false;
+            }
+            i += 1;
         }
-        if !b.is_ascii_digit() {
+        if i == pid_start {
             return false;
         }
-        i += 1;
-    }
-    if i == pid_start {
-        return false;
     }
     // path[i] == b'/' here — the pid/root separator.
 
-    let root_start = i + 1;
-    if matches!(path.get(root_start), Some(&b'/')) {
+    let alias_start = i + 1;
+    if matches!(path.get(alias_start), Some(&b'/')) {
         return true;
     }
-    const ROOT: &[u8] = b"root";
-    let Some(root_slice) = path.get(root_start..root_start + ROOT.len()) else {
-        return false;
-    };
-    if root_slice != ROOT {
-        return false;
+    is_segment(path, alias_start, b"root") || is_segment(path, alias_start, b"cwd")
+}
+
+/// The index of the `/` that ends a `self` or `thread-self` segment starting at `start`, or
+/// `None` when the segment is neither (a pid, `selfish`, `self` without a `/` after it).
+fn names_own_process(path: &[u8], start: usize) -> Option<usize> {
+    const SELF: &[u8] = b"self";
+    const THREAD_SELF: &[u8] = b"thread-self";
+    // Written out, not looped over: this is inlined into every file program (see the module doc).
+    let end = start + SELF.len();
+    if path.get(start..end) == Some(SELF) && matches!(path.get(end), Some(&b'/')) {
+        return Some(end);
     }
-    matches!(path.get(root_start + ROOT.len()), None | Some(&b'/'))
+    let end = start + THREAD_SELF.len();
+    if path.get(start..end) == Some(THREAD_SELF) && matches!(path.get(end), Some(&b'/')) {
+        return Some(end);
+    }
+    None
+}
+
+/// Whether the segment at `start` is exactly `name`: followed by a `/` or by the end of the
+/// path, so `rootfs` is not `root`.
+fn is_segment(path: &[u8], start: usize, name: &[u8]) -> bool {
+    let end = start + name.len();
+    path.get(start..end) == Some(name) && matches!(path.get(end), None | Some(&b'/'))
 }
 
 /// Whether `path` (already known to start with `/sys/`) is a write to a cgroup control file that ends, freezes or starves the unit it
@@ -231,10 +261,10 @@ pub fn is_filtered_path(path: &[u8], flags: i64, is_mutation: bool) -> bool {
 /// - a symlink under a filtered prefix. Any user can plant one under `/tmp`, `/var/tmp` or
 ///   `/dev/shm` and read through it; only root can under `/dev` or `/sys`. Reads through it
 ///   are dropped. Writes and mutations under the tmp family pass by intent anyway.
-/// - a read through a procfs alias that `self` or a pid names: `/proc/self/root/etc/shadow`,
-///   `/proc/self/cwd/x`, `/proc/<pid>/fd/3/x`. Telling these from `/proc/self/status` takes
-///   more bytes of state per step than the verifier budget left by this scan allows
-///   (agent#357; agent#351 is the way to buy it back).
+/// - a read through a procfs descriptor alias, `/proc/self/fd/3/x` or `/proc/<pid>/fd/3/x`.
+///   Telling it from `/proc/self/fd/63` takes the digit scan a second time (agent#357, agent#351).
+///   `/proc/<pid|self>/root/...` and `/cwd/...` are not in this list: [`is_proc_pid_root`] lets
+///   them through.
 ///
 /// Telling either apart would take a lookup the probe cannot make, or a budget it does not
 /// have: that is the residual risk of a prefix filter.
@@ -409,7 +439,43 @@ mod tests {
 
     #[test]
     fn proc_non_numeric_segment_read_only_stays_filtered() {
-        assert!(is_filtered_path(b"/proc/self/root", 0, false));
+        assert!(is_filtered_path(b"/proc/selfish/root", 0, false));
+        assert!(is_filtered_path(b"/proc/thread-selfish/root", 0, false));
+        assert!(is_filtered_path(b"/proc/self", 0, false));
+    }
+
+    #[test]
+    fn proc_self_root_and_cwd_reads_are_not_filtered() {
+        // #357: `/proc/self/root/etc/shadow` is `/etc/shadow` to the kernel, and a read is
+        // what T1003.008 watches.
+        for path in [
+            &b"/proc/self/root"[..],
+            &b"/proc/self/root/etc/shadow"[..],
+            &b"/proc/thread-self/root/etc/shadow"[..],
+            &b"/proc/self/cwd"[..],
+            &b"/proc/self/cwd/x"[..],
+            &b"/proc/4242/cwd/x"[..],
+            &b"/proc/self//root/etc/shadow"[..],
+        ] {
+            assert!(!is_filtered_path(path, 0, false), "{path:?} dropped");
+        }
+    }
+
+    #[test]
+    fn proc_self_pseudo_file_reads_stay_filtered() {
+        // The volume the `/proc/` rule exists to cut.
+        for path in [
+            &b"/proc/self/status"[..],
+            &b"/proc/self/maps"[..],
+            &b"/proc/self/cmdline"[..],
+            &b"/proc/self/fd/63"[..],
+            &b"/proc/self/rootfs"[..],
+            &b"/proc/self/cwdx"[..],
+            &b"/proc/thread-self/stat"[..],
+            &b"/proc/sys/kernel/osrelease"[..],
+        ] {
+            assert!(is_filtered_path(path, 0, false), "{path:?} passed");
+        }
     }
 
     #[test]

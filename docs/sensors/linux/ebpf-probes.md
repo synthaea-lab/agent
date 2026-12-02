@@ -191,7 +191,8 @@ The path filter is conditioned on intent because `/tmp/`, `/var/tmp/` and `/dev/
 payload staging areas: a read-only open there is noise, but a write-intent open
 (`O_WRONLY|O_RDWR|O_CREAT|O_TRUNC`) or any delete, rename, chmod, chown or xattr change is the
 payload lifecycle. `/proc/` follows the same rule because `/proc/self/root/...` and
-`/proc/self/cwd/...` reach real files; a write through any procfs alias passes. A prefix is a
+`/proc/self/cwd/...` reach real files; a write through any procfs alias passes, and a read passes through
+`root` and `cwd` (#357). A prefix is a
 spelling, not a place: `/dev/../etc/cron.d/x` is `/etc/cron.d/x`, and with a directory open as
 fd 3, so is `/dev/fd/3/cron.d/x`. Before #350 such paths were dropped, writes and mutations
 included. A path the prefixes would drop now passes when its spelling can leave the prefix, or
@@ -203,9 +204,11 @@ or `..` counts: hidden names such as `/tmp/.X11-unix/X0` stay filtered.
 What the filter still cannot see:
 - a symlink under a filtered prefix. Any user can plant one under `/tmp`, `/var/tmp` or
   `/dev/shm`, and a read through it is dropped.
-- a read through a procfs alias named by `self` or a pid (`/proc/self/root/etc/shadow`,
-  `/proc/<pid>/fd/3/x`). Telling these from `/proc/self/status` needs more verifier budget
-  than the scan leaves (#357, #351).
+- a read through a procfs descriptor alias (`/proc/self/fd/3/x`, `/proc/<pid>/fd/3/x`). Telling it
+  from `/proc/self/fd/63`, which bash opens for every process substitution, needs the pid digit
+  scan a second time (#357, #351). `/proc/<pid>/root`, `/proc/<pid>/cwd` and their `self` and
+  `thread-self` spellings are let through for a read: they are a few constant compares after the
+  scan the filter already had.
 
 The filter takes two primitives `(flags: i64, is_mutation: bool)` rather than an enum, because an enum variant
 without payload leaves its payload slot uninitialised and the verifier rejects reading it.
