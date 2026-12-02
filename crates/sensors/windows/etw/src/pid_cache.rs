@@ -1,7 +1,11 @@
-//! The bounded pid -> (image path, incarnation, server silo) cache behind
+//! The bounded pid -> (image path, incarnation, server silo, token user) cache behind
 //! `SharedState::pids`, with the explicit `remove` a pid cache needs for PID recycling.
 
-use crate::{bounded_lru::BoundedLru, shed::ShedCounter};
+use std::sync::Mutex;
+
+use schema::User;
+
+use crate::{bounded_lru::BoundedLru, shed::ShedCounter, sync::LockExt};
 
 /// pid → full image path, process sequence number and server silo, never
 /// larger than its cap. Explicit [`Self::remove`] on
@@ -23,6 +27,8 @@ struct Entry {
     generation: Option<u64>,
     /// The server silo: 0 the host, `None` when it could not be read.
     silo: Option<u32>,
+    /// The token user, once a read of the live process succeeded; see [`user_or_read`].
+    user: Option<User>,
 }
 
 impl PidCache {
@@ -80,6 +86,7 @@ impl PidCache {
                 image_path,
                 generation,
                 silo,
+                user: None,
             },
         );
     }
@@ -105,6 +112,19 @@ impl PidCache {
         self.entries.get(&pid)?.silo
     }
 
+    /// The token user remembered for `pid`, without refreshing recency.
+    fn user(&self, pid: u32) -> Option<User> {
+        self.entries.peek(&pid)?.user.clone()
+    }
+
+    /// Remembers the token user of a cached `pid`; an uncached pid is left alone, so a
+    /// later process reusing the pid never inherits it.
+    fn remember_user(&mut self, pid: u32, user: User) {
+        if let Some(entry) = self.entries.get_mut(&pid) {
+            entry.user = Some(user);
+        }
+    }
+
     /// Deliberate retirement (`ProcessEnd`) — not counted as an eviction, since
     /// no information is lost.
     pub(crate) fn remove(&mut self, pid: u32) {
@@ -123,9 +143,81 @@ impl PidCache {
     }
 }
 
+/// The token user of `pid`: the one remembered for it, else what `read` gets from the live
+/// process, remembered when it succeeds. ETW delivers a record after the fact, so a short-lived
+/// process can have exited by the time its file record is handled: read then, its user was
+/// `Unknown`, and a rule that needs a Windows user skipped it (a cmd.exe writing an alternate
+/// data stream, 4 lab runs of 23, Windows 11, 2026-12-02). A process's primary token user does
+/// not change, so the first successful read holds for its life. The lock is released while
+/// `read` makes its system calls.
+pub(crate) fn user_or_read(
+    pids: &Mutex<PidCache>,
+    pid: u32,
+    read: impl FnOnce(u32) -> User,
+) -> User {
+    if let Some(user) = pids.lock_or_recover().user(pid) {
+        return user;
+    }
+    let user = read(pid);
+    if !matches!(user, User::Unknown) {
+        pids.lock_or_recover().remember_user(pid, user.clone());
+    }
+    user
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vagrant() -> User {
+        User::Windows {
+            sid: "S-1-5-21-1-2-3-1001".to_string(),
+            integrity_level: Some(0x3000),
+        }
+    }
+
+    #[test]
+    fn a_user_read_while_the_process_lived_is_kept_for_its_later_records() {
+        let pids = Mutex::new(PidCache::new(8));
+        pids.lock_or_recover()
+            .insert(42, r"C:\Windows\System32\cmd.exe".to_string(), None, None);
+        assert_eq!(user_or_read(&pids, 42, |_| vagrant()), vagrant());
+        let after_exit = user_or_read(&pids, 42, |_| User::Unknown);
+        assert_eq!(after_exit, vagrant());
+    }
+
+    #[test]
+    fn a_failed_read_is_not_remembered() {
+        let pids = Mutex::new(PidCache::new(8));
+        pids.lock_or_recover()
+            .insert(42, r"C:\Windows\System32\cmd.exe".to_string(), None, None);
+        assert_eq!(user_or_read(&pids, 42, |_| User::Unknown), User::Unknown);
+        assert_eq!(user_or_read(&pids, 42, |_| vagrant()), vagrant());
+    }
+
+    #[test]
+    fn a_recycled_pid_does_not_inherit_the_user_of_the_process_before_it() {
+        let pids = Mutex::new(PidCache::new(8));
+        pids.lock_or_recover()
+            .insert(42, r"C:\Windows\System32\cmd.exe".to_string(), None, None);
+        user_or_read(&pids, 42, |_| vagrant());
+        pids.lock_or_recover().insert(
+            42,
+            r"C:\Windows
+otepad.exe"
+                .to_string(),
+            None,
+            None,
+        );
+        assert_eq!(user_or_read(&pids, 42, |_| User::Unknown), User::Unknown);
+    }
+
+    #[test]
+    fn an_uncached_pid_is_read_every_time() {
+        let pids = Mutex::new(PidCache::new(8));
+        assert_eq!(user_or_read(&pids, 42, |_| vagrant()), vagrant());
+        assert_eq!(user_or_read(&pids, 42, |_| User::Unknown), User::Unknown);
+    }
 
     #[test]
     fn pid_cache_never_grows_past_its_cap() {

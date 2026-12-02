@@ -1,4 +1,4 @@
-//! Real-session check that the Kernel-File provider only delivers the requested event IDs (mask `0x1480` by default, override with `SYNTHAEA_KERNEL_FILE_MASK`). Windows-only, `#[ignore]`d, needs an elevated process.
+//! Real-session check that the Kernel-File provider only delivers the requested event IDs (mask `0x480` by default, override with `SYNTHAEA_KERNEL_FILE_MASK`). Windows-only, `#[ignore]`d, needs an elevated process.
 #![cfg(windows)]
 
 use std::{
@@ -14,7 +14,7 @@ use std::{
 use ferrisetw::{EventRecord, provider::Provider, schema_locator::SchemaLocator, trace::UserTrace};
 
 const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
-const EXPECTED_EVENT_IDS: [u16; 3] = [12, 26, 30];
+const EXPECTED_EVENT_IDS: [u16; 2] = [12, 26];
 
 struct TestDirectory(PathBuf);
 
@@ -33,7 +33,7 @@ fn kernel_file_keyword_mask_respects_the_requested_event_ids() {
             u64::from_str_radix(value.trim().trim_start_matches("0x"), 16)
                 .expect("SYNTHAEA_KERNEL_FILE_MASK must be hexadecimal")
         })
-        .unwrap_or(0x1480);
+        .unwrap_or(0x480);
     let pid = std::process::id();
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -20,7 +20,7 @@ use crate::{
     creation_cmdlines::{CreationCmdlines, OnDemandCmdlines},
     cross_process, etw_sessions, hcs, normalize,
     path_normalizer::PathNormalizer,
-    pid_cache::PidCache,
+    pid_cache::{self, PidCache},
     providers::{
         ALL_PROVIDERS, amsi_provider, audit_api_provider, bits_provider, creation_cmdline_provider,
         dns_provider, dotnet_provider, file_provider, ldap_provider, network_provider,
@@ -360,8 +360,9 @@ impl SharedState {
         EventMeta {
             pid,
             ppid,
-            // F-3: real token identity; Unknown when the process is gone/protected.
-            user: winapi::read_process_user(pid),
+            // F-3: real token identity; Unknown when the process is gone/protected and was
+            // never read while it lived.
+            user: pid_cache::user_or_read(&self.pids, pid, winapi::read_process_user),
             timestamp_ns,
             comm,
             container: self.container_of(pid, timestamp_ns),
