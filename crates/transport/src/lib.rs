@@ -46,6 +46,7 @@
 mod client;
 mod config;
 mod detection_upload;
+mod enrollment;
 mod error;
 mod event_limit;
 mod upload;
@@ -55,6 +56,9 @@ pub use config::TransportConfig;
 pub use detection_upload::{
     DetectionDrain, DetectionUploader, MAX_DETECTION_BODY_BYTES, QueuedDetection,
     fit_detection_to_limit,
+};
+pub use enrollment::{
+    EnrollmentKeyMaterial, EnrollmentResponse, RenewalResponse, generate_enrollment_key_material,
 };
 pub use error::{Result, TransportError};
 pub use upload::{EventDrain, EventUploader, UploadLoop, UploadStep};

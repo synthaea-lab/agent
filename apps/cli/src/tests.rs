@@ -71,3 +71,67 @@ fn lifting_a_suppression_that_was_not_there_says_nothing_changed() {
         "T1059.004 on 4242:bash was not suppressed; nothing changed"
     );
 }
+
+#[test]
+fn enroll_reads_the_token_hostname_and_force_flags() {
+    let cli = parse(&[
+        "enroll",
+        "--token",
+        "synenr_abc",
+        "--hostname",
+        "vm-01",
+        "--force",
+    ]);
+
+    let expected = EnrollArgs {
+        token: Some("synenr_abc".into()),
+        hostname: Some("vm-01".into()),
+        force: true,
+    };
+    assert!(matches!(cli.command, Command::Enroll(a) if a == expected));
+}
+
+#[test]
+fn enroll_defaults_to_no_token_no_hostname_and_no_force() {
+    let cli = parse(&["enroll"]);
+
+    let expected = EnrollArgs {
+        token: None,
+        hostname: None,
+        force: false,
+    };
+    assert!(matches!(cli.command, Command::Enroll(a) if a == expected));
+}
+
+#[test]
+fn a_token_flag_is_used_in_preference_to_the_environment() {
+    let args = EnrollArgs {
+        token: Some("from-flag".into()),
+        hostname: None,
+        force: false,
+    };
+
+    assert_eq!(resolve_enrollment_token(&args).unwrap(), "from-flag");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_written_private_key_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested").join("client.key");
+
+    write_private_key(
+        &path,
+        "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("BEGIN PRIVATE KEY")
+    );
+}
