@@ -40,23 +40,19 @@ const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
 /// Kernel-File manifest keyword bits for the event IDs handled below.
 const FILE_KEYWORD_CREATE: u64 = 0x80;
 const FILE_KEYWORD_DELETE_PATH: u64 = 0x400;
-const FILE_KEYWORD_CREATE_NEW_FILE: u64 = 0x1000;
-/// EID 12 Create, EID 26 `DeletePath`, and EID 30 `CreateNewFile` only.
+/// EID 12 Create and EID 26 `DeletePath` only.
 /// `FILE_EVENT_KEYWORDS` is the single source of truth for dispatched IDs.
-const FILE_KEYWORDS: u64 =
-    FILE_KEYWORD_CREATE | FILE_KEYWORD_DELETE_PATH | FILE_KEYWORD_CREATE_NEW_FILE;
-const FILE_EVENT_KEYWORDS: [(u16, u64); 3] = [
-    (12, FILE_KEYWORD_CREATE),
-    (26, FILE_KEYWORD_DELETE_PATH),
-    (30, FILE_KEYWORD_CREATE_NEW_FILE),
-];
+///
+/// Not EID 30 `CreateNewFile`: the kernel raises it *in addition to* the EID 12 of the same
+/// open whenever a file or stream is new, and that EID 12 already carries a creating
+/// disposition, so forwarding both reported every new file twice (`cmd /c type a > b:evil`
+/// raised two T1564.004 alerts, Windows 11 lab, 2026-12-02).
+const FILE_KEYWORDS: u64 = FILE_KEYWORD_CREATE | FILE_KEYWORD_DELETE_PATH;
+const FILE_EVENT_KEYWORDS: [(u16, u64); 2] =
+    [(12, FILE_KEYWORD_CREATE), (26, FILE_KEYWORD_DELETE_PATH)];
 
 /// The ids of [`FILE_EVENT_KEYWORDS`]: the provider's event-id filter.
-const FILE_EVENT_IDS: [u16; 3] = [
-    FILE_EVENT_KEYWORDS[0].0,
-    FILE_EVENT_KEYWORDS[1].0,
-    FILE_EVENT_KEYWORDS[2].0,
-];
+const FILE_EVENT_IDS: [u16; 2] = [FILE_EVENT_KEYWORDS[0].0, FILE_EVENT_KEYWORDS[1].0];
 
 fn file_event_keyword(event_id: u16) -> Option<u64> {
     FILE_EVENT_KEYWORDS
@@ -732,8 +728,7 @@ fn forward_udp_send(
 pub(crate) fn file_provider(sink: Arc<dyn EventSink>, state: Arc<SharedState>) -> Provider {
     let callback = move |record: &EventRecord, locator: &SchemaLocator| {
         let eid = record.event_id();
-        // 12=Create; 30=CreateNewFile; 26=DeletePath, for mark-of-the-web
-        // removal only.
+        // 12=Create; 26=DeletePath, for mark-of-the-web removal only.
         if file_event_keyword(eid).is_none() {
             return;
         }
@@ -763,13 +758,9 @@ pub(crate) fn file_provider(sink: Arc<dyn EventSink>, state: Arc<SharedState>) -
             return;
         }
 
-        let flags = if eid == 30 {
-            0o101 // CreateNewFile: create+write by definition
-        } else {
-            // Create: disposition in the high byte of CreateOptions.
-            let create_options: u32 = parser.try_parse("CreateOptions").unwrap_or(0x0100_0000);
-            normalize::disposition_to_flags((create_options >> 24) & 0xFF)
-        };
+        // Create: disposition in the high byte of CreateOptions.
+        let create_options: u32 = parser.try_parse("CreateOptions").unwrap_or(0x0100_0000);
+        let flags = normalize::disposition_to_flags((create_options >> 24) & 0xFF);
         if flags == 0 {
             return; // read-only open — of no interest for detection
         }
@@ -1382,8 +1373,19 @@ mod file_keyword_tests {
             );
             assert!(file_event_keyword(event_id).is_some());
         }
-        assert_eq!(FILE_KEYWORDS, 0x80 | 0x400 | 0x1000);
+        assert_eq!(FILE_KEYWORDS, 0x80 | 0x400);
         assert_eq!(file_event_keyword(10), None, "NameCreate is not handled");
+    }
+
+    /// Every new file also raises an EID 12 Create with a creating disposition, which is
+    /// forwarded; dispatching EID 30 too reported each new file twice.
+    #[test]
+    fn a_new_file_is_reported_by_its_create_alone_not_also_by_create_new_file() {
+        const CREATE_NEW_FILE: u16 = 30;
+        const CREATE_NEW_FILE_KEYWORD: u64 = 0x1000;
+        assert_eq!(file_event_keyword(CREATE_NEW_FILE), None);
+        assert_eq!(FILE_KEYWORDS & CREATE_NEW_FILE_KEYWORD, 0);
+        assert!(!FILE_EVENT_IDS.contains(&CREATE_NEW_FILE));
     }
 }
 

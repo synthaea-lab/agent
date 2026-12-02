@@ -100,6 +100,14 @@ impl<K: Eq + Hash + Copy, V> BoundedLru<K, V> {
         Some(&entry.0)
     }
 
+    /// A use that changes the value: refreshes recency like [`Self::get`].
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = tick;
+        Some(&mut entry.0)
+    }
+
     /// An inspection: leaves recency as it is.
     pub(crate) fn peek(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(value, _)| value)
