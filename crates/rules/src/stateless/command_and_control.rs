@@ -83,6 +83,13 @@ const HTTPS_PORT: u16 = 443;
 /// browsers (several ship `DoH` on by default and dial it themselves rather than
 /// through the OS resolver). Comparing against `comm` case-insensitively covers
 /// both the bare Linux/macOS name and the Windows `.exe` form.
+/// Chromium names its network threads `Chrome_ChildIOT` (the network service) and
+/// `Chrome_IOThread` (the browser process), and `comm` is the thread's name, not the binary's:
+/// the connection of a headless render arrives as `Chrome_ChildIOT` (`benign-browser-headless` on
+/// Rocky 9). Matched as a prefix. Like the exact names below it is a `comm`, so a process can claim
+/// it; the rule is Low and the exact browser names already accept that.
+const DOH_DOT_EXPECTED_COMM_PREFIXES: &[&str] = &["Chrome_"];
+
 const DOH_DOT_EXPECTED_COMMS: &[&str] = &[
     "systemd-resolved",
     "mDNSResponder",
@@ -151,6 +158,9 @@ pub(crate) fn check_doh_dot_connection(event: &ConnectEvent) -> Option<Alert> {
     if DOH_DOT_EXPECTED_COMMS
         .iter()
         .any(|&n| comm.eq_ignore_ascii_case(n))
+        || DOH_DOT_EXPECTED_COMM_PREFIXES
+            .iter()
+            .any(|p| comm.starts_with(p))
     {
         return None;
     }
