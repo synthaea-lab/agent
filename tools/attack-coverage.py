@@ -222,6 +222,13 @@ TECHNIQUE_TACTIC = {
     "T1087": "Discovery",
     "T1087.001": "Discovery",
     "T1222.002": "Defense Evasion",
+    "T1007": "Discovery",
+    "T1018": "Discovery",
+    "T1069.001": "Discovery",
+    "T1083": "Discovery",
+    "T1115": "Collection",
+    "T1133": "Initial Access",
+    "T1485": "Impact",
 }
 
 UNMAPPED_TACTIC = "Unmapped — add to TECHNIQUE_TACTIC"
