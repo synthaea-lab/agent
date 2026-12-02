@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::{
     config::TransportConfig,
+    enrollment::{EnrollmentRequestBody, EnrollmentResponse, RenewalRequestBody, RenewalResponse},
     error::{Result, TransportError},
 };
 
@@ -221,6 +222,43 @@ impl TransportClient {
             .into_body()
             .read_json()
             .map_err(|e| TransportError::InvalidResponse(e.to_string()))
+    }
+
+    /// Enrols the host: presents a one-time enrollment token and a CSR to `POST /api/v1/enroll`,
+    /// and returns the identity and certificate the server issued. This is the one call the agent
+    /// makes without a client certificate — it has none yet — so the client must be built with no
+    /// client cert (the server's CA is still trusted for the TLS handshake).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server rejects the token or CSR, or cannot be reached.
+    pub fn enroll(
+        &self,
+        token: &str,
+        csr_pem: &str,
+        hostname: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<EnrollmentResponse> {
+        let url = format!("{}/api/v1/enroll", self.config.server_url);
+        let body = EnrollmentRequestBody {
+            token,
+            csr: csr_pem,
+            hostname,
+            version,
+        };
+        self.post_json(&url, &body)
+    }
+
+    /// Renews the host's certificate: presents a fresh CSR to `POST /api/v1/enroll/renew` over the
+    /// certificate it already holds, and returns the new certificate. Unlike [`Self::enroll`], the
+    /// client must be built with the current client certificate (the route requires mTLS).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server rejects the CSR, or cannot be reached.
+    pub fn renew_certificate(&self, csr_pem: &str) -> Result<RenewalResponse> {
+        let url = format!("{}/api/v1/enroll/renew", self.config.server_url);
+        self.post_json(&url, &RenewalRequestBody { csr: csr_pem })
     }
 
     /// Returns the current configuration.

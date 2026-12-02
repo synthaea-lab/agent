@@ -48,6 +48,11 @@ pub enum TransportError {
     #[error("configuration error: {0}")]
     Config(String),
 
+    /// Generating the enrolment keypair or its certificate-signing request failed: a local crypto
+    /// error, not a network one, so it is never retryable.
+    #[error("enrollment key generation error: {0}")]
+    KeyGeneration(String),
+
     /// Events of a drained segment could not be shortened to the body limit (#1131). Nothing is
     /// lost silently: the segment is not acknowledged, so the next drain delivers it again, and
     /// only the attempt budget skips it, with a warning that counts what was dropped.

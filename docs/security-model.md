@@ -305,8 +305,22 @@ cause a panic.
   [`tests/private_ca.rs`](../crates/transport/tests/private_ca.rs).
 - **Identity.** The client certificate is the agent's identity, and the server derives the
   agent from that certificate. The `agent_id` field in request bodies is informational.
-- **Enrollment is not built.** No code issues, stores or renews the client certificate. An
-  operator places the cert and key on the host by hand. See
+- **Enrollment.** A host enrols itself with
+  [`cli enroll`](../apps/cli/src/main.rs): it generates an ECDSA P-256 keypair, signs a
+  certificate-signing request with it
+  ([`generate_enrollment_key_material`](../crates/transport/src/enrollment.rs)), and presents the
+  request with a one-time enrollment token to the server's `POST /api/v1/enroll`
+  ([`TransportClient::enroll`](../crates/transport/src/client.rs)). This is the one call the agent
+  makes without a client certificate — it has none yet — so it trusts only the server's CA for the
+  handshake and carries no client identity. The server names the agent (the host never chooses its
+  own CN) and returns the signed certificate, which `cli enroll` writes to `server.mtls_cert` and
+  the key to `server.mtls_key` (owner-only on Unix). The private key never leaves the host. The
+  server returns the enrollment CA its certificate chains to, which is *not* written over
+  `server.ca_cert` (that bundle verifies the server's own TLS certificate, a different CA). Renewal
+  over the existing certificate is wired on the server (`POST /api/v1/enroll/renew`,
+  [`TransportClient::renew_certificate`](../crates/transport/src/client.rs)); scheduling it and
+  reloading the identity in the running agent without a restart are the next step, not yet built.
+  An operator may still place the cert and key by hand instead. See
   [#56](https://github.com/synthaea-lab/agent/issues/56) (operator guide) and
   [#79](https://github.com/synthaea-lab/agent/issues/79) (install-to-enroll acceptance run).
 - **Peer-to-peer mesh.** The mesh is a [design](planned.md#peer-mesh)

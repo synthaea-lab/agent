@@ -6,11 +6,16 @@
 //! holds no privileges of its own and works on headless hosts where no
 //! UI ships.
 //!
-//! Two families of subcommands:
+//! Three families of subcommands:
 //!
 //! - **`config`** — the local install configuration: `config init`
 //!   writes the committed default template, `config check` / `config
 //!   path` inspect it. No network involved. Cheap, always available.
+//! - **`enroll`** — one HTTPS call to the control plane that enrols the
+//!   host: it generates the keypair, presents a one-time token and a
+//!   certificate-signing request, and writes the certificate the server
+//!   issues to the `server.mtls_cert` / `server.mtls_key` paths. Run once
+//!   per host, before starting the agent.
 //! - **`status` / `health` / `detections` / `policy` / `suppress` /
 //!   `unsuppress`** — IPC calls to
 //!   the running agent, over the endpoint declared in the config
@@ -90,6 +95,34 @@ enum Command {
 
     /// Lift a suppression made with `suppress`.
     Unsuppress(SuppressionTarget),
+
+    /// Enrol this host with the control plane. Generates a keypair, presents a
+    /// one-time enrollment token and a certificate-signing request to the
+    /// server, and writes the certificate the server issues to the
+    /// `server.mtls_cert` / `server.mtls_key` paths from `agent.toml`. Run once
+    /// per host, before starting the agent; the server names the agent (the
+    /// host does not choose its own identity).
+    Enroll(EnrollArgs),
+}
+
+/// Arguments to `enroll`.
+#[derive(Args, Debug, PartialEq, Eq)]
+struct EnrollArgs {
+    /// The one-time enrollment token an admin minted. If omitted, it is read
+    /// from the `SYNTHAEA_ENROLL_TOKEN` environment variable, which keeps the
+    /// secret out of the shell history and the process list.
+    #[arg(long, value_name = "TOKEN")]
+    token: Option<String>,
+
+    /// A hostname to show in the console for this agent. Optional; the server
+    /// stores it only for display.
+    #[arg(long, value_name = "NAME")]
+    hostname: Option<String>,
+
+    /// Overwrite an existing certificate and key. Without it, `enroll` refuses
+    /// to clobber the identity of an already-enrolled host.
+    #[arg(long)]
+    force: bool,
 }
 
 /// One technique on one entity: what `suppress` silences and `unsuppress` restores.
@@ -192,6 +225,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Command::Enroll(args) => cmd_enroll(cli.config.as_deref(), &args),
     }
 }
 
@@ -236,6 +270,113 @@ fn cmd_config_check(cli_arg: Option<&std::path::Path>) -> anyhow::Result<()> {
 fn cmd_config_path(cli_arg: Option<&std::path::Path>) -> anyhow::Result<()> {
     let d = config::discover(cli_arg)?;
     println!("{}", d.path.display());
+    Ok(())
+}
+
+// ── `enroll` — local, sync: one HTTPS call to the control plane ───────────
+
+fn cmd_enroll(cli_arg: Option<&std::path::Path>, args: &EnrollArgs) -> anyhow::Result<()> {
+    let cfg = config::load(cli_arg)?;
+    let token = resolve_enrollment_token(args)?;
+
+    let cert_path = &cfg.server.mtls_cert;
+    let key_path = &cfg.server.mtls_key;
+    if !args.force {
+        for path in [cert_path, key_path] {
+            if path.exists() {
+                anyhow::bail!(
+                    "{} already exists; this host looks enrolled. Re-run with --force to replace its identity.",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let mut transport_config =
+        transport::TransportConfig::new(cfg.server.control_plane_url.clone());
+    if let Some(ca_cert) = &cfg.server.ca_cert {
+        transport_config = transport_config.with_ca_cert(ca_cert.clone());
+    }
+    let client = transport::TransportClient::new(transport_config)?;
+
+    let material = transport::generate_enrollment_key_material()?;
+    let response = client.enroll(
+        &token,
+        &material.csr_pem,
+        args.hostname.as_deref(),
+        Some(env!("CARGO_PKG_VERSION")),
+    )?;
+
+    // The key is written first, 0600: if the certificate write fails, the host still holds the key
+    // its enrolled identity depends on. The server's `caCertificatePem` is the enrollment CA that
+    // signs client certificates, not the server-TLS CA in `server.ca_cert`, so it is not written
+    // there — the agent presents its certificate and key, and nginx verifies against its own copy.
+    write_private_key(key_path, &material.private_key_pem)?;
+    write_certificate(cert_path, &response.certificate_pem)?;
+
+    println!(
+        "Enrolled as {} (agent {}) in ring {}.",
+        response.enrollment_id, response.agent_id, response.ring
+    );
+    println!("Certificate valid until {}.", response.not_after);
+    println!("  key  -> {}", key_path.display());
+    println!("  cert -> {}", cert_path.display());
+    println!("Start the agent to connect; it will present this certificate.");
+    Ok(())
+}
+
+/// The enrollment token from `--token`, else `SYNTHAEA_ENROLL_TOKEN`. A missing token is a
+/// copy-pasteable error, not a prompt: enrol runs unattended in provisioning scripts.
+fn resolve_enrollment_token(args: &EnrollArgs) -> anyhow::Result<String> {
+    if let Some(token) = &args.token {
+        return Ok(token.clone());
+    }
+    std::env::var("SYNTHAEA_ENROLL_TOKEN").map_err(|_| {
+        anyhow::anyhow!("no enrollment token: pass --token <TOKEN> or set SYNTHAEA_ENROLL_TOKEN")
+    })
+}
+
+/// Writes the private key, owner-read/write only on Unix, creating parent directories. The key is
+/// the host's credential, so its mode is set at creation, never widened by a later `chmod`.
+fn write_private_key(path: &std::path::Path, pem: &str) -> anyhow::Result<()> {
+    create_parent_dirs(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| anyhow::anyhow!("cannot write the key {}: {e}", path.display()))?;
+        use std::io::Write;
+        file.write_all(pem.as_bytes())
+            .map_err(|e| anyhow::anyhow!("cannot write the key {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, pem)
+            .map_err(|e| anyhow::anyhow!("cannot write the key {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes the certificate, creating parent directories. The certificate is not secret.
+fn write_certificate(path: &std::path::Path, pem: &str) -> anyhow::Result<()> {
+    create_parent_dirs(path)?;
+    std::fs::write(path, pem)
+        .map_err(|e| anyhow::anyhow!("cannot write the certificate {}: {e}", path.display()))
+}
+
+fn create_parent_dirs(path: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!("cannot create the directory {}: {e}", parent.display())
+        })?;
+    }
     Ok(())
 }
 

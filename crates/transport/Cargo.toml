@@ -20,6 +20,10 @@ serde_json = { workspace = true }
 # HTTP client (TLS via rustls is default in v3)
 ureq = { version = "3", features = ["json"] }
 
+# Enrolment keypair + CSR generation. The `ring` backend matches ureq's rustls provider, so the
+# agent links one crypto library, not two (no aws-lc-rs); `pem` gives PEM serialization.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
 # Error handling
 thiserror = { workspace = true }
 
