@@ -306,12 +306,12 @@ impl LinuxSensor {
             ),
         }
 
-        // The same processes' image paths, so the first child of an already-running
-        // parent resolves `parent_image_path` too (#768).
+        // The same processes' image paths and command lines, so the first child of an
+        // already-running parent resolves `parent_image_path` and `parent_cmdline` too (#768).
         let mut parent_images =
             ParentImages::new(IMAGE_CACHE_CAP).with_totals(Arc::clone(&self.evictions));
-        for (pid, generation, image) in read_proc_images(IMAGE_CACHE_CAP) {
-            parent_images.prime(pid, generation, image);
+        for primed in read_proc_images(IMAGE_CACHE_CAP) {
+            parent_images.prime(primed.pid, primed.generation, primed.image, &primed.cmdline);
         }
         tracing::info!(
             primed = parent_images.len(),

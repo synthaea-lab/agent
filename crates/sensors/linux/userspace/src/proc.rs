@@ -219,11 +219,23 @@ pub(crate) fn primed_generation(stat: &str) -> u64 {
     parse_stat_starttime(stat).map_or(0, |ticks| ticks | sensor_linux_wire::PRIMED_GENERATION_BIT)
 }
 
-/// Every running process's `(pid, primed generation, executable path)`, read from
-/// `/proc`, for seeding the parent-image cache (#768). Best effort: a process that
+/// A process running when the agent starts, as the parent-image cache is primed with it (#768).
+pub(crate) struct PrimedImage {
+    pub(crate) pid: u32,
+    /// [`primed_generation`] of its `stat`.
+    pub(crate) generation: u64,
+    /// `/proc/<pid>/exe`.
+    pub(crate) image: String,
+    /// `/proc/<pid>/cmdline` joined with spaces as `normalize::exec` renders an exec's, read
+    /// only as far as the cache keeps it; empty when unreadable.
+    pub(crate) cmdline: String,
+}
+
+/// Every running process's pid, primed generation, executable path and command line, read
+/// from `/proc`, for seeding the parent-image cache (#768). Best effort: a process that
 /// vanishes mid-scan, a kernel thread (no `exe`) or an unreadable link is skipped, and
 /// so is one whose stamp is unknown. Stops after `limit` entries.
-pub(crate) fn read_proc_images(limit: usize) -> Vec<(u32, u64, String)> {
+pub(crate) fn read_proc_images(limit: usize) -> Vec<PrimedImage> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -247,7 +259,18 @@ pub(crate) fn read_proc_images(limit: usize) -> Vec<(u32, u64, String)> {
         };
         let generation = primed_generation(&stat);
         if generation != 0 {
-            images.push((pid, generation, exe.to_string_lossy().into_owned()));
+            let cmdline = read_capped(
+                &format!("/proc/{pid}/cmdline"),
+                crate::parent_image::PARENT_CMDLINE_CACHE_BYTES,
+            )
+            .map(|blob| parse_proc_cmdline(&blob).join(" "))
+            .unwrap_or_default();
+            images.push(PrimedImage {
+                pid,
+                generation,
+                image: exe.to_string_lossy().into_owned(),
+                cmdline,
+            });
         }
     }
     images
@@ -587,15 +610,20 @@ mod tests {
     #[test]
     fn the_running_test_process_is_among_the_primed_images_with_a_primed_stamp() {
         let images = read_proc_images(usize::MAX);
-        let (_, generation, image) = images
+        let own = images
             .iter()
-            .find(|(pid, _, _)| *pid == std::process::id())
+            .find(|p| p.pid == std::process::id())
             .expect("this process is listed");
-        assert_ne!(generation & sensor_linux_wire::PRIMED_GENERATION_BIT, 0);
+        assert_ne!(own.generation & sensor_linux_wire::PRIMED_GENERATION_BIT, 0);
         assert_eq!(
-            std::path::Path::new(image),
+            std::path::Path::new(&own.image),
             std::env::current_exe().unwrap().as_path()
         );
+        // The test harness runs with its own path as argv[0]: the primed command line is the
+        // one a child of this process would be told its parent ran.
+        let argv0 = std::env::args().next().unwrap();
+        assert!(own.cmdline.starts_with(&argv0), "{}", own.cmdline);
+        assert!(own.cmdline.len() <= crate::parent_image::PARENT_CMDLINE_CACHE_BYTES);
     }
 
     #[test]
@@ -611,10 +639,10 @@ mod tests {
         assert_eq!(seeded.generation, Some(primed_generation(&stat)));
         let primed = read_proc_images(usize::MAX)
             .into_iter()
-            .find(|(pid, _, _)| *pid == own)
+            .find(|p| p.pid == own)
             .unwrap();
-        assert_eq!(seeded.generation, Some(primed.1));
-        assert_eq!(seeded.image.as_deref(), Some(primed.2.as_str()));
+        assert_eq!(seeded.generation, Some(primed.generation));
+        assert_eq!(seeded.image.as_deref(), Some(primed.image.as_str()));
         let expected_comm = std::fs::read_to_string("/proc/self/comm").unwrap();
         assert_eq!(seeded.comm, expected_comm.trim_end());
     }

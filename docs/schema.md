@@ -158,8 +158,9 @@ carries several fields with specific rules:
   `Some(n)` when `n` bytes between a head and a tail window were not read, and
   `None` when the size is unknown. A rule must never read `false` or `None` as
   "complete".
-- `parent_comm`, `parent_image_path` are captured at exec time, because joining
-  on `ppid` later races against pid reuse.
+- `parent_comm`, `parent_image_path` and `parent_cmdline` are captured at exec
+  time, because joining on `ppid` later races against pid reuse. `parent_cmdline`
+  may be a prefix: a sensor bounds what it remembers per process (1 KiB on Linux).
 - `sha256`, `signature`, and the PE version-resource fields
   (`original_file_name`, `company_name`, `file_description`, `product_name`) are
   filled by enrichment, not by sensors. `image_file_id` (Windows) lets the

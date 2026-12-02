@@ -52,6 +52,7 @@ pub fn exec_event(evt: &AuditEvent, timestamp_ns: u64) -> Event {
         argv_omitted_bytes: (!cmdline_truncated).then_some(0),
         parent_comm: None, // HONEST: audit doesn't track parent
         parent_image_path: None,
+        parent_cmdline: None,
         spoofed_parent_pid: None, // T1134.004 is Windows-only; the creator is not observable here
         sha256: None,             // Filled by enrichment
         signature: None,

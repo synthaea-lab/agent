@@ -23,6 +23,9 @@ struct Sample {
     /// The parent process image, for the rules that key on lineage (`ParentImage`).
     #[serde(default)]
     parentimage: Option<String>,
+    /// The parent process command line, for the rules that key on it (`ParentCommandLine`).
+    #[serde(default)]
+    parentcommandline: Option<String>,
     /// Why this event is in the file; for a negative sample, which boundary it probes.
     #[serde(default)]
     #[allow(dead_code)]
@@ -52,6 +55,7 @@ fn exec(sample: &Sample) -> ExecEvent {
         image_path: sample.image.clone(),
         cmdline: sample.cmdline.clone(),
         parent_image_path: sample.parentimage.clone(),
+        parent_cmdline: sample.parentcommandline.clone(),
         ..schema::fixtures::exec()
     }
 }
@@ -348,6 +352,7 @@ fn the_local_and_remote_shell_service_rules_split_on_the_unc_argument() {
             image: "C:\\Windows\\System32\\sc.exe".into(),
             cmdline: cmdline.into(),
             parentimage: None,
+            parentcommandline: None,
             note: None,
         };
         engine
@@ -387,6 +392,7 @@ fn titles_for(engine: &SigmaEngine, parent: Option<&str>, image: &str) -> Vec<St
         image: image.into(),
         cmdline: "x".into(),
         parentimage: parent.map(Into::into),
+        parentcommandline: None,
         note: None,
     };
     engine

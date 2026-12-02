@@ -113,12 +113,14 @@ stops one byte past it so the cut is detectable without copying a 2 MiB padded a
 carries secrets. This read has the drain-time race the argv read used to have; a process that is
 gone yields nothing.
 
-### Parent image
+### Parent image and command line
 
 The probe knows the parent's comm but not its path, and comm is whatever the process named itself.
 [`ParentImages`](../../../crates/sensors/linux/userspace/src/parent_image.rs) remembers
 `(pid, generation) → image` from every exec event and fills `parent_image_path` on a child's exec
-with what its parent was running.
+with what its parent was running. The exec's command line is kept beside the image, cut to
+`PARENT_CMDLINE_CACHE_BYTES` (1 KiB, so the cap bounds the cache to about 32 MiB), and fills
+`parent_cmdline` the same way; an empty one (the drain lost the `/proc` race) gives `None`.
 
 - A parent whose generation is unknown on either side, or differs from the recorded one, resolves
   to `None`.
@@ -127,7 +129,7 @@ with what its parent was running.
   parent never exec'd (`parent_execd == 0`) and the forker's image was already in place when the
   parent forked (the image's exec time is stored and compared with the parent's fork time). One
   case it cannot see: a subshell that did exec, if that exec event was lost.
-- Processes running at start are primed from `/proc/<pid>/exe`
+- Processes running at start are primed from `/proc/<pid>/exe` and `/proc/<pid>/cmdline`
   ([`read_proc_images`](../../../crates/sensors/linux/userspace/src/proc.rs)).
 - There is no exit event on this path, so entries are replaced or evicted. At the cap
   ([`IMAGE_CACHE_CAP`](../../../crates/sensors/linux/userspace/src/parent_image.rs), 32 768) a batch

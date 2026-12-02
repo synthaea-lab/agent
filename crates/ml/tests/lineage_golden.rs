@@ -43,6 +43,7 @@ fn event_from_json(value: &Value) -> ExecEvent {
         argv: vec![],
         parent_comm,
         parent_image_path,
+        parent_cmdline: None,
         spoofed_parent_pid: None,
         sha256: None,
         signature: None,
