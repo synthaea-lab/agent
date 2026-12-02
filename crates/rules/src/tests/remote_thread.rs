@@ -108,6 +108,27 @@ fn a_thread_into_the_system_process_is_the_kernels_and_silent() {
 }
 
 #[test]
+fn a_thread_starting_in_kernel_space_is_the_kernels_and_silent() {
+    let mut state = state_with_creator(INJECTOR_PID, r"C:\Windows\System32\svchost.exe");
+    let event = RemoteThreadEvent {
+        target_image_path: Some("Memory Compression".to_string()),
+        start_address: 0xffff_f804_9725_2510,
+        ..remote_thread(INJECTOR_PID, None, TARGET_PID, 0)
+    };
+    assert!(state.on_remote_thread(&event).is_empty());
+}
+
+#[test]
+fn a_thread_starting_at_the_top_of_user_space_still_alerts() {
+    let mut state = RuleState::new();
+    let event = RemoteThreadEvent {
+        start_address: 0x0000_7fff_ffff_0000,
+        ..remote_thread(INJECTOR_PID, None, TARGET_PID, 0)
+    };
+    assert_eq!(state.on_remote_thread(&event).len(), 1);
+}
+
+#[test]
 fn csrss_at_its_system_path_starting_a_console_control_thread_is_silent() {
     let mut state = state_with_creator(600, CSRSS);
     assert!(

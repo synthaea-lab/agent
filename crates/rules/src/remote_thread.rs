@@ -9,13 +9,20 @@
 //! - a thread into `System` (pid 4): a kernel thread a driver started while running on a user
 //!   process's thread, which no user-mode caller can do with a handle;
 //! - `csrss.exe` at its system path: the Win32 subsystem starts the console control routine
-//!   (`CtrlRoutine`) as a thread in a console process on Ctrl+C or a window close.
+//!   (`CtrlRoutine`) as a thread in a console process on Ctrl+C or a window close;
+//! - a thread whose start address is in kernel space: the sensor reports the kernel's
+//!   `StartAddr` only when the thread has no user-mode start (`Win32StartAddr` 0), and
+//!   `CreateRemoteThread`/`NtCreateThreadEx` refuse a start outside user space, so no
+//!   user-mode injector can produce one. The memory manager's threads in `Memory Compression`
+//!   are of this kind.
 //!
 //! Measured on the Windows 11 lab (build 26200, 2026-12-01): the event logs of 49 scenario runs
 //! (one agent each, about 20 minutes in all) held one remote thread, from `taskhostw.exe` into
-//! `System`. An earlier live run (14 min of ordinary use) saw `svchost.exe` start two; which
-//! service is unknown, so it is not excluded. The start address is reported, never judged: the
-//! creator chooses it.
+//! `System`. On 2026-12-02, 23 runs held 9 such threads (`svchost.exe` into `Memory
+//! Compression` six times, `svchost.exe` and `taskhostw.exe` into `System` three times), every
+//! one starting in kernel space, against the five user-space starts of `remote-thread-inject`.
+//! Otherwise the start address is reported, never judged: inside user space the creator
+//! chooses it.
 
 use schema::{RemoteThreadEvent, detection::Severity};
 
@@ -36,10 +43,15 @@ const SYSTEM_PID: u32 = 4;
 /// console processes.
 const CSRSS_HOME: &[&str] = &["windows", "system32", "csrss.exe"];
 
+/// The lowest kernel-space address on 64-bit Windows (x64 and ARM64): user space ends below
+/// 128 TiB, so a start address at or above it is not one a user-mode caller can give.
+const KERNEL_SPACE_START: u64 = 0x0000_8000_0000_0000;
+
 /// Whether a remote thread started by `creator_image` into `event`'s owner is expected
-/// operating-system behaviour. Only a full image decides, never `comm`.
+/// operating-system behaviour. Only a full image or the kernel decides, never `comm`.
 fn is_expected(event: &RemoteThreadEvent, creator_image: Option<&str>) -> bool {
     event.target_pid == SYSTEM_PID
+        || event.start_address >= KERNEL_SPACE_START
         || creator_image.is_some_and(|image| is_image_at(image, CSRSS_HOME))
 }
 
