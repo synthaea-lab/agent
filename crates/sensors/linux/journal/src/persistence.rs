@@ -12,6 +12,9 @@
 //! A unit a `systemd --user` manager starts is looked up in the user unit directories, not the
 //! system ones: Rocky and Fedora ship `grub-boot-success.service` in `/usr/lib/systemd/user`,
 //! and read against the system directories it had no file and passed for a transient unit.
+//! A transient unit is a finding too, except the one a package trigger makes to start
+//! `man-db-cache-update` ([`BENIGN_TRANSIENT_EXEC_STARTS`]), read from the unit's own file, or from
+//! the manager's message when the unit has already ended ([`BENIGN_TRANSIENT_MESSAGE_ENDS`]).
 //! `.scope` and `.slice` units are never reported: the manager builds them at run time, no unit
 //! file defines one and none survives a boot, so a login session (`session-14.scope`) is not
 //! persistence, however many a host opens.
@@ -48,7 +51,37 @@ pub trait UnitDefinitions {
         let _ = user_manager;
         self.last_changed_secs(unit)
     }
+
+    /// The `ExecStart=` line of the transient unit `unit`, as the manager wrote it, or `None`
+    /// when there is no transient file (the unit is gone, or never was one). The default knows
+    /// no transient units.
+    fn transient_exec_start(&self, unit: &str) -> Option<String> {
+        let _ = unit;
+        None
+    }
 }
+
+/// The only transient commands that are not a finding: what a package trigger runs through
+/// `systemd-run` to start a distribution unit. `man-db`'s trigger (`man-db.spec`) runs
+/// `systemd-run /usr/bin/systemctl start man-db-cache-update` whenever a package ships a man
+/// page, so every `dnf install` of one made a `run-r<hex>.service` that raised T1543.002
+/// (`benign-dnf-install` on Rocky 9). The line is what the manager wrote from the real argv, not
+/// the unit's `Description=`, which `systemd-run --description` lets anyone choose. Matched
+/// whole: the command only starts a unit the distribution defines, so running it gains nothing.
+const BENIGN_TRANSIENT_EXEC_STARTS: &[&str] =
+    &[r#""/usr/bin/systemctl" "start" "man-db-cache-update""#];
+
+/// How the manager's `Started <unit> - <description>.` message ends for that same command: the
+/// description is the command line (`/usr/bin/systemctl start man-db-cache-update`), with a
+/// `[systemd-run] ` prefix from systemd 258 on.
+///
+/// Used only when the unit is already gone, so its file cannot be read. The man-db unit lives
+/// 0.2 to 0.6 s and the journal record reaches the tracker later than that (Fedora 43: 1 of the 2
+/// units of an install, lab 2026-12-02). A unit that has ended cannot persist, and one that is
+/// still loaded is judged on its real `ExecStart=`, so a payload that keeps running behind a
+/// borrowed `--description` is still reported. What the description lets through is a transient
+/// unit that ended before the agent looked.
+const BENIGN_TRANSIENT_MESSAGE_ENDS: &[&str] = &[" /usr/bin/systemctl start man-db-cache-update."];
 
 /// Reports the first start of each unit whose definition is new on the host.
 pub struct UnitPersistenceTracker<D = HostUnitDefinitions> {
@@ -129,11 +162,26 @@ impl<D: UnitDefinitions> UnitPersistenceTracker<D> {
     /// Whether `unit`, started at `record`'s time, was defined recently or by no file.
     fn is_new_on_the_host(&self, unit: &str, record: &JournalRecord) -> bool {
         let started_secs = record.realtime_us / 1_000_000;
-        self.definitions
+        match self
+            .definitions
             .last_changed_secs_for(unit, record.from_user_manager)
-            .is_none_or(|changed_secs| {
+        {
+            Some(changed_secs) => {
                 started_secs.saturating_sub(changed_secs) <= RECENTLY_DEFINED_SECS
-            })
+            }
+            // No file defines it: a transient unit. Only the system manager's are read, and a
+            // unit whose file is gone by now stays a finding.
+            None => {
+                record.from_user_manager
+                    || match self.definitions.transient_exec_start(unit) {
+                        Some(line) => !BENIGN_TRANSIENT_EXEC_STARTS.contains(&line.as_str()),
+                        // Gone already: only the manager's own message is left to read.
+                        None => !BENIGN_TRANSIENT_MESSAGE_ENDS
+                            .iter()
+                            .any(|end| record.message.ends_with(end)),
+                    }
+            }
+        }
     }
 }
 
@@ -208,7 +256,28 @@ impl UnitDefinitions for HostUnitDefinitions {
             unit,
         )
     }
+
+    fn transient_exec_start(&self, unit: &str) -> Option<String> {
+        // A unit name is a file name: refuse anything that would walk out of the directory.
+        if unit.is_empty() || unit.contains('/') || unit.starts_with('.') {
+            return None;
+        }
+        let file =
+            std::fs::read_to_string(std::path::Path::new(TRANSIENT_DIRECTORY).join(unit)).ok()?;
+        // The manager writes an empty `ExecStart=` to reset the list, then the command: the
+        // last non-empty one is the command, and only a unit with a single command qualifies.
+        let mut commands = file
+            .lines()
+            .filter_map(|line| line.strip_prefix("ExecStart="))
+            .filter(|command| !command.is_empty());
+        let command = commands.next()?;
+        commands.next().is_none().then(|| command.to_string())
+    }
 }
+
+/// Where the system manager keeps the units `systemd-run` creates, for as long as they are loaded.
+#[cfg(unix)]
+const TRANSIENT_DIRECTORY: &str = "/run/systemd/transient";
 
 /// The newest change among the files that define `unit` in any of `directories`.
 #[cfg(unix)]
@@ -372,6 +441,104 @@ mod tests {
         };
         let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
         assert!(tracker.observe(&record, &event).is_some());
+    }
+
+    /// Every unit is transient and runs this command.
+    struct TransientRunning(&'static str);
+
+    impl UnitDefinitions for TransientRunning {
+        fn last_changed_secs(&self, _unit: &str) -> Option<u64> {
+            None
+        }
+
+        fn transient_exec_start(&self, _unit: &str) -> Option<String> {
+            Some(self.0.to_string())
+        }
+    }
+
+    #[test]
+    fn the_transient_unit_of_the_man_db_trigger_is_not_reported() {
+        let record = record_with(&[]);
+        let event = JournalEvent::UnitStarted {
+            unit: Some("run-r7aab9228e5194edea8073de53d495faf.service".into()),
+        };
+        let mut tracker = UnitPersistenceTracker::reading(TransientRunning(
+            r#""/usr/bin/systemctl" "start" "man-db-cache-update""#,
+        ));
+        assert!(tracker.observe(&record, &event).is_none());
+    }
+
+    #[test]
+    fn a_transient_unit_running_anything_else_is_still_reported() {
+        let record = record_with(&[]);
+        let event = JournalEvent::UnitStarted {
+            unit: Some("run-r1234.service".into()),
+        };
+        for command in [
+            r#""/tmp/payload""#,
+            r#""/usr/bin/systemctl" "start" "man-db-cache-update" "x""#,
+            r#""/usr/bin/systemctl" "start" "sshd""#,
+            r#""/usr/bin/systemctl" "start" "man-db-cache-update-evil""#,
+            "",
+        ] {
+            let mut tracker = UnitPersistenceTracker::reading(TransientRunning(command));
+            assert!(tracker.observe(&record, &event).is_some(), "{command}");
+        }
+    }
+
+    fn man_db_unit_started(message: &str) -> (JournalRecord, JournalEvent) {
+        (
+            record_with(&[("MESSAGE", message)]),
+            JournalEvent::UnitStarted {
+                unit: Some("run-p1515-i12468.service".into()),
+            },
+        )
+    }
+
+    #[test]
+    fn an_ended_man_db_transient_unit_is_not_reported_on_either_systemd_wording() {
+        // The unit lived 170 ms and its file is gone when the record is read.
+        for message in [
+            "Started run-p1515-i12468.service - [systemd-run] /usr/bin/systemctl start man-db-cache-update.",
+            "Started /usr/bin/systemctl start man-db-cache-update.",
+        ] {
+            let (record, event) = man_db_unit_started(message);
+            let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
+            assert!(tracker.observe(&record, &event).is_none(), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_ended_transient_unit_with_another_message_is_still_reported() {
+        for message in [
+            "Started run-p1515-i12468.service - /tmp/payload.",
+            "Started run-p1515-i12468.service - /usr/bin/systemctl start man-db-cache-update-evil.",
+            "Started run-p1515-i12468.service - /usr/bin/systemctl start man-db-cache-update.x",
+            "",
+        ] {
+            let (record, event) = man_db_unit_started(message);
+            let mut tracker = UnitPersistenceTracker::reading(NoUnitFile);
+            assert!(tracker.observe(&record, &event).is_some(), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_loaded_transient_unit_is_judged_on_its_command_not_on_its_description() {
+        // A payload that keeps running behind the man-db description: the file is readable, so
+        // the real command decides.
+        let (record, event) = man_db_unit_started(
+            "Started run-p1515-i12468.service - [systemd-run] /usr/bin/systemctl start man-db-cache-update.",
+        );
+        let mut tracker = UnitPersistenceTracker::reading(TransientRunning(r#""/tmp/payload""#));
+        assert!(tracker.observe(&record, &event).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_unit_name_cannot_walk_out_of_the_transient_directory() {
+        for unit in ["", "../../etc/passwd", "a/b.service", ".hidden.service"] {
+            assert!(HostUnitDefinitions.transient_exec_start(unit).is_none());
+        }
     }
 
     fn started_by_the_user_manager(unit: &str) -> (JournalRecord, JournalEvent) {

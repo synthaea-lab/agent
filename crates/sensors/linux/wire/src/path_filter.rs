@@ -26,12 +26,13 @@
 //! not the only way to reach a real file through procfs — `/proc/self/root/...`
 //! and `/proc/self/cwd/...` resolve through the kernel exactly the same way
 //! (`/proc/self/root/etc/cron.d/x` *is* `/etc/cron.d/x`), and `self` isn't
-//! numeric, so [`is_proc_pid_root`]'s pid check never recognises it. Special-casing
-//! `self` (and `cwd`) would only chase the next alias; conditioning the whole
-//! `/proc/` prefix on write intent, like `/tmp/`, closes the class instead: a
-//! write/mutation reaching a real path through *any* procfs alias now always
-//! passes, and plain reads of procfs pseudo-files (`/proc/self/status`,
-//! `/proc/sys/...`) — the volume #325 was written to cut — stay filtered.
+//! numeric, so [`is_proc_pid_root`]'s pid check did not recognise it. Special-casing
+//! `self` would only chase the next alias, so conditioning the whole `/proc/` prefix on write
+//! intent, like `/tmp/`, closes the class for writes: a write/mutation reaching a real path
+//! through *any* procfs alias always passes, and plain reads of procfs pseudo-files
+//! (`/proc/self/status`, `/proc/sys/...`) — the volume #325 was written to cut — stay filtered.
+//! A *read* through `/proc/self/root` or `/proc/self/cwd` is let through by [`is_proc_self_alias`]
+//! (#357), computed without a branch for the verifier's sake: see its doc.
 //!
 //! [`is_filtered_path`] takes plain `(flags: i64, is_mutation: bool)` rather than a
 //! payload-carrying `enum` — an earlier version used `enum PathAccess { Open(i64),
@@ -231,10 +232,9 @@ pub fn is_filtered_path(path: &[u8], flags: i64, is_mutation: bool) -> bool {
 /// - a symlink under a filtered prefix. Any user can plant one under `/tmp`, `/var/tmp` or
 ///   `/dev/shm` and read through it; only root can under `/dev` or `/sys`. Reads through it
 ///   are dropped. Writes and mutations under the tmp family pass by intent anyway.
-/// - a read through a procfs alias that `self` or a pid names: `/proc/self/root/etc/shadow`,
-///   `/proc/self/cwd/x`, `/proc/<pid>/fd/3/x`. Telling these from `/proc/self/status` takes
-///   more bytes of state per step than the verifier budget left by this scan allows
-///   (agent#357; agent#351 is the way to buy it back).
+/// - a read through a procfs descriptor alias, `/proc/self/fd/3/x` or `/proc/<pid>/fd/3/x`, or
+///   through `/proc/<pid>/cwd/x` by a number (agent#357; agent#351 is the way to buy the budget
+///   back). `/proc/self/root/...` and `/proc/self/cwd/...` are covered: [`is_proc_self_alias`].
 ///
 /// Telling either apart would take a lookup the probe cannot make, or a budget it does not
 /// have: that is the residual risk of a prefix filter.
@@ -256,6 +256,7 @@ fn may_leave_its_prefix(path: &[u8], writes: u64) -> bool {
     let truncated = at_least(path.len() as u64, crate::MAX_PATH_LEN as u64 - 1);
     let below_fd = starts_with_8(path, *b"/dev/fd/");
     let below_std = starts_with_8(path, *b"/dev/std");
+    let proc_self_alias = is_proc_self_alias(path);
     let mut slashes = 0u64;
     let mut previous_is_slash = 0u64;
     // The segment read so far is exactly `.` / exactly `..`.
@@ -280,7 +281,7 @@ fn may_leave_its_prefix(path: &[u8], writes: u64) -> bool {
     // The end of the path closes the last segment too: `/dev/..` is `/`.
     leaves |= segment_is_dot | segment_is_dot_dot;
     let below_alias = continues_below_a_descriptor_alias(below_fd, below_std, slashes, writes);
-    (leaves | truncated | below_alias) != 0
+    (leaves | truncated | below_alias | proc_self_alias) != 0
 }
 
 /// `/dev/fd/<n>/...` has this many `/`: one more than the alias itself.
@@ -305,6 +306,39 @@ fn continues_below_a_descriptor_alias(
 ) -> u64 {
     (below_fd & (at_least(slashes, SLASHES_BELOW_FD_ALIAS) | writes))
         | (below_std & (at_least(slashes, SLASHES_BELOW_STD_ALIAS) | writes))
+}
+
+/// 1 when `path` begins `/proc/self/root` or `/proc/self/cwd`, else 0, with one bounds branch and
+/// none on the bytes (#357). The kernel resolves both to a real file, so a read through them is a
+/// read of that file (`/proc/self/root/etc/shadow` is `/etc/shadow`): T1003.008 needs to see it.
+///
+/// Only the first 14 bytes are read, and the segment is matched on `roo` or `cwd`, not on its end:
+/// nothing else under `/proc/self/` starts with either, and a test for the end would need a second
+/// bounds check. `/proc/self/fd/<n>/...` and `/proc/<pid>/{root,cwd}/...` by a number other than
+/// `self` are not covered here (the numeric `root` form is [`is_proc_pid_root`]'s).
+///
+/// Why arithmetic and not `if` or slice equality: a first version of this test, two slice
+/// comparisons and a branch on the result before the scan in [`may_leave_its_prefix`], took
+/// `raw_sys_enter` from about 510 000 to 915 000 verified instructions on 6.1 (the probe's limit
+/// in `verify_probes` is 700 000): every branch before the 255-step scan sends a further state
+/// through all of it, and this runs in each of the 14 file handlers.
+fn is_proc_self_alias(path: &[u8]) -> u64 {
+    let Some(head) = path.get(..14) else {
+        return 0;
+    };
+    let mut prefix_differs = 0u64;
+    for (byte, wanted) in head.iter().zip(*b"/proc/self/") {
+        prefix_differs |= u64::from(byte ^ wanted);
+    }
+    let mut not_root = 0u64;
+    let mut not_cwd = 0u64;
+    for ((byte, root), cwd) in head.iter().skip(11).zip(*b"roo").zip(*b"cwd") {
+        not_root |= u64::from(byte ^ root);
+        not_cwd |= u64::from(byte ^ cwd);
+    }
+    let is_root = (prefix_differs | not_root).wrapping_sub(1) >> 63;
+    let is_cwd = (prefix_differs | not_cwd).wrapping_sub(1) >> 63;
+    is_root | is_cwd
 }
 
 /// 1 when `path` starts with the 8 bytes of `prefix`, else 0, with one bounds branch and no
@@ -409,7 +443,42 @@ mod tests {
 
     #[test]
     fn proc_non_numeric_segment_read_only_stays_filtered() {
-        assert!(is_filtered_path(b"/proc/self/root", 0, false));
+        assert!(is_filtered_path(b"/proc/selfish/root", 0, false));
+        assert!(is_filtered_path(b"/proc/self", 0, false));
+        assert!(is_filtered_path(b"/proc/self/", 0, false));
+    }
+
+    #[test]
+    fn proc_self_root_and_cwd_reads_are_not_filtered() {
+        // #357: `/proc/self/root/etc/shadow` is `/etc/shadow` to the kernel, and a read is what
+        // T1003.008 watches.
+        for path in [
+            &b"/proc/self/root"[..],
+            &b"/proc/self/root/etc/shadow"[..],
+            &b"/proc/self/cwd"[..],
+            &b"/proc/self/cwd/x"[..],
+            &b"/proc/self//root/etc/shadow"[..],
+        ] {
+            assert!(!is_filtered_path(path, 0, false), "{path:?} dropped");
+        }
+    }
+
+    #[test]
+    fn proc_self_pseudo_file_reads_stay_filtered() {
+        // The volume the `/proc/` rule exists to cut.
+        for path in [
+            &b"/proc/self/status"[..],
+            &b"/proc/self/maps"[..],
+            &b"/proc/self/cmdline"[..],
+            &b"/proc/self/stat"[..],
+            &b"/proc/self/fd/63"[..],
+            &b"/proc/self/mountinfo"[..],
+            &b"/proc/thread-self/stat"[..],
+            &b"/proc/sys/kernel/osrelease"[..],
+            &b"/proc/self/ro"[..],
+        ] {
+            assert!(is_filtered_path(path, 0, false), "{path:?} passed");
+        }
     }
 
     #[test]

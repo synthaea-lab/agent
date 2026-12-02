@@ -197,8 +197,12 @@ pub(crate) fn is_package_manager_comm(comm: &str) -> bool {
 
 /// Exact `comm` values (15 bytes at most: `unattended-upgr` is the kernel's own truncation of
 /// `unattended-upgrade`, a script run by an interpreter, so it never passes the image check and
-/// alerts at Low).
+/// alerts at Low). `mandb` is not a package manager but its back end: a package that ships a man
+/// page triggers `man-db-cache-update`, which runs `mandb -q` and sets the times of
+/// `/var/cache/man/index.db` (`benign-dnf-install` on Rocky 9 raised T1070.006 for it). It passes
+/// the same image check as the others: the real `/usr/bin/mandb`, never a renamed copy.
 const PACKAGE_MANAGERS: &[&str] = &[
+    "mandb",
     "rpm",
     "dpkg",
     "apt",

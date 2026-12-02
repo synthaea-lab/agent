@@ -4258,6 +4258,24 @@ fn browser_to_known_doh_resolver_does_not_alert() {
     assert!(check_doh_dot_connection(&chrome_exe).is_none());
 }
 
+#[test]
+fn chromium_network_threads_to_known_doh_resolver_do_not_alert() {
+    // `comm` is the thread's name: a headless render connects as `Chrome_ChildIOT`.
+    for comm in ["Chrome_ChildIOT", "Chrome_IOThread"] {
+        let event = connect_event_full(407, comm, [8, 8, 8, 8], 443, 0);
+        assert!(check_doh_dot_connection(&event).is_none(), "{comm}");
+    }
+}
+
+#[test]
+fn a_comm_that_only_resembles_a_chromium_thread_still_alerts() {
+    // The prefix is case-sensitive and anchored at the start of `comm`.
+    for comm in ["chrome_", "XChrome_ChildIOT", "Chromex"] {
+        let event = connect_event_full(408, comm, [8, 8, 8, 8], 443, 0);
+        assert!(check_doh_dot_connection(&event).is_some(), "{comm}");
+    }
+}
+
 // ── EGRESS-VOLUME via conntrack polling (#380, T1041/T1048) ─────────────────────
 
 const MIB: u64 = 1024 * 1024;

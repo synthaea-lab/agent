@@ -114,6 +114,7 @@ fn linux_package_managers_unpacking_files_do_not_alert() {
         ("dnf", "/usr/bin/dnf"),
         ("apt-get", "/usr/bin/apt-get"),
         ("pacman", "/usr/bin/pacman"),
+        ("mandb", "/usr/bin/mandb"),
     ] {
         assert!(set_time_after_exec(comm, Some(image)).is_empty(), "{comm}");
     }
@@ -128,6 +129,15 @@ fn a_renamed_binary_named_like_a_package_manager_still_alerts() {
     // is trusted, but it is not a binary named `rpm`.
     assert_eq!(
         set_time_after_exec("rpm", Some("/usr/bin/python3")).len(),
+        1
+    );
+}
+
+#[test]
+fn a_renamed_binary_named_mandb_still_alerts() {
+    assert_eq!(set_time_after_exec("mandb", Some("/tmp/mandb")).len(), 1);
+    assert_eq!(
+        set_time_after_exec("mandb", Some("/usr/bin/python3")).len(),
         1
     );
 }
