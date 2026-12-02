@@ -28,6 +28,7 @@ The rule for all of it: **every Win32 call is best-effort.** A failure degrades 
 - **Filled** by every `ProcessStart`. An unknown image (`<unknown>`) is never cached as a path, because a hit would suppress later live lookups; the silo is still recorded.
 - **Pruned** on `ProcessEnd`. This explicit removal is what handles pid reuse. The LRU cap is only a backstop for lost `ProcessEnd` records, which ETW does drop under buffer pressure.
 - **Live fallback.** When a network event arrives before the process's start was handled, [`comm_for`](../../../crates/sensors/windows/etw/src/sensor.rs) resolves the pid with `QueryFullProcessImageNameW` ([`resolve_pid_live`](../../../crates/sensors/windows/etw/src/winapi.rs)) and inserts it.
+- **Token user.** An event's user is read from the live process's token ([`read_process_user`](../../../crates/sensors/windows/etw/src/winapi.rs)) and remembered in the store once a read succeeds ([`user_or_read`](../../../crates/sensors/windows/etw/src/pid_cache.rs)). ETW delivers records after the fact, so a short-lived process can be gone by the time its file record is handled; read then, its user was `Unknown` and rules that need a Windows user skipped the record (a `cmd.exe` writing an alternate data stream lost its T1564.004 alert in 4 lab runs of 23, Windows 11, 2026-12-02). A primary token's user does not change, so the first successful read holds for the process's life. A failed read is not remembered, and a reused pid starts a new entry without one.
 - **Membership is a filter.** Kernel-File and image-load events are only emitted for pids in the store. Activity by pids that never appear there (kernel threads, the System process) is dropped.
 
 ### Incarnation stamps
@@ -127,6 +128,14 @@ For the T1204.002 gate, the exec event carries `image_file_id`, the `"{volume se
 It is captured only for `X:\...` paths ([`image_identity_is_capturable`](../../../crates/sensors/windows/etw/src/lib.rs)). A UNC, `\\?\` or `\Device\` path would make the open a network round trip on the consumer thread, and a dead SMB server would stall all process telemetry. No identity is recorded for those, and the gate then fails closed (the alert is raised). A mapped network drive letter cannot be told apart from a local one and is not excluded.
 
 The agent's enrichment code writes the same format; a Windows test in the agent pins the two together. The remaining race (rename-and-replace faster than ETW delivery) is tracked in [#46](https://github.com/synthaea-lab/agent/issues/46).
+
+## File creates
+
+Kernel-File EID 12 (`Create`) is the one source of file events: every open with a creating or writing disposition becomes a `FileOpen`, and a read-only open (`FILE_OPEN`) is dropped. EID 26 (`DeletePath`) is read only for [mark-of-the-web](#mark-of-the-web) removal.
+
+### Why it is built this way
+
+EID 30 (`CreateNewFile`) is not subscribed. The kernel raises it *in addition to* the EID 12 of the same open whenever the file or stream is new, and that EID 12 already has a creating disposition. Forwarding both reported every new file twice: on Windows 11 (2026-12-02) one `cmd /c type payload.txt > invoice.txt:evil` raised two identical T1564.004 alerts, and every file rule counted new files double. Dropping the subscription also removes one event per new file from the session.
 
 ## Paths
 
