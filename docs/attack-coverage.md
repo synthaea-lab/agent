@@ -69,6 +69,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1218.005 | 3 | `sigma:rules/sigma/windows/mshta_remote_payload.yml` |
 | T1218.010 | 3 | `sigma:rules/sigma/windows/regsvr32_remote_share.yml` |
 | T1218.011 | 3 | `sigma:rules/sigma/windows/lolbas_rundll32.yml` |
+| T1222.002 | 3 | `sigma:rules/sigma/linux/chattr_immutable_removed.yml`, `sigma:rules/sigma/linux/chmod_sensitive_dirs.yml` |
 | T1553.005 | 3 | `rules:crates/rules/src/download_state.rs` |
 | T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_rules_deleted.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/linux/kaspersky_stopped.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
 | T1562.004 | 3 | `sigma:rules/sigma/linux/firewall_flush.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/linux/ufw_disabled.yml`, `sigma:rules/sigma/windows/firewall_allprofiles_disabled.yml` |
@@ -101,6 +102,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1057 | 3 | `rules:crates/rules/src/recon.rs` |
 | T1082 | 3 | `rules:crates/rules/src/recon.rs`, `sigma:rules/sigma/linux/gobrat_payload_discovery.yml` |
 | T1087 | 3 | `rules:crates/rules/src/recon.rs` |
+| T1087.001 | 3 | `sigma:rules/sigma/linux/local_account_discovery.yml` |
 | T1482 | 3 | `rules:crates/rules/src/ldap.rs`, `sigma:rules/sigma/windows/nltest_domain_trust_discovery.yml` |
 | T1518.001 | 3 | `rules:crates/rules/src/state.rs` |
 
@@ -166,7 +168,6 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1187 | 3 | `rules:crates/rules/src/ntlm.rs` |
 | T1210 | 3 | `rules:crates/rules/src/network_state.rs` |
 | T1219 | 3 | `sigma:rules/sigma/linux/ssm_agent_reregistered.yml` |
-| T1222.002 | 3 | `sigma:rules/sigma/linux/chattr_immutable_removed.yml` |
 | T1486 | 3 | `rules:crates/rules/src/impact_state.rs` |
 | T1496 | 3 | `sigma:rules/sigma/linux/crypto_miner_arguments.yml` |
 | T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
