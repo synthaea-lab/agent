@@ -10,6 +10,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
 | T1078 | 3 | `rules:crates/rules/src/auth_state.rs` |
+| T1133 | 3 | `sigma:rules/sigma/linux/teamviewer_incoming_session.yml` |
 | T1189 | 3 | `sigma:rules/sigma/linux/browser_spawned_shell.yml`, `sigma:rules/sigma/windows/browser_spawned_interpreter.yml` |
 | T1190 | 3 | `rules:crates/rules/src/stateless/initial_access.rs`, `sigma:rules/sigma/linux/java_spawned_shell_or_downloader.yml`, `sigma:rules/sigma/macos/web_server_spawned_shell.yml`, `sigma:rules/sigma/windows/iis_worker_spawned_interpreter.yml`, `sigma:rules/sigma/windows/web_server_spawned_interpreter.yml` |
 | T1566.001 | 3 | `rules:crates/rules/src/download_state.rs` |
@@ -47,7 +48,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | --- | --- | --- |
 | T1134.004 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 | T1548 | 3 | `sigma:rules/sigma/linux/lolbin_shell_breakout.yml`, `sigma:rules/sigma/linux/setcap_shell_uid.yml` |
-| T1548.001 | 3 | `rules:crates/rules/src/privesc.rs` |
+| T1548.001 | 3 | `rules:crates/rules/src/privesc.rs`, `sigma:rules/sigma/linux/chown_root_setuid.yml` |
 | T1611 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 
 ## Defense Evasion
@@ -98,13 +99,17 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
+| T1007 | 3 | `sigma:rules/sigma/linux/crontab_enumeration.yml` |
 | T1016 | 3 | `rules:crates/rules/src/recon.rs` |
+| T1018 | 3 | `sigma:rules/sigma/linux/remote_system_discovery.yml` |
 | T1057 | 3 | `rules:crates/rules/src/recon.rs` |
-| T1082 | 3 | `rules:crates/rules/src/recon.rs`, `sigma:rules/sigma/linux/gobrat_payload_discovery.yml` |
+| T1069.001 | 3 | `sigma:rules/sigma/linux/local_groups_discovery.yml` |
+| T1082 | 3 | `rules:crates/rules/src/recon.rs`, `sigma:rules/sigma/linux/container_residence_discovery.yml`, `sigma:rules/sigma/linux/dockerenv_discovery.yml`, `sigma:rules/sigma/linux/gobrat_payload_discovery.yml`, `sigma:rules/sigma/linux/grep_os_arch_discovery.yml` |
+| T1083 | 3 | `sigma:rules/sigma/linux/capabilities_discovery.yml`, `sigma:rules/sigma/linux/suid_or_htpasswd_search.yml` |
 | T1087 | 3 | `rules:crates/rules/src/recon.rs` |
 | T1087.001 | 3 | `sigma:rules/sigma/linux/local_account_discovery.yml` |
 | T1482 | 3 | `rules:crates/rules/src/ldap.rs`, `sigma:rules/sigma/windows/nltest_domain_trust_discovery.yml` |
-| T1518.001 | 3 | `rules:crates/rules/src/state.rs` |
+| T1518.001 | 3 | `rules:crates/rules/src/state.rs`, `sigma:rules/sigma/linux/security_software_discovery.yml` |
 
 ## Lateral Movement
 
@@ -119,6 +124,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
 | T1074.001 | 3 | `rules:crates/rules/src/staging.rs` |
+| T1115 | 3 | `sigma:rules/sigma/linux/xclip_clipboard_collection.yml` |
 
 ## Command and Control
 
@@ -142,6 +148,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
+| T1485 | 3 | `sigma:rules/sigma/linux/dd_zero_overwrite.yml` |
 | T1489 | 3 | `rules:crates/rules/src/state.rs` |
 | T1490 | 3 | `rules:crates/rules/src/stateless/impact.rs`, `sigma:rules/sigma/windows/shadow_copies_deletion.yml` |
 | T1529 | 3 | `rules:crates/rules/src/state.rs` |
@@ -160,7 +167,6 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1059.005 | 3 | `rules:crates/rules/src/amsi.rs` |
 | T1059.006 | 3 | `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/linux/python_os_system_shell.yml`, `sigma:rules/sigma/linux/python_pty_spawn.yml` |
 | T1059.007 | 3 | `rules:crates/rules/src/amsi.rs` |
-| T1083 | 3 | `sigma:rules/sigma/linux/suid_or_htpasswd_search.yml` |
 | T1087.002 | 3 | `rules:crates/rules/src/ldap.rs` |
 | T1098 | 3 | `sigma:rules/sigma/linux/user_added_to_root_group.yml`, `sigma:rules/sigma/windows/net_add_local_administrator.yml`, `sigma:rules/sigma/windows/powershell_add_sid_to_local_group.yml` |
 | T1110.001 | 3 | `rules:crates/rules/src/sudo.rs` |
