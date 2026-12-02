@@ -190,6 +190,41 @@ fn parse_inode_setattr_offsets(data: &[u8]) -> Result<InodeSetattrOffsets, BtfEr
     })
 }
 
+/// Byte offsets the open probe needs to read the caller's working directory when it opens a
+/// relative path (agent#443 thread): `task_struct.fs`, `fs_struct.pwd` (a `struct path`),
+/// `fs_struct.root` (the process's own root, a `struct path` too), `path.{mnt,dentry}` and the
+/// `dentry` fields its name walk reads, as for `inode_setattr`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OpenCwdOffsets {
+    pub(crate) task_fs: u32,
+    pub(crate) fs_pwd: u32,
+    pub(crate) fs_root: u32,
+    pub(crate) path_mnt: u32,
+    pub(crate) path_dentry: u32,
+    pub(crate) dentry_parent: u32,
+    pub(crate) dentry_name_ptr: u32,
+}
+
+/// Reads `/sys/kernel/btf/vmlinux` for the open probe's working-directory fields.
+pub(crate) fn read_open_cwd_offsets()
+-> Result<OpenCwdOffsets, Box<dyn std::error::Error + Send + Sync>> {
+    read_kernel_btf(parse_open_cwd_offsets)
+}
+
+fn parse_open_cwd_offsets(data: &[u8]) -> Result<OpenCwdOffsets, BtfError> {
+    let table = TypeTable::parse(data)?;
+    Ok(OpenCwdOffsets {
+        task_fs: table.required_member_offset("task_struct", "fs")?,
+        fs_pwd: table.required_member_offset("fs_struct", "pwd")?,
+        fs_root: table.required_member_offset("fs_struct", "root")?,
+        path_mnt: table.required_member_offset("path", "mnt")?,
+        path_dentry: table.required_member_offset("path", "dentry")?,
+        dentry_parent: table.required_member_offset("dentry", "d_parent")?,
+        dentry_name_ptr: table.required_member_offset("dentry", "d_name")?
+            + table.required_member_offset("qstr", "name")?,
+    })
+}
+
 /// Byte offsets the exec probe needs to copy argv at `sched_process_exec` (<https://github.com/synthaea-lab/agent/issues/48>): the task's
 /// `mm` pointer and the bounds of the argument strings in it (`mm_struct` keeps them inside an
 /// anonymous struct, which `member_offset` looks through).
@@ -786,6 +821,20 @@ mod tests {
             // `arg_end` follows `arg_start` (two `unsigned long`s side by side).
             assert_eq!(offsets.mm_arg_end, offsets.mm_arg_start + 8);
             assert!(offsets.task_mm < 8192);
+        }
+    }
+
+    #[test]
+    fn parses_running_kernel_open_cwd_offsets_when_available() {
+        if Path::new("/sys/kernel/btf/vmlinux").exists() {
+            let offsets = read_open_cwd_offsets().expect("running kernel BTF has them");
+            // A `struct path` is `{ mnt, dentry }`, two pointers side by side.
+            assert_eq!(offsets.path_dentry, offsets.path_mnt + 8);
+            assert!(offsets.task_fs < 8192 && offsets.fs_pwd < 256);
+            assert!(offsets.dentry_parent < 256 && offsets.dentry_name_ptr < 256);
+            // `struct fs_struct { ...; struct path root, pwd; }`: two `struct path`s (two pointers
+            // each) side by side.
+            assert_eq!(offsets.fs_pwd, offsets.fs_root + 16);
         }
     }
 

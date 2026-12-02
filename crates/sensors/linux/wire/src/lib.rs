@@ -304,7 +304,15 @@ pub const fn syscall_nr_from_i32(syscall_nr: i32) -> Option<u32> {
 ///   no path-prefix rule matched it. The path stays the raw caller-supplied string; the
 ///   userspace normalizer resolves a relative one against `/proc/<pid>/cwd` or
 ///   `/proc/<pid>/fd/<dfd>`, and keeps the raw path when that cannot be read.
-pub const WIRE_VERSION: u32 = 30;
+/// - v31: `FileOpenEvent::reserved` becomes `cwd`, and the probe fills the second half of `path`
+///   with the caller's working directory for a relative path opened with `AT_FDCWD`. v30
+///   resolved it from `/proc/<pid>/cwd` when the event was normalized, which races the process:
+///   a shell that wrote `cron.d/x` and then ran `cd /` had its path joined to `/`, a wrong
+///   absolute path that no rule matched, and the open was lost (agent#443 thread: T1053.003 in 6
+///   runs of 10 on Debian 12, 0 of 5 on Rocky 9.7). The size is unchanged: the ring that holds
+///   the events was sized on it, and a relative path is almost always short. When `cwd` is zero
+///   nothing changed and v30's rule applies.
+pub const WIRE_VERSION: u32 = 31;
 
 /// Size of a kernel `comm` buffer (`TASK_COMM_LEN`): 15 bytes of process name plus the NUL.
 pub const TASK_COMM_LEN: usize = 16;
@@ -795,10 +803,33 @@ pub struct FileOpenEvent {
     /// (-100) for `open(2)`, which has none. The kernel ignores it for an absolute path. The
     /// userspace normalizer uses it to turn a relative path into an absolute one (v30).
     pub dfd: i32,
-    /// Explicit so the `i32` above leaves no implicit trailing padding for the `aya::Pod`
-    /// impl to hide. Always zero.
-    pub reserved: u32,
+    /// Zero unless the probe stored the caller's working directory (v31): see
+    /// [`OPEN_CWD_COMPLETE`] and [`OPEN_CWD_DEPTH_MASK`]. Also keeps the `i32` above from
+    /// leaving implicit trailing padding for the `aya::Pod` impl to hide.
+    pub cwd: u32,
 }
+
+/// Where in [`FileOpenEvent::path`] the working directory's names start, when
+/// [`FileOpenEvent::cwd`] says the probe stored them. The raw relative path occupies the first
+/// half, and the probe stores nothing when it is longer than this offset.
+pub const OPEN_CWD_OFFSET: usize = 128;
+/// Names of the working directory the probe stores: one slot per directory, the working directory
+/// first and its parent next, up to the root. Six slots of [`OPEN_CWD_SLOT_LEN`] bytes end at
+/// byte 254 of the path buffer.
+pub const OPEN_CWD_SLOTS: usize = 6;
+/// Bytes of one slot: a name of up to 20 bytes and its NUL. A longer name, or more than
+/// [`OPEN_CWD_SLOTS`] directories, leaves `cwd` at zero.
+pub const OPEN_CWD_SLOT_LEN: usize = 21;
+/// [`FileOpenEvent::cwd`] bit set when the slots hold the whole working directory: the walk
+/// reached the root of the root mount without truncating a name or running out of slots.
+pub const OPEN_CWD_COMPLETE: u32 = 1 << 8;
+/// [`FileOpenEvent::cwd`] bits holding the number of slots in use.
+pub const OPEN_CWD_DEPTH_MASK: u32 = 0xff;
+
+const _: () = assert!(
+    OPEN_CWD_OFFSET + OPEN_CWD_SLOTS * OPEN_CWD_SLOT_LEN <= MAX_PATH_LEN,
+    "the working directory slots must fit in the path buffer"
+);
 
 /// [`FileOpenEvent::flags`] bit set by the probe when an `openat2(2)` open's flags could not be
 /// read from the caller's `struct open_how` (#349): the flags are unknown, but the open is still

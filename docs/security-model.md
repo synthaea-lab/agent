@@ -445,10 +445,15 @@ They must fail closed when the target is wrong.
   rule receives the full path. An earlier decision had rejected a userspace readlink because the
   event had no `dfd`: an `openat` relative to a directory fd would have resolved against the cwd
   into a wrong absolute path, worse than a relative one by that function's own rule. The `dfd`
-  removes that objection; the other one stays: `/proc` is read when the event is normalized, so a
+  removes that objection; the other one stayed: `/proc` is read when the event is normalized, so a
   short-lived `sh` that has already exited leaves the raw relative path, and a process that
-  changed directory in between yields the path of its new directory. Walking the working
-  directory in the probe would close both, at the cost of a verifier change. The
+  changed directory in between yields the path of its new directory (the `cron-relative-cd`
+  scenario: `cd /etc/cron.d; echo > x; cd /` lost its T1053.003 in 6 runs of 10 on Debian 12 and
+  in 5 of 5 on Rocky 9.7). Since `WIRE_VERSION` 31 the probe walks the working directory at the
+  open for an `AT_FDCWD` path and stores it in the event, which closes both for that case; a
+  directory fd, or a walk that was not complete (a directory on another mount than the process's
+  root, a chroot, a name of 20 bytes or more, more than six directories), still goes through `/proc` with
+  the same two limits. The
   kernel's own kill (OOM or CPU rlimit) has no sender to attribute, and a probe on its victim is unverified across the
   supported kernels. A lab capture that shows either is usable on all supported kernels is the
   reason to reopen them.

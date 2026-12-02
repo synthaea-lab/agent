@@ -44,7 +44,7 @@ sequenceDiagram
   participant B as btf.rs
   participant K as kernel
   S->>B: read_scheduler_field_offsets (required)
-  S->>B: read_inode_setattr_offsets, read_exec_argv_offsets (optional)
+  S->>B: read_inode_setattr_offsets, read_exec_argv_offsets, read_open_cwd_offsets (optional)
   S->>K: EbpfLoader: override globals, pin SIGNAL_TAMPER_LAST, load object
   S->>K: populate SYSCALL_DISPATCH
   S->>K: SIGNAL_WATCH_PID = own pid
@@ -141,7 +141,9 @@ platform-independent; its unit tests run on every CI leg. Invariants it enforces
   passes; a cut sets `cmdline_truncated` and makes `argv_omitted_bytes` unknown.
 - **The image path is the kernel's** `bprm->filename`, never `argv[0]`.
 - **Relative rename and open paths** are resolved against `/proc/<pid>/cwd` (for `AT_FDCWD`) or
-  `/proc/<pid>/fd/<dfd>`. A write made after `cd /etc/cron.d` therefore reaches the rules as
+  `/proc/<pid>/fd/<dfd>`, except an `AT_FDCWD` open whose working directory the probe stored at the
+  open (wire v31, [eBPF probes](ebpf-probes.md#working-directory-of-a-relative-open)), which is exact
+  and needs no `/proc`. A write made after `cd /etc/cron.d` therefore reaches the rules as
   `/etc/cron.d/<name>`, not the bare name. If the link cannot be read (the process has exited), is
   not absolute (`pipe:[...]`), or ends in ` (deleted)`, the raw relative path is kept. A wrong absolute path would be worse: a path-prefix
   exclusion would act on a place the rename never touched.

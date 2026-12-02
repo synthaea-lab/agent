@@ -1,15 +1,20 @@
 //! File opens: the `openat`/`openat2`/`open` syscall handlers.
 
 use aya_ebpf::{
+    Global,
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_user,
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task,
+        bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes, bpf_probe_read_user,
         bpf_probe_read_user_str_bytes,
     },
     macros::{map, raw_tracepoint},
     maps::{PerCpuArray, RingBuf},
     programs::{RawTracePointContext, TracePointContext},
 };
-use sensor_linux_wire::{FileOpenEvent, file_filter, is_filtered_path, openat2_event_flags};
+use sensor_linux_wire::{
+    FileOpenEvent, OPEN_CWD_COMPLETE, OPEN_CWD_OFFSET, OPEN_CWD_SLOT_LEN, OPEN_CWD_SLOTS,
+    file_filter, is_filtered_path, openat2_event_flags,
+};
 
 use super::{FILE_FILTER_PROGS, stored_path_filtered};
 use crate::{
@@ -239,13 +244,207 @@ fn build_file_open_event<const TC: bool>(
         // has not filled it) falls through, and the event goes out unfiltered.
         if TC {
             FILE_FILTER_PROGS.tail_call(raw, file_filter::OPEN);
+            store_open_cwd(e);
             output_file_open_event(&*e);
         } else {
+            store_open_cwd(e);
             output_file_open_event(&*e);
         }
     }
 
     Ok(0)
+}
+
+// The caller's working directory for a relative open (agent#443 thread). Userspace sets these
+// from the kernel's BTF (`btf.rs`, `OpenCwdOffsets`) and `OPEN_CWD_ENABLED` only when all seven
+// were found; left at zero the probe stores nothing and the normalizer resolves a relative path
+// from `/proc/<pid>/cwd`, as before.
+#[unsafe(no_mangle)]
+static OPEN_CWD_ENABLED: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static OPEN_CWD_TASK_FS_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static OPEN_CWD_FS_PWD_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static OPEN_CWD_PATH_MNT_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static OPEN_CWD_PATH_DENTRY_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static OPEN_CWD_FS_ROOT_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static OPEN_CWD_DENTRY_PARENT_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static OPEN_CWD_DENTRY_NAME_PTR_OFFSET: Global<u32> = Global::new(0);
+
+/// One step of the working directory's name walk.
+enum CwdStep {
+    /// A name was stored; the walk goes on from this parent dentry.
+    Parent(*const u8),
+    /// The filesystem root was reached: the directories stored so far are the whole path.
+    Root,
+    /// A read failed or the name did not fit: the walk is abandoned.
+    Abandon,
+}
+
+/// Reads one directory name of the walk into `slot` and the dentry above it.
+///
+/// # Safety
+/// `current` is the working directory's dentry or one of its parents, and `slot` points at a
+/// writable slot of the event's path buffer.
+#[inline(always)]
+unsafe fn cwd_step(current: *const u8, slot: *mut [u8; OPEN_CWD_SLOT_LEN]) -> CwdStep {
+    // SAFETY: every kernel read goes through `bpf_probe_read_kernel`/`_str_bytes` at the
+    // BTF-resolved offsets and fails instead of faulting; `slot` is a constant-offset slot of
+    // the per-CPU scratch, written only by the string read.
+    unsafe {
+        let Ok(parent) = bpf_probe_read_kernel(
+            current
+                .add(OPEN_CWD_DENTRY_PARENT_OFFSET.load() as usize)
+                .cast::<*const u8>(),
+        ) else {
+            return CwdStep::Abandon;
+        };
+        // A filesystem root is its own parent.
+        if parent == current || parent.is_null() {
+            return CwdStep::Root;
+        }
+        let Ok(name) = bpf_probe_read_kernel(
+            current
+                .add(OPEN_CWD_DENTRY_NAME_PTR_OFFSET.load() as usize)
+                .cast::<*const u8>(),
+        ) else {
+            return CwdStep::Abandon;
+        };
+        match bpf_probe_read_kernel_str_bytes(name, &mut *slot) {
+            // The name filled the slot: it may be cut, so the path would be wrong.
+            Ok(bytes) if bytes.len() >= OPEN_CWD_SLOT_LEN - 1 => CwdStep::Abandon,
+            Ok(_) => CwdStep::Parent(parent),
+            Err(_) => CwdStep::Abandon,
+        }
+    }
+}
+
+/// Stores the working directory of the opening process in the second half of the event's path
+/// buffer, for a relative path opened with `AT_FDCWD` (agent#443 thread). Userspace used to read
+/// `/proc/<pid>/cwd` when it normalized the event, which races the process: a shell that wrote
+/// `cron.d/x` and then ran `cd /` had the path joined to `/`, a wrong absolute path no rule
+/// matches. Here the directory is read at the open, from the task's `fs->pwd`.
+///
+/// The names go one per slot, the directory first and its parents after it, to the root: a
+/// constant-offset slot each, since the verifier refuses a variable-offset copy into one
+/// buffer. `cwd` is set only when the walk was complete and the directory is on the mount of the
+/// process's root and ends at its root dentry (a directory below another mount would miss its
+/// mount point's prefix, which is the wrong-path failure again); in every other case the slots
+/// are cleared and `cwd` stays zero.
+///
+/// # Safety
+/// `e` points at the per-CPU open scratch holding a finished event.
+#[inline(always)]
+#[allow(
+    unused_assignments,
+    reason = "the sixth `step!` moves to a parent that nothing reads: the walk ends there"
+)]
+unsafe fn store_open_cwd(e: *mut FileOpenEvent) {
+    if OPEN_CWD_ENABLED.load() == 0 {
+        return;
+    }
+    // SAFETY: `e` is the caller's valid scratch entry; the kernel reads below are
+    // `bpf_probe_read_kernel`s of pointers each checked for null before the next read.
+    unsafe {
+        let len = (*e).path_len as usize;
+        if (*e).dfd != AT_FDCWD || len == 0 || len >= OPEN_CWD_OFFSET || (*e).path[0] == b'/' {
+            return;
+        }
+        let task = bpf_get_current_task() as *const u8;
+        let Ok(fs) = bpf_probe_read_kernel(
+            task.add(OPEN_CWD_TASK_FS_OFFSET.load() as usize)
+                .cast::<*const u8>(),
+        ) else {
+            return;
+        };
+        if fs.is_null() {
+            return;
+        }
+        let pwd = fs.add(OPEN_CWD_FS_PWD_OFFSET.load() as usize);
+        let (Ok(mnt), Ok(dentry)) = (
+            bpf_probe_read_kernel(
+                pwd.add(OPEN_CWD_PATH_MNT_OFFSET.load() as usize)
+                    .cast::<*const u8>(),
+            ),
+            bpf_probe_read_kernel(
+                pwd.add(OPEN_CWD_PATH_DENTRY_OFFSET.load() as usize)
+                    .cast::<*const u8>(),
+            ),
+        ) else {
+            return;
+        };
+        if mnt.is_null() || dentry.is_null() {
+            return;
+        }
+        // The process's own root: the working directory is only a path from `/` when it is on
+        // the mount the root is on (a directory below another mount would miss its mount
+        // point's prefix, a wrong path again), and the walk must end at the root's dentry (a
+        // chrooted process has another one). `fs->root` is a `struct path` like `fs->pwd`.
+        let root = fs.add(OPEN_CWD_FS_ROOT_OFFSET.load() as usize);
+        let (Ok(root_mnt), Ok(root_dentry)) = (
+            bpf_probe_read_kernel(
+                root.add(OPEN_CWD_PATH_MNT_OFFSET.load() as usize)
+                    .cast::<*const u8>(),
+            ),
+            bpf_probe_read_kernel(
+                root.add(OPEN_CWD_PATH_DENTRY_OFFSET.load() as usize)
+                    .cast::<*const u8>(),
+            ),
+        ) else {
+            return;
+        };
+        if mnt != root_mnt {
+            return;
+        }
+
+        let slots = (*e)
+            .path
+            .as_mut_ptr()
+            .add(OPEN_CWD_OFFSET)
+            .cast::<[u8; OPEN_CWD_SLOT_LEN]>();
+        let mut current = dentry;
+        let mut depth = 0u32;
+        let mut complete = false;
+        // One step per slot, each at a constant slot address; a step that reaches the root or
+        // fails leaves the labeled block. The macro lives inside the block: labels are hygienic.
+        'walk: {
+            macro_rules! step {
+                ($slot:expr) => {
+                    match cwd_step(current, slots.add($slot)) {
+                        CwdStep::Parent(parent) => {
+                            depth += 1;
+                            current = parent;
+                        }
+                        CwdStep::Root => {
+                            // The filesystem root of this mount; it is the whole path only if it
+                            // is the process's root.
+                            complete = current == root_dentry;
+                            break 'walk;
+                        }
+                        CwdStep::Abandon => break 'walk,
+                    }
+                };
+            }
+            const _: () = assert!(OPEN_CWD_SLOTS == 6, "one `step!` per slot");
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+            step!(4);
+            step!(5);
+            // All six slots are full: the root has not been seen, so the path is not whole.
+        }
+        if complete {
+            (*e).cwd = OPEN_CWD_COMPLETE | depth;
+        } else {
+            core::ptr::write_bytes(slots.cast::<u8>(), 0, OPEN_CWD_SLOTS * OPEN_CWD_SLOT_LEN);
+        }
+    }
 }
 
 /// The tail of every `open` event (#351): runs the path filter on the event the handler left in
@@ -254,13 +453,13 @@ fn build_file_open_event<const TC: bool>(
 /// attached: `raw_sys_enter` reaches it through `FILE_FILTER_PROGS`.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn raw_file_open_filter(_ctx: RawTracePointContext) -> u32 {
-    let Some(e) = OPEN_SCRATCH.get_ptr(0) else {
+    let Some(e) = OPEN_SCRATCH.get_ptr_mut(0) else {
         return 0;
     };
     // SAFETY: the per-CPU scratch the tail-calling handler just filled; a tail call runs on the
     // same CPU with preemption still off, so nothing wrote it in between.
     unsafe {
-        finish_file_open_event(&*e);
+        finish_file_open_event(e);
     }
     0
 }
@@ -275,10 +474,18 @@ fn output_file_open_event(e: &FileOpenEvent) {
 
 /// The filter and the output of a finished `open` event: what `raw_file_open_filter` does after
 /// the tail call, and what the handler does itself in `raw_sys_enter`, the inline variant (#351).
+///
+/// # Safety
+/// `e` points at the per-CPU open scratch holding a finished event.
 #[inline(always)]
-fn finish_file_open_event(e: &FileOpenEvent) {
-    if stored_path_filtered(&e.path, e.path_len, i64::from(e.flags), false) {
-        return;
+unsafe fn finish_file_open_event(e: *mut FileOpenEvent) {
+    // SAFETY: the caller's valid scratch entry; the working directory is stored only once the
+    // event has passed the filter, so a dropped open costs no walk.
+    unsafe {
+        if stored_path_filtered(&(*e).path, (*e).path_len, i64::from((*e).flags), false) {
+            return;
+        }
+        store_open_cwd(e);
+        output_file_open_event(&*e);
     }
-    output_file_open_event(e);
 }

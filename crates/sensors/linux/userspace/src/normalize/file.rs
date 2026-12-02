@@ -41,10 +41,13 @@ const _: () = {
 };
 
 /// Maps a `wire::FileOpenEvent` to `Event::FileOpen`. A relative path is made absolute against the
-/// directory the call named (`dfd`: the working directory for `AT_FDCWD`), read from `/proc` by
-/// [`resolve_dirfd_path`], so a path-prefix rule sees `/etc/cron.d/x` and not the bare `x` of a
-/// write made after a `cd`. When `/proc` cannot answer (the process has exited, the fd is closed
-/// or not a directory) the raw argument is kept, as before. `flags`
+/// directory the call named (`dfd`), so a path-prefix rule sees `/etc/cron.d/x` and not the bare
+/// `x` of a write made after a `cd`. For `AT_FDCWD` the probe stored the working directory at the
+/// open when it could (wire v31, [`probe_cwd`]), which is exact; otherwise, and for a directory
+/// fd, the directory is read from `/proc` by [`resolve_dirfd_path`], which races the process (a
+/// shell that already left the directory is joined to the wrong one). When `/proc` cannot answer
+/// (the process has exited, the fd is closed or not a directory) the raw argument is kept, as
+/// before. `flags`
 /// is masked with `OPEN_FLAGS_MASK` so a process cannot forge the synthetic `schema::FLAG_*` bits (#1129).
 /// `boot_epoch_offset_ns` converts the boot-relative timestamp to wall-clock; `container` is caller-resolved.
 #[must_use]
@@ -55,11 +58,49 @@ pub fn file_open(
 ) -> Event {
     let raw = &event.path[..(event.path_len as usize).min(wire::MAX_PATH_LEN)];
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let raw = &raw[..end];
+    let path = match probe_cwd(event) {
+        Some(cwd) if !raw.is_empty() && raw[0] != b'/' => {
+            let relative = String::from_utf8_lossy(raw).into_owned();
+            join_resolved(std::path::Path::new(&cwd), &relative).unwrap_or(relative)
+        }
+        _ => resolve_dirfd_path(event.meta.pid, event.dfd, raw),
+    };
     Event::FileOpen(FileOpenEvent {
         meta: meta(&event.meta, boot_epoch_offset_ns, container),
-        path: resolve_dirfd_path(event.meta.pid, event.dfd, &raw[..end]),
+        path,
         flags: event.flags & OPEN_FLAGS_MASK,
     })
+}
+
+/// The working directory the probe stored in the event (wire v31), as an absolute path, or `None`
+/// when it stored none: the event is for a directory fd, the walk was not complete (a mount
+/// below the root mount, a name that did not fit, more directories than slots), or the slots are
+/// not what the probe writes (an empty name).
+fn probe_cwd(event: &wire::FileOpenEvent) -> Option<String> {
+    if event.dfd != AT_FDCWD || event.cwd & wire::OPEN_CWD_COMPLETE == 0 {
+        return None;
+    }
+    let depth = (event.cwd & wire::OPEN_CWD_DEPTH_MASK) as usize;
+    if depth > wire::OPEN_CWD_SLOTS {
+        return None;
+    }
+    let mut cwd = String::new();
+    // The slots hold the directory first and its parents after it: the path reads them backwards.
+    for slot in (0..depth).rev() {
+        let start = wire::OPEN_CWD_OFFSET + slot * wire::OPEN_CWD_SLOT_LEN;
+        let bytes = &event.path[start..start + wire::OPEN_CWD_SLOT_LEN];
+        let name = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
+        if name.is_empty() {
+            return None;
+        }
+        cwd.push('/');
+        cwd.push_str(&String::from_utf8_lossy(name));
+    }
+    if cwd.is_empty() {
+        cwd.push('/');
+    }
+    Some(cwd)
 }
 
 /// Maps a `wire::FileWriteEvent` to `Event::FileWrite`. `bytes_requested` is the `count` passed to
@@ -353,7 +394,7 @@ mod tests {
             path_len: raw.len() as u16,
             flags: 0o101,
             dfd: AT_FDCWD,
-            reserved: 0,
+            cwd: 0,
         };
         let Event::FileOpen(e) = file_open(&event, 0, None) else {
             panic!("wrong variant")
@@ -377,7 +418,7 @@ mod tests {
                 path_len: 11,
                 flags,
                 dfd: AT_FDCWD,
-                reserved: 0,
+                cwd: 0,
             };
             let Event::FileOpen(e) = file_open(&event, 0, None) else {
                 panic!("wrong variant")
@@ -415,7 +456,7 @@ mod tests {
             path_len: 11,
             flags: wire::FILE_OPEN_FLAGS_UNREAD,
             dfd: AT_FDCWD,
-            reserved: 0,
+            cwd: 0,
         };
         let Event::FileOpen(e) = file_open(&event, 0, None) else {
             panic!("wrong variant")
@@ -432,7 +473,7 @@ mod tests {
             path_len: 0,
             flags: 0,
             dfd: AT_FDCWD,
-            reserved: 0,
+            cwd: 0,
         };
         let Event::FileOpen(e) = file_open(&event, 0, None) else {
             panic!("wrong variant")
@@ -833,12 +874,114 @@ mod tests {
             path_len: path.len() as u16,
             flags: 0o101,
             dfd,
-            reserved: 0,
+            cwd: 0,
         };
         let Event::FileOpen(e) = file_open(&event, 0, None) else {
             panic!("wrong variant")
         };
         e.path
+    }
+
+    /// An open of `path` against `AT_FDCWD` as the v31 probe reports it: the working directory in
+    /// the second half of the path buffer, `names` leaf first, with the given `cwd` word. `pid` is
+    /// one no process has, so a path that came out right did not come from `/proc`.
+    fn open_with_probe_cwd(path: &[u8], names: &[&[u8]], cwd: u32) -> String {
+        let mut raw = [0u8; wire::MAX_PATH_LEN];
+        raw[..path.len()].copy_from_slice(path);
+        for (slot, name) in names.iter().enumerate() {
+            let start = wire::OPEN_CWD_OFFSET + slot * wire::OPEN_CWD_SLOT_LEN;
+            raw[start..start + name.len()].copy_from_slice(name);
+        }
+        let mut meta = wire_meta(b"bash");
+        meta.pid = u32::MAX;
+        let event = wire::FileOpenEvent {
+            meta,
+            path: raw,
+            path_len: path.len() as u16,
+            flags: 0o101,
+            dfd: AT_FDCWD,
+            cwd,
+        };
+        let Event::FileOpen(e) = file_open(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        e.path
+    }
+
+    fn complete(depth: usize) -> u32 {
+        wire::OPEN_CWD_COMPLETE | depth as u32
+    }
+
+    /// The race behind agent#443's `cron-relative-cd`: the shell wrote `x` in `/etc/cron.d` and
+    /// then ran `cd /`. The probe read the directory at the open; `/proc` would say `/`.
+    #[test]
+    fn a_relative_open_uses_the_working_directory_the_probe_stored() {
+        let path = open_with_probe_cwd(b"job.marker", &[b"cron.d", b"etc"], complete(2));
+        assert_eq!(path, "/etc/cron.d/job.marker");
+    }
+
+    #[test]
+    fn a_relative_open_from_the_root_directory_gets_one_slash() {
+        assert_eq!(open_with_probe_cwd(b"x", &[], complete(0)), "/x");
+    }
+
+    #[test]
+    fn a_relative_path_with_subdirectories_keeps_them_after_the_stored_directory() {
+        let path = open_with_probe_cwd(b"sub/x", &[b"cron.d", b"etc"], complete(2));
+        assert_eq!(path, "/etc/cron.d/sub/x");
+    }
+
+    /// Six slots is all the probe stores; the walk that ran out of them reports no `COMPLETE`.
+    #[test]
+    fn every_slot_in_use_still_makes_a_path() {
+        let names: [&[u8]; 6] = [b"f", b"e", b"d", b"c", b"b", b"a"];
+        assert_eq!(
+            open_with_probe_cwd(b"x", &names, complete(6)),
+            "/a/b/c/d/e/f/x"
+        );
+    }
+
+    /// Without `COMPLETE` the slots are not the whole directory (a mount below the root mount, a
+    /// name cut short, more directories than slots): the probe's names are ignored and the old
+    /// rule applies, which keeps a path it cannot read from `/proc` raw.
+    #[test]
+    fn an_incomplete_walk_leaves_the_raw_path() {
+        assert_eq!(open_with_probe_cwd(b"x", &[b"cron.d", b"etc"], 2), "x");
+        assert_eq!(open_with_probe_cwd(b"x", &[b"cron.d", b"etc"], 0), "x");
+    }
+
+    #[test]
+    fn a_stored_directory_with_an_empty_name_is_not_used() {
+        assert_eq!(open_with_probe_cwd(b"x", &[b"", b"etc"], complete(2)), "x");
+        assert_eq!(open_with_probe_cwd(b"x", &[b"a"], complete(7)), "x");
+    }
+
+    #[test]
+    fn an_absolute_path_ignores_the_stored_directory() {
+        let path = open_with_probe_cwd(b"/etc/passwd", &[b"cron.d", b"etc"], complete(2));
+        assert_eq!(path, "/etc/passwd");
+    }
+
+    /// A directory fd names another directory than the working directory: nothing stored applies.
+    #[test]
+    fn a_directory_fd_open_ignores_the_stored_directory() {
+        let mut raw = [0u8; wire::MAX_PATH_LEN];
+        raw[..1].copy_from_slice(b"x");
+        raw[wire::OPEN_CWD_OFFSET..wire::OPEN_CWD_OFFSET + 3].copy_from_slice(b"etc");
+        let mut meta = wire_meta(b"bash");
+        meta.pid = u32::MAX;
+        let event = wire::FileOpenEvent {
+            meta,
+            path: raw,
+            path_len: 1,
+            flags: 0o101,
+            dfd: 5,
+            cwd: complete(1),
+        };
+        let Event::FileOpen(e) = file_open(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.path, "x");
     }
 
     /// A write to `cron.d/x` after `cd /etc/cron.d` reached the rules as the bare `x`, which no

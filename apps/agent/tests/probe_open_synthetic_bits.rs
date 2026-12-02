@@ -30,7 +30,7 @@ fn probe_open(flags: u32, path: &[u8]) -> schema::FileOpenEvent {
         path_len: path.len() as u16,
         flags,
         dfd: -100, // AT_FDCWD
-        reserved: 0,
+        cwd: 0,
     };
     let Event::FileOpen(e) = file_open(&event, 0, None) else {
         panic!("wrong variant")
