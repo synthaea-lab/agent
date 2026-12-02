@@ -80,6 +80,7 @@ Every field is read from an `ExecEvent` (in `Haystacks::get`, [`eval.rs`](../../
 | --- | --- | --- |
 | `Image` | `image_path` | |
 | `CommandLine` | `cmdline` | raw, before redaction |
+| `ParentCommandLine` | `parent_cmdline` | Linux only so far (the parent-image cache keeps the first 1 KiB of each exec's command line); absent elsewhere and when lineage is unknown, and the field then never matches: a `not` filter on it does not apply, so the rule still fires |
 | `ParentImage` | `parent_image_path` | absent when the sensor has no lineage; the field then never matches |
 | `OriginalFileName`, `Company`, `Description`, `Product` | `original_file_name`, `company_name`, `file_description`, `product_name` | PE version strings from [enrichment](enrichment.md#pe-version-strings); **`windows/` rules only** |
 

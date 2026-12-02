@@ -383,7 +383,10 @@ pub mod time;
 /// Bumped 70 → 71 for [`RemoteThreadEvent::creator_image_path`]: the creator's full image, so
 /// the REMOTE-THREAD rule can tell the Win32 subsystem's console control threads (`csrss.exe`
 /// at its system path, started before the agent) from a creator that only took its name.
-pub const SCHEMA_VERSION: u32 = 71;
+///
+/// Bumped 71 → 72 for [`ExecEvent::parent_cmdline`]: the parent's command line, which
+/// Sigma's `ParentCommandLine` reads (a shell spawned by a Tomcat or a Celery worker).
+pub const SCHEMA_VERSION: u32 = 72;
 
 mod auth;
 mod event;

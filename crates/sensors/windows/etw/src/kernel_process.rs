@@ -214,6 +214,7 @@ impl ProcessStart {
             env_security: Vec::new(), // no exec-environment capture on Windows yet (#363 is Linux-only)
             parent_comm: parent_image_path.as_deref().map(basename),
             parent_image_path,
+            parent_cmdline: None, // the process-start event carries only the child's command line
             spoofed_parent_pid: self.spoofed_parent_pid,
             sha256: None, // filled by the agent's enrichment stage
             signature: None,

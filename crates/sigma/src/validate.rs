@@ -11,14 +11,14 @@ const SUPPORTED_FIELDS: &[&str] = &[
     "image",
     "commandline",
     "parentimage",
+    "parentcommandline",
     "originalfilename",
     "company",
     "description",
     "product",
 ];
 /// [`SUPPORTED_FIELDS`] as the error message spells them.
-const SUPPORTED_FIELD_NAMES: &str =
-    "Image, CommandLine, ParentImage, OriginalFileName, Company, Description, Product";
+const SUPPORTED_FIELD_NAMES: &str = "Image, CommandLine, ParentImage, ParentCommandLine, OriginalFileName, Company, Description, Product";
 const SUPPORTED_MODIFIERS: &[&str] = &["contains", "startswith", "endswith", "re"];
 
 /// `OriginalFileName`, `Company`, `Description` and `Product` are PE version-resource

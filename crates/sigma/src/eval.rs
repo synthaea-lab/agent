@@ -108,6 +108,7 @@ enum Field {
     Image,
     CommandLine,
     ParentImage,
+    ParentCommandLine,
     OriginalFileName,
     Company,
     Description,
@@ -122,6 +123,7 @@ impl Field {
             ("image", Self::Image),
             ("commandline", Self::CommandLine),
             ("parentimage", Self::ParentImage),
+            ("parentcommandline", Self::ParentCommandLine),
             ("originalfilename", Self::OriginalFileName),
             ("company", Self::Company),
             ("description", Self::Description),
@@ -137,6 +139,7 @@ impl Field {
             Self::Image => Some(&event.image_path),
             Self::CommandLine => Some(&event.cmdline),
             Self::ParentImage => event.parent_image_path.as_deref(),
+            Self::ParentCommandLine => event.parent_cmdline.as_deref(),
             Self::OriginalFileName => event.original_file_name.as_deref(),
             Self::Company => event.company_name.as_deref(),
             Self::Description => event.file_description.as_deref(),
@@ -154,6 +157,7 @@ struct Haystacks<'a> {
     image: OnceCell<String>,
     cmdline: OnceCell<String>,
     parent_image: OnceCell<Option<String>>,
+    parent_cmdline: OnceCell<Option<String>>,
     original_file_name: OnceCell<Option<String>>,
     company: OnceCell<Option<String>>,
     description: OnceCell<Option<String>>,
@@ -168,6 +172,7 @@ impl<'a> Haystacks<'a> {
             image: OnceCell::new(),
             cmdline: OnceCell::new(),
             parent_image: OnceCell::new(),
+            parent_cmdline: OnceCell::new(),
             original_file_name: OnceCell::new(),
             company: OnceCell::new(),
             description: OnceCell::new(),
@@ -175,11 +180,11 @@ impl<'a> Haystacks<'a> {
         }
     }
 
-    /// The lowercased value of a supported field; `None` for `ParentImage` when the sensor
-    /// provided no lineage, for the PE version-resource fields (`OriginalFileName`, `Company`,
-    /// `Description`, `Product`) when enrichment found none (no PE version resource, parse
-    /// failure, or the image was over `enrich`'s size budget — #983), and for a field no
-    /// validated rule uses.
+    /// The lowercased value of a supported field; `None` for `ParentImage` and
+    /// `ParentCommandLine` when the sensor provided no lineage, for the PE version-resource
+    /// fields (`OriginalFileName`, `Company`, `Description`, `Product`) when enrichment found
+    /// none (no PE version resource, parse failure, or the image was over `enrich`'s size
+    /// budget — #983), and for a field no validated rule uses.
     fn get(&self, field: Field) -> Option<&str> {
         let event = self.event;
         let raw = field.raw(event);
@@ -187,6 +192,7 @@ impl<'a> Haystacks<'a> {
             Field::Image => Some(self.image.get_or_init(|| event.image_path.to_lowercase())),
             Field::CommandLine => Some(self.cmdline.get_or_init(|| event.cmdline.to_lowercase())),
             Field::ParentImage => lowered(&self.parent_image, raw),
+            Field::ParentCommandLine => lowered(&self.parent_cmdline, raw),
             Field::OriginalFileName => lowered(&self.original_file_name, raw),
             Field::Company => lowered(&self.company, raw),
             Field::Description => lowered(&self.description, raw),
@@ -240,8 +246,8 @@ fn eval_keywords(keywords: &[String], cmdline: &str) -> bool {
     })
 }
 
-/// Evaluates one Sigma field. `ParentImage` matches only when the sensor provided
-/// lineage (see `schema::ExecEvent::parent_image_path`).
+/// Evaluates one Sigma field. `ParentImage` and `ParentCommandLine` match only when the
+/// sensor provided lineage (see `schema::ExecEvent::parent_image_path` and `parent_cmdline`).
 fn eval_field(field_spec: &str, values: &ValueList, haystacks: &Haystacks<'_>) -> bool {
     let parsed = parse_field_spec(field_spec);
     let Some((modifier, all)) = parse_modifiers(parsed.modifiers) else {

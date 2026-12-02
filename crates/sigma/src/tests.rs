@@ -1154,6 +1154,59 @@ fn re_on_parent_image_never_matches_an_event_without_lineage() {
 }
 
 #[test]
+fn parent_command_line_matches_the_parents_arguments_ignoring_case() {
+    // proc_creation_lnx_webshell_detection: the parent image is only `java`, its command line
+    // is what says Tomcat.
+    let rule = field_rule("ParentCommandLine|contains", "'catalina.base'");
+    let mut event = exec("/bin/sh", "sh -c id");
+    event.parent_image_path = Some("/usr/bin/java".into());
+    event.parent_cmdline = Some(
+        "/usr/bin/java -DCatalina.Base=/var/lib/tomcat9 org.apache.catalina.startup.Bootstrap"
+            .into(),
+    );
+    assert!(eval_rule_exec(&rule, &event).is_some());
+    event.parent_cmdline = Some("/usr/bin/java -jar app.jar".into());
+    assert!(eval_rule_exec(&rule, &event).is_none());
+}
+
+#[test]
+fn parent_command_line_never_matches_an_event_without_it() {
+    let rule = field_rule("ParentCommandLine|contains", "'celery'");
+    let mut event = exec("/bin/sh", "sh -c id");
+    event.parent_cmdline = None;
+    assert!(eval_rule_exec(&rule, &event).is_none());
+    let re = field_rule("ParentCommandLine|re", "'celery\\s+worker'");
+    assert!(eval_rule_exec(&re, &event).is_none());
+    event.parent_cmdline = Some("/usr/bin/python3 -m celery worker -A app".into());
+    assert!(eval_rule_exec(&re, &event).is_some());
+}
+
+#[test]
+fn a_parent_command_line_filter_does_not_apply_when_the_parent_is_unknown() {
+    // proc_creation_lnx_services_stop_and_disable's shape: a filter on the parent's arguments.
+    // Unknown is not "the benign parent": the filter must not suppress the detection.
+    let rule = parse_rule_yaml(
+        "title: Filter test\ntags: [attack.t1489]\nlevel: medium\nfalsepositives: [none]\n\
+         detection:\n  selection:\n    CommandLine|contains: 'systemctl stop'\n  \
+         filter:\n    ParentCommandLine|contains: 'preinst'\n  \
+         condition: selection and not filter\n",
+    )
+    .unwrap();
+    validate(&rule, "<test>/linux/rule.yml").unwrap();
+    let mut event = exec("/usr/bin/systemctl", "systemctl stop ssh");
+    event.parent_cmdline = Some("/bin/sh /var/lib/dpkg/tmp.ci/preinst upgrade".into());
+    assert!(
+        eval_rule_exec(&rule, &event).is_none(),
+        "the benign parent is filtered"
+    );
+    event.parent_cmdline = None;
+    assert!(
+        eval_rule_exec(&rule, &event).is_some(),
+        "an unknown parent is not"
+    );
+}
+
+#[test]
 fn a_re_value_outside_the_regex_syntax_is_refused_at_load_not_left_never_matching() {
     // Look-around and backreferences are PCRE, which SigmaHQ allows and the `regex` crate does
     // not have: such a rule must fail to load, naming the value.

@@ -98,6 +98,14 @@ pub struct ExecEvent {
     /// `EndpointSecurity` provide it; eBPF may only have the parent `comm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_image_path: Option<String>,
+    /// The parent's command line as the sensor knew it when this process exec'd, where the
+    /// platform resolves it (the Linux sensor remembers each process's own exec command line,
+    /// #768's cache). Sigma's `ParentCommandLine` reads it: a shell spawned by a Tomcat or a
+    /// Celery worker is told by the parent's arguments, not its image (`java`, `python3`).
+    /// A sensor may keep only a prefix of it to bound what it remembers per process, so a
+    /// rule that finds no match has not necessarily seen all of it. `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_cmdline: Option<String>,
     /// The parent pid the process *claimed*, when a sensor can prove it differs
     /// from the process that actually created it — T1134.004 Parent PID
     /// Spoofing. A Windows child created with

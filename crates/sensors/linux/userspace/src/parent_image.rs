@@ -1,11 +1,13 @@
-//! The parent's image path for `ExecEvent::parent_image_path` (#768).
+//! The parent's image path and command line for `ExecEvent::parent_image_path` (#768) and
+//! `ExecEvent::parent_cmdline` (Sigma's `ParentCommandLine`).
 //!
 //! The probe knows the parent's `comm` (the fork-lineage map) but not its path, and
 //! `comm` is whatever the process named itself (`prctl(PR_SET_NAME)`): lineage features
 //! and rules that need "what binary is the parent" had nothing to read on Linux. The
 //! kernel does hand us every process's image, at its own `sched_process_exec`, so this
 //! remembers `pid -> image` from those events and answers a child's exec with what its
-//! parent was running when the child started.
+//! parent was running when the child started. The exec's command line is remembered beside the
+//! image, cut to [`PARENT_CMDLINE_CACHE_BYTES`] so the cap bounds memory, not just entries.
 //!
 //! The key is `(pid, process_generation)`: a pid is reused, a generation is not (#519).
 //! A parent whose stamp is unknown on either side, or differs from the one recorded,
@@ -49,9 +51,18 @@ use schema::ExecEvent;
 /// cap bounds the cache when exits are never seen, not the normal case.
 pub(crate) const IMAGE_CACHE_CAP: usize = 32_768;
 
+/// The most of a process's command line remembered for its children's `parent_cmdline`: with
+/// [`IMAGE_CACHE_CAP`] entries, at most 32 MiB however long the command lines a host runs. The
+/// upstream Sigma rules' `ParentCommandLine` values (`catalina.base`, `celery`, `preinst`) sit in
+/// a service's first arguments; a parent that pads its own argv past this pushes them out, the same posture
+/// as `cmdline_truncated` for the child's own command line.
+pub(crate) const PARENT_CMDLINE_CACHE_BYTES: usize = 1024;
+
 struct Entry {
     generation: u64,
     image: String,
+    /// The command line of the exec that set `image`, at most [`PARENT_CMDLINE_CACHE_BYTES`].
+    cmdline: String,
     /// `bpf_ktime_get_ns()` of the exec that set `image`; `0` for an image read from
     /// `/proc` at startup (it was in place before anything this sensor saw forked).
     image_since_ns: u64,
@@ -177,18 +188,24 @@ impl ParentImages {
         self
     }
 
-    /// Fills `exec.parent_image_path` from what the parent last exec'd (or, for a parent
-    /// that never exec'd, from what its forker was running), then records this process's
-    /// own image for its children.
+    /// Fills `exec.parent_image_path` and `exec.parent_cmdline` from what the parent last
+    /// exec'd (or, for a parent that never exec'd, from what its forker was running: a subshell
+    /// runs its forker's image with its forker's argv), then records this process's own image
+    /// and command line for its children.
     pub(crate) fn annotate(&mut self, exec: &mut ExecEvent, stamps: ExecStamps) {
-        exec.parent_image_path = self
+        let parent = self
             .parent_of(exec)
             .or_else(|| self.forkers_image(exec, stamps));
+        (exec.parent_image_path, exec.parent_cmdline) = match parent {
+            Some((image, cmdline)) => (Some(image), Some(cmdline).filter(|c| !c.is_empty())),
+            None => (None, None),
+        };
         if let Some(generation) = exec.meta.process_generation {
             self.record(
                 exec.meta.pid,
                 generation,
                 exec.image_path.clone(),
+                bounded_cmdline(&exec.cmdline),
                 stamps.ktime_ns,
             );
         }
@@ -196,9 +213,9 @@ impl ParentImages {
 
     /// Remembers a process that was already running when the agent started, with the
     /// stamp `prime_proc_lineage` gave it, so its children resolve from the first exec.
-    pub(crate) fn prime(&mut self, pid: u32, generation: u64, image: String) {
+    pub(crate) fn prime(&mut self, pid: u32, generation: u64, image: String, cmdline: &str) {
         if generation != 0 && self.entries.len() < self.cap {
-            self.record(pid, generation, image, 0);
+            self.record(pid, generation, image, bounded_cmdline(cmdline), 0);
         }
     }
 
@@ -226,7 +243,7 @@ impl ParentImages {
         self.evicted_dead + self.evicted_live
     }
 
-    fn parent_of(&mut self, exec: &ExecEvent) -> Option<String> {
+    fn parent_of(&mut self, exec: &ExecEvent) -> Option<(String, String)> {
         let wanted = exec.meta.parent_process_generation?;
         self.tick += 1;
         let entry = self.entries.get_mut(&exec.meta.ppid)?;
@@ -234,7 +251,7 @@ impl ParentImages {
             return None;
         }
         entry.last_used = self.tick;
-        Some(entry.image.clone())
+        Some((entry.image.clone(), entry.cmdline.clone()))
     }
 
     /// The image of the process that forked a parent which never exec'd (#784), when it
@@ -242,7 +259,7 @@ impl ParentImages {
     /// never exec, the parent's own stamp is known (its fork time), the forker is known by
     /// pid and stamp, and the forker's current image was already in place when the parent
     /// forked.
-    fn forkers_image(&mut self, exec: &ExecEvent, stamps: ExecStamps) -> Option<String> {
+    fn forkers_image(&mut self, exec: &ExecEvent, stamps: ExecStamps) -> Option<(String, String)> {
         let fork_ns = exec.meta.parent_process_generation.filter(|g| *g != 0)?;
         if !stamps.parent_never_exec_ed
             || stamps.grandparent_pid == 0
@@ -256,10 +273,17 @@ impl ParentImages {
             return None;
         }
         forker.last_used = self.tick;
-        Some(forker.image.clone())
+        Some((forker.image.clone(), forker.cmdline.clone()))
     }
 
-    fn record(&mut self, pid: u32, generation: u64, image: String, image_since_ns: u64) {
+    fn record(
+        &mut self,
+        pid: u32,
+        generation: u64,
+        image: String,
+        cmdline: String,
+        image_since_ns: u64,
+    ) {
         if image.is_empty() {
             // An exec we saw but could not read the image of. The generation is stamped
             // at fork and survives exec, so the previous entry would keep matching and
@@ -274,6 +298,7 @@ impl ParentImages {
             Entry {
                 generation,
                 image,
+                cmdline,
                 image_since_ns,
                 last_used: self.tick,
             },
@@ -353,6 +378,15 @@ impl ParentImages {
     }
 }
 
+/// `cmdline` cut to [`PARENT_CMDLINE_CACHE_BYTES`] on a character boundary.
+fn bounded_cmdline(cmdline: &str) -> String {
+    let mut end = cmdline.len().min(PARENT_CMDLINE_CACHE_BYTES);
+    while !cmdline.is_char_boundary(end) {
+        end -= 1;
+    }
+    cmdline[..end].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use schema::{EventMeta, fixtures};
@@ -391,6 +425,78 @@ mod tests {
         let mut child = exec(200, 9, 100, 7, "/usr/bin/curl");
         note(&mut cache, &mut child);
         assert_eq!(child.parent_image_path.as_deref(), Some("/usr/bin/bash"));
+    }
+
+    // --- the parent's command line, beside its image (Sigma `ParentCommandLine`) ----------
+
+    #[test]
+    fn a_child_exec_carries_the_command_line_its_parent_exec_ed_with() {
+        let mut cache = ParentImages::new(8);
+        let mut tomcat = exec(100, 7, 1, 1, "/usr/bin/java");
+        tomcat.cmdline = "/usr/bin/java -Dcatalina.base=/var/lib/tomcat9 Bootstrap start".into();
+        note(&mut cache, &mut tomcat);
+        let mut shell = exec(200, 9, 100, 7, "/usr/bin/dash");
+        note(&mut cache, &mut shell);
+        assert_eq!(
+            shell.parent_cmdline.as_deref(),
+            Some("/usr/bin/java -Dcatalina.base=/var/lib/tomcat9 Bootstrap start")
+        );
+    }
+
+    #[test]
+    fn a_parent_command_line_is_remembered_cut_to_the_cache_budget() {
+        let mut cache = ParentImages::new(8);
+        let mut padded = exec(100, 7, 1, 1, "/usr/bin/python3");
+        // A multi-byte character straddles the budget: the cut must stay on a boundary.
+        padded.cmdline = format!(
+            "{}é{}",
+            "a".repeat(PARENT_CMDLINE_CACHE_BYTES - 1),
+            "b".repeat(4096)
+        );
+        note(&mut cache, &mut padded);
+        let mut child = exec(200, 9, 100, 7, "/usr/bin/id");
+        note(&mut cache, &mut child);
+        let remembered = child.parent_cmdline.unwrap();
+        assert_eq!(remembered, "a".repeat(PARENT_CMDLINE_CACHE_BYTES - 1));
+    }
+
+    #[test]
+    fn a_parent_whose_command_line_is_unknown_gives_none_not_an_empty_string() {
+        let mut cache = ParentImages::new(8);
+        let mut raced = exec(100, 7, 1, 1, "/usr/bin/bash");
+        raced.cmdline = String::new(); // the drain lost the /proc race: no argv
+        note(&mut cache, &mut raced);
+        let mut child = exec(200, 9, 100, 7, "/usr/bin/id");
+        note(&mut cache, &mut child);
+        assert_eq!(child.parent_image_path.as_deref(), Some("/usr/bin/bash"));
+        assert_eq!(child.parent_cmdline, None);
+    }
+
+    #[test]
+    fn an_unknown_parent_leaves_both_fields_none_even_if_the_sensor_set_them() {
+        let mut cache = ParentImages::new(8);
+        let mut child = exec(200, 9, 100, 7, "/usr/bin/id");
+        child.parent_cmdline = Some("stale".into());
+        note(&mut cache, &mut child);
+        assert_eq!(
+            (child.parent_image_path, child.parent_cmdline),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_subshells_child_inherits_its_forkers_command_line() {
+        let mut cache = ParentImages::new(8);
+        let mut worker = exec(100, 7, 1, 1, "/usr/bin/python3");
+        worker.cmdline = "/usr/bin/python3 -m celery worker -A app".into();
+        note(&mut cache, &mut worker);
+        // The worker forked (pid 150, never exec'd) and the fork ran `sh`.
+        let mut child = exec(200, 30, 150, 20, "/usr/bin/dash");
+        cache.annotate(&mut child, stamps_of_a_lost_parent(true));
+        assert_eq!(
+            child.parent_cmdline.as_deref(),
+            Some("/usr/bin/python3 -m celery worker -A app")
+        );
     }
 
     #[test]
@@ -460,14 +566,20 @@ mod tests {
     #[test]
     fn a_primed_process_resolves_its_children() {
         let mut cache = ParentImages::new(8);
-        cache.prime(1, (1 << 63) | 5, "/usr/lib/systemd/systemd".to_string());
+        cache.prime(
+            1,
+            (1 << 63) | 5,
+            "/usr/lib/systemd/systemd".to_string(),
+            "/sbin/init splash",
+        );
         let mut child = exec(200, 9, 1, (1 << 63) | 5, "/usr/bin/id");
         note(&mut cache, &mut child);
         assert_eq!(
             child.parent_image_path.as_deref(),
             Some("/usr/lib/systemd/systemd")
         );
-        cache.prime(2, 0, "/bin/unstamped".to_string());
+        assert_eq!(child.parent_cmdline.as_deref(), Some("/sbin/init splash"));
+        cache.prime(2, 0, "/bin/unstamped".to_string(), "");
         assert_eq!(cache.len(), 2, "an unstamped process is not primed");
     }
 
