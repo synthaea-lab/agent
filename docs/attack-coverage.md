@@ -19,10 +19,10 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
 | T1047 | 3 | `sigma:rules/sigma/windows/wmic_remote_process_inline_password.yml` |
-| T1059 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/state.rs`, `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml`, `sigma:rules/sigma/windows/web_server_spawned_interpreter.yml` |
+| T1059 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/state.rs`, `sigma:rules/sigma/linux/git_pager_shell.yml`, `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml`, `sigma:rules/sigma/windows/web_server_spawned_interpreter.yml` |
 | T1059.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/stateless/execution.rs`, `sigma:rules/sigma/windows/browser_spawned_interpreter.yml`, `sigma:rules/sigma/windows/iis_worker_spawned_interpreter.yml`, `sigma:rules/sigma/windows/office_spawned_interpreter.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
 | T1059.002 | 3 | `rules:crates/rules/src/osascript.rs` |
-| T1059.004 | 3 | `rules:crates/rules/src/stateless/execution.rs`, `sigma:rules/sigma/linux/apt_hook_shell.yml`, `sigma:rules/sigma/linux/awk_shell_escape.yml`, `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/base64_shebang_in_cli.yml`, `sigma:rules/sigma/linux/bpftrace_unsafe.yml`, `sigma:rules/sigma/linux/browser_spawned_shell.yml`, `sigma:rules/sigma/linux/capsh_shell.yml`, `sigma:rules/sigma/linux/download_to_tmp_and_run.yml`, `sigma:rules/sigma/linux/env_shell.yml`, `sigma:rules/sigma/linux/find_exec_shell.yml`, `sigma:rules/sigma/linux/flock_shell.yml`, `sigma:rules/sigma/linux/gcc_wrapper_shell.yml`, `sigma:rules/sigma/linux/java_spawned_shell_or_downloader.yml`, `sigma:rules/sigma/linux/lolbin_shell_breakout.yml`, `sigma:rules/sigma/linux/nice_shell.yml`, `sigma:rules/sigma/linux/nohup_from_tmp.yml`, `sigma:rules/sigma/linux/reverse_shell.yml`, `sigma:rules/sigma/linux/rsync_remote_shell_option.yml`, `sigma:rules/sigma/linux/rsync_spawned_shell.yml`, `sigma:rules/sigma/linux/shell_pipe_to_shell.yml`, `sigma:rules/sigma/linux/ssh_command_shell.yml`, `sigma:rules/sigma/linux/vim_shell_escape.yml`, `sigma:rules/sigma/macos/web_server_spawned_shell.yml` |
+| T1059.004 | 3 | `rules:crates/rules/src/stateless/execution.rs`, `sigma:rules/sigma/linux/apt_hook_shell.yml`, `sigma:rules/sigma/linux/awk_shell_escape.yml`, `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/base64_shebang_in_cli.yml`, `sigma:rules/sigma/linux/bpftrace_unsafe.yml`, `sigma:rules/sigma/linux/browser_spawned_shell.yml`, `sigma:rules/sigma/linux/capsh_shell.yml`, `sigma:rules/sigma/linux/celery_worker_shell.yml`, `sigma:rules/sigma/linux/download_to_tmp_and_run.yml`, `sigma:rules/sigma/linux/env_shell.yml`, `sigma:rules/sigma/linux/find_exec_shell.yml`, `sigma:rules/sigma/linux/flock_shell.yml`, `sigma:rules/sigma/linux/gcc_wrapper_shell.yml`, `sigma:rules/sigma/linux/interactive_bash_child.yml`, `sigma:rules/sigma/linux/java_spawned_shell_or_downloader.yml`, `sigma:rules/sigma/linux/lolbin_shell_breakout.yml`, `sigma:rules/sigma/linux/nice_shell.yml`, `sigma:rules/sigma/linux/nohup_from_tmp.yml`, `sigma:rules/sigma/linux/reverse_shell.yml`, `sigma:rules/sigma/linux/rsync_remote_shell_option.yml`, `sigma:rules/sigma/linux/rsync_spawned_shell.yml`, `sigma:rules/sigma/linux/shell_pipe_to_shell.yml`, `sigma:rules/sigma/linux/ssh_command_shell.yml`, `sigma:rules/sigma/linux/vim_shell_escape.yml`, `sigma:rules/sigma/macos/web_server_spawned_shell.yml` |
 | T1204 | 3 | `rules:crates/rules/src/state.rs`, `sigma:rules/sigma/windows/office_spawned_interpreter.yml` |
 | T1204.002 | 3 | `rules:crates/rules/src/download_state.rs` |
 
@@ -56,7 +56,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | --- | --- | --- |
 | T1006 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1027 | 3 | `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
-| T1036 | 3 | `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml` |
+| T1036 | 3 | `sigma:rules/sigma/linux/interactive_bash_child.yml`, `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml` |
 | T1036.005 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1055 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/lsass.rs`, `rules:crates/rules/src/remote_thread.rs`, `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1070.001 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/windows/eventlog_cleared.yml` |
@@ -169,7 +169,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1222.002 | 3 | `sigma:rules/sigma/linux/chattr_immutable_removed.yml` |
 | T1486 | 3 | `rules:crates/rules/src/impact_state.rs` |
 | T1496 | 3 | `sigma:rules/sigma/linux/crypto_miner_arguments.yml` |
-| T1505.003 | 1, 6 | `correlator:crates/correlator/src/rules.rs`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
+| T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1548.003 | 3 | `rules:crates/rules/src/sudo.rs`, `sigma:rules/sigma/linux/sudo_vim_shell_escape.yml` |
 | T1552.003 | 3 | `sigma:rules/sigma/linux/shell_history_read.yml` |
