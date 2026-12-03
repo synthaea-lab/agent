@@ -642,6 +642,15 @@ impl DetectionSink {
         }
     }
 
+    /// Linux time requests (T1070.006) that waited for their writer's exec, each attributed to
+    /// its own event.
+    fn record_due_set_times(&self, now_ns: u64) {
+        let due = self.rule_state.lock_recovering().take_due_set_times(now_ns);
+        for (event, alert) in due {
+            self.record_rule_alerts(&Event::FileSetTime(event), [alert]);
+        }
+    }
+
     /// Security-unit stops whose wait is over (UNEXPLAINED-UNIT-STOP, #1085), each attributed to
     /// its own journal event.
     fn record_due_unit_stops(&self) {
@@ -925,6 +934,8 @@ impl EventSink for DetectionSink {
             // consumes them, logging below is the whole treatment.
             _ => {}
         }
+        // Every event moves the stream clock the waiting time requests are judged by.
+        self.record_due_set_times(event.meta().timestamp_ns);
         // Enrichment + the high-volume raw-event write happen off this thread, and
         // with them the findings that wait for the image's signature (#441).
         let gated = match &event {

@@ -194,6 +194,42 @@ fn set_time_event_reaches_the_timestomp_rule_through_the_real_sink() {
     assert!(alerts.contains("invoice.docx"), "{alerts}");
 }
 
+#[test]
+fn a_linux_set_time_waiting_for_its_exec_is_recorded_once_the_clock_moves() {
+    // A Linux request whose writer's exec has not reached the rules waits (rules::settime); a
+    // later exec moves the stream clock past the wait and the sink records it then.
+    let dir = tmp("file-set-time-deferred");
+    let sink = sink_in(&dir);
+    let unix = schema::EventMeta {
+        pid: 4242,
+        user: schema::User::Unix { uid: 0, gid: 0 },
+        comm: "touch".into(),
+        timestamp_ns: 1_000,
+        ..schema::fixtures::meta()
+    };
+    sink.on_event(Event::FileSetTime(schema::FileSetTimeEvent {
+        meta: unix,
+        path: "/var/log/auth.log".into(),
+        last_write_time: Some(129_067_776_000_000_000),
+        ..schema::fixtures::file_set_time()
+    }));
+    assert!(
+        !alerts_in(&dir).contains("T1070.006"),
+        "judged before the wait"
+    );
+    sink.on_event(Event::Exec(schema::ExecEvent {
+        meta: schema::EventMeta {
+            pid: 9999,
+            timestamp_ns: 6_000_001_000,
+            ..schema::fixtures::meta()
+        },
+        ..schema::fixtures::exec()
+    }));
+    let alerts = alerts_in(&dir);
+    assert!(alerts.contains("T1070.006"), "{alerts}");
+    assert!(alerts.contains("/var/log/auth.log"), "{alerts}");
+}
+
 /// `record_rule_alerts` re-locks `rule_state` for a ransomware alert's damage manifest. A guard
 /// still held by the step that produced the alert would deadlock there (agent#144), so a step
 /// returning a T1486 alert must finish. The channel timeout turns a deadlock into a failure.

@@ -124,6 +124,8 @@ pub struct RuleState {
     /// exec under one of them (`find … -exec cp`). Their `cp -p` copies are not a timestomp. A
     /// re-exec outside the build clears the pid. LRU-bounded like `pid_image_path`.
     initramfs_tree: BoundedMap<u32, Option<u64>>,
+    /// Linux T1070.006 requests waiting for their writer's exec: see [`crate::settime`].
+    set_times: crate::settime::SetTimeQueue,
     /// SETUID-ROOT-REQUEST's queued requests, stream clock and exec history: see
     /// [`IdentityRequests`].
     identity: IdentityRequests,
@@ -233,6 +235,7 @@ impl RuleState {
             pid_image_path: BoundedMap::new(PID_COMM_CAP),
             package_managers: BoundedMap::new(PID_COMM_CAP),
             initramfs_tree: BoundedMap::new(PID_COMM_CAP),
+            set_times: crate::settime::SetTimeQueue::default(),
             identity: IdentityRequests::new(),
             downloads: DownloadState::new(),
             self_spawn: BoundedMap::new(COUNTER_CAP),
@@ -1047,6 +1050,7 @@ impl RuleState {
         }
         self.record_initramfs_tree(event);
         self.identity.record_exec(event);
+        self.set_times.advance_clock(event.meta.timestamp_ns);
         alerts
     }
 
@@ -1384,6 +1388,58 @@ impl RuleState {
         if alerts.is_empty() || !matches!(event.meta.user, schema::User::Unix { .. }) {
             return alerts;
         }
+        if PidFact::current(
+            &self.pid_image_path,
+            event.meta.pid,
+            event.meta.process_generation,
+        )
+        .is_none()
+        {
+            self.set_times.push(event.clone());
+            return Vec::new();
+        }
+        self.set_times.advance_clock(event.meta.timestamp_ns);
+        self.judge_set_time(event, alerts)
+    }
+
+    /// [`Self::on_file_set_time`], then every queued request judged as if its wait were over:
+    /// what the sink sees once the clock has moved on.
+    #[cfg(test)]
+    pub(crate) fn on_file_set_time_settled(
+        &mut self,
+        event: &schema::FileSetTimeEvent,
+    ) -> Vec<Alert> {
+        let mut alerts = self.on_file_set_time(event);
+        alerts.extend(
+            self.take_due_set_times(u64::MAX)
+                .into_iter()
+                .map(|(_, alert)| alert),
+        );
+        alerts
+    }
+
+    /// The Linux T1070.006 requests whose writer's exec had time to arrive, judged, each with its
+    /// own event (see [`crate::settime`]). `now_ns` is the timestamp of the event the sink just
+    /// handled, whatever its kind: any event moves the clock, so a lone `touch -d` on a quiet host
+    /// is judged as soon as anything else happens.
+    pub fn take_due_set_times(&mut self, now_ns: u64) -> Vec<(schema::FileSetTimeEvent, Alert)> {
+        self.set_times.advance_clock(now_ns);
+        let mut judged = Vec::new();
+        for event in self.set_times.take_due() {
+            let alerts = crate::evaluate_file_set_time(&event);
+            for alert in self.judge_set_time(&event, alerts) {
+                judged.push((event.clone(), alert));
+            }
+        }
+        judged
+    }
+
+    /// A Unix time request's `alerts`, unless the system set the time, deduplicated per process.
+    fn judge_set_time(
+        &mut self,
+        event: &schema::FileSetTimeEvent,
+        alerts: Vec<Alert>,
+    ) -> Vec<Alert> {
         if self.sets_times_for_the_system(&event.meta) {
             return Vec::new();
         }
