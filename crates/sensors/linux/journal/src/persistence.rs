@@ -624,7 +624,11 @@ mod tests {
     #[test]
     fn a_transient_unit_name_cannot_walk_out_of_the_transient_directory() {
         for unit in ["", "../../etc/passwd", "a/b.service", ".hidden.service"] {
-            assert!(HostUnitDefinitions::default().transient_exec_start(unit).is_none());
+            assert!(
+                HostUnitDefinitions::default()
+                    .transient_exec_start(unit)
+                    .is_none()
+            );
         }
     }
 

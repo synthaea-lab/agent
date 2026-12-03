@@ -198,6 +198,7 @@ mod tests {
 
     #[test]
     fn a_new_checksum_is_read_after_the_info_directory_changes() {
+        // dpkg replaces `<package>.md5sums` by a rename, which changes the directory's mtime.
         let (info, unit) = fixture("reload", "00000000000000000000000000000000");
         let mut sums = PackageSums::at(&info);
         assert!(!sums.is_pristine(&unit));
@@ -207,11 +208,17 @@ mod tests {
             .trim_start_matches('/')
             .to_string();
         std::thread::sleep(std::time::Duration::from_millis(20));
+        let staged = info.join("x.md5sums-new");
         std::fs::write(
-            info.join("x2.md5sums"),
-            format!("{}  {relative}\n", md5_of(UNIT)),
+            &staged,
+            format!(
+                "{}  {relative}
+",
+                md5_of(UNIT)
+            ),
         )
         .expect("md5sums");
+        std::fs::rename(&staged, info.join("x.md5sums")).expect("rename");
         assert!(sums.is_pristine(&unit));
     }
 
