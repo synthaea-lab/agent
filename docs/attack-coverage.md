@@ -175,11 +175,17 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1059.005 | 3 | `rules:crates/rules/src/amsi.rs` |
 | T1059.006 | 3 | `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/linux/python_os_system_shell.yml`, `sigma:rules/sigma/linux/python_pty_spawn.yml` |
 | T1059.007 | 3 | `rules:crates/rules/src/amsi.rs` |
+| T1070.004 | 3 | `sigma:rules/sigma/linux/secure_file_deletion.yml` |
 | T1087.002 | 3 | `rules:crates/rules/src/ldap.rs` |
+| T1090 | 3 | `sigma:rules/sigma/linux/tunnel_tool.yml` |
 | T1098 | 3 | `sigma:rules/sigma/linux/user_added_to_root_group.yml`, `sigma:rules/sigma/windows/net_add_local_administrator.yml`, `sigma:rules/sigma/windows/powershell_add_sid_to_local_group.yml` |
 | T1110.001 | 3 | `rules:crates/rules/src/sudo.rs` |
+| T1113 | 3 | `sigma:rules/sigma/linux/screen_capture.yml` |
+| T1123 | 3 | `sigma:rules/sigma/linux/audio_capture.yml` |
+| T1125 | 3 | `sigma:rules/sigma/linux/video_capture.yml` |
 | T1140 | 3 | `sigma:rules/sigma/linux/base64_shebang_in_cli.yml` |
 | T1187 | 3 | `rules:crates/rules/src/ntlm.rs` |
+| T1201 | 3 | `sigma:rules/sigma/linux/password_policy_discovery.yml` |
 | T1210 | 3 | `rules:crates/rules/src/network_state.rs` |
 | T1219 | 3 | `sigma:rules/sigma/linux/ssm_agent_reregistered.yml` |
 | T1486 | 3 | `rules:crates/rules/src/impact_state.rs` |
@@ -197,6 +203,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1562.002 | 3 | `rules:crates/rules/src/stateless/impair_defenses.rs` |
 | T1564 | 3 | `sigma:rules/sigma/linux/proc_mounted_hidepid.yml` |
 | T1564.004 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
+| T1572 | 3 | `sigma:rules/sigma/linux/ssh_tunnel_no_shell.yml`, `sigma:rules/sigma/linux/tunnel_tool.yml` |
 | T1588.002 | 3 | `sigma:rules/sigma/linux/offensive_tool_executed.yml` |
 | T1588.005 | 3 | `sigma:rules/sigma/linux/exploit_repo_cloned.yml` |
 | T1653 | 3 | `sigma:rules/sigma/linux/sleep_targets_masked.yml` |
