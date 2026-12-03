@@ -26,6 +26,7 @@ use crate::{
         SUSPECT_PARENTS_WIN,
     },
     impact_state::ImpactState,
+    input_capture::InputDeviceReads,
     lsass::{self, LSASS_ACCESS_ALERT_WINDOW_NS, LSASS_THREAD_ALERT_WINDOW_NS},
     memfd_state::MemfdState,
     network_state::NetworkState,
@@ -175,6 +176,9 @@ pub struct RuleState {
     auth: AuthState,
     /// CREDENTIAL-READ (T1003.008, T1552, T1555, #377): see [`CredentialReads`].
     credential_reads: CredentialReads,
+    /// T1056.001, a read of a keyboard's evdev node outside the input stack: see
+    /// [`InputDeviceReads`].
+    input_device_reads: InputDeviceReads,
     /// (caller pid, process generation, granted) → the last alert, for LSASS-ACCESS
     /// (T1003.001, <https://github.com/synthaea-lab/agent/issues/45>): one alert per outcome per window, whatever masks the caller tries;
     /// the generation keeps a new process on a recycled pid from inheriting the window.
@@ -256,6 +260,7 @@ impl RuleState {
             drift: DriftState::new(),
             auth: AuthState::new(),
             credential_reads: CredentialReads::new(),
+            input_device_reads: InputDeviceReads::new(),
             lsass_access: BoundedMap::new(COUNTER_CAP),
             lsass_threads: BoundedMap::new(COUNTER_CAP),
             remote_threads: BoundedMap::new(COUNTER_CAP),
@@ -1325,6 +1330,7 @@ impl RuleState {
             self.credential_reads
                 .check(event, &self.pid_comm, &self.pid_image_path),
         );
+        alerts.extend(self.input_device_reads.check(event, &self.pid_image_path));
         alerts.extend(self.impact.record_create(event, &self.pid_image_path));
         self.downloads.record_downloader_write(event);
         self.network.record_archive_open(event);
