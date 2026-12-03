@@ -189,6 +189,22 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   fallback. The daemon usually predates the agent: its image comes from the start-up seed of
   running processes. If that link cannot be read (binary replaced by an upgrade), it alerts.
 
+### Linux userdb worker: an alert that is kept
+
+- **`systemd-userwork` reading `/etc/shadow` (T1003.008).** It is a worker of
+  `systemd-userdbd` and answers user lookups for other processes. A root client gets the
+  privileged part of the record, password hash included, so the worker opens `/etc/shadow`.
+  On fedora41 (2026-12-03, `strace`) the client behind the alerts was `systemd-logind`
+  looking up the account logging in.
+- **Not excluded, on purpose.** Run as root, `userdbctl user root --output=json` returns
+  `hashedPassword` and opens no shadow file itself: the worker's read is the only one
+  CREDENTIAL-READ can see. Adding `systemd-userwork` to a reader set would let that go
+  unreported.
+- **Limits.** The alert does not name the client, and one alert per worker pid per window
+  means a request served by a worker that has just alerted raises nothing new. Telling
+  `systemd-logind` apart from another client needs the sensor to identify the peer of the
+  userdb socket, which it does not do today.
+
 ### Incarnation-aware facts
 
 The process-fact tables store [`PidFact`](../../crates/rules/src/state.rs) values: the fact and

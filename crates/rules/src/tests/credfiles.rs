@@ -243,6 +243,18 @@ fn the_account_service_exclusion_is_image_keyed_not_comm_keyed() {
 }
 
 #[test]
+fn the_userdb_worker_reading_etc_shadow_still_alerts() {
+    // It reads on behalf of any root client, so excluding it would hide a hash obtained
+    // through userdb. See docs/detection/rules.md before changing this.
+    let image = "/usr/lib/systemd/systemd-userwork";
+    let mut state = state_with(&[(200, 1, "systemd-userwor", image)]);
+    assert_eq!(
+        techniques(&read(&mut state, 200, "systemd-userwor", "/etc/shadow")),
+        ["T1003.008"]
+    );
+}
+
+#[test]
 fn a_write_only_open_of_etc_shadow_is_not_a_read() {
     let mut state = state_with(&[(200, 1, "vim", "/usr/bin/vim")]);
     assert!(open(&mut state, 200, 1, "vim", "/etc/shadow", O_WRONLY, 0).is_empty());
