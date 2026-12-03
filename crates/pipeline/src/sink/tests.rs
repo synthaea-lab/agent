@@ -3505,6 +3505,7 @@ fn mark_then_run_as(sink: &DetectionSink, image: &str, ran: Option<String>) {
     sink.on_event(Event::Exec(schema::ExecEvent {
         image_path: image.into(),
         image_file_id: ran,
+        image_realpath: None,
         ..schema::fixtures::exec()
     }));
     assert!(

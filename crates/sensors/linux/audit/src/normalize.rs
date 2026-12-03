@@ -61,6 +61,7 @@ pub fn exec_event(evt: &AuditEvent, timestamp_ns: u64) -> Event {
         file_description: None,
         product_name: None,
         image_file_id: None,
+        image_realpath: None,
         env_security: Vec::new(), // Phase 1: no environment capture on this sensor
     })
 }

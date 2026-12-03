@@ -385,9 +385,11 @@ const NODE_INTERPRETER_NAMES: &[&str] = &["node", "nodejs"];
 /// - **Python running `pip`**: the module form `python -m pip` (or the fused `-mpip`).
 ///
 /// Reads the exec-time `argv` (captured when the process execs, before it can rewrite its
-/// own `argv`/`comm`), not `comm`. A virtualenv `python -m pip` is still **not** covered:
-/// its interpreter image lives under `$HOME` (a symlink the sensor reports unresolved), so
-/// it fails the trusted-path gate the caller applies first — the realpath follow-up (#453).
+/// own `argv`/`comm`), not `comm`. A virtualenv `python -m pip` is covered through the image
+/// the caller passes: a virtualenv's `bin/python` is a symlink under `$HOME`, so the caller
+/// passes the realpath the kernel resolved (`ExecEvent::resolved_image_path`, #453), which is
+/// the system interpreter. A `/tmp/python` that is a real file resolves to itself and stays
+/// outside the trusted path.
 fn argv_runs_first_party_package_manager(interpreter_name: &str, argv: &[String]) -> bool {
     if NODE_INTERPRETER_NAMES.contains(&interpreter_name) {
         return argv
@@ -421,7 +423,10 @@ fn argv_runs_python_module(argv: &[String], module: &str) -> bool {
 /// [`image_is_package_manager`], widened to an interpreter at a trusted system path running
 /// its own first-party package manager ([`argv_runs_first_party_package_manager`]). Used by
 /// the correlator to record the kill shield and gate the dropper-chain finding at exec time,
-/// when both the image and the argv are in hand.
+/// when both the image and the argv are in hand. `image` is the path to judge by location:
+/// pass `ExecEvent::resolved_image_path`, the symlink-resolved image where the sensor has
+/// one, so an interpreter reached through a symlink (a virtualenv's `python`) is judged by
+/// where it really lives and not by the link.
 #[must_use]
 pub fn exec_is_package_manager(image: Option<&str>, argv: &[String]) -> bool {
     if image_is_package_manager(image) {
@@ -837,7 +842,8 @@ mod exec_package_manager_tests {
     #[test]
     fn an_interpreter_outside_a_trusted_path_is_never_recognised() {
         // The anti-spoof boundary: a renamed interpreter, or a virtualenv python under $HOME
-        // (the realpath gap, #453), is not shielded however first-party the argv looks.
+        // that was not resolved to the interpreter it links to (`ExecEvent::image_realpath`,
+        // #453), is not shielded however first-party the argv looks.
         assert!(!exec_is_package_manager(
             Some("/tmp/node"),
             &argv(&["node", "/usr/bin/npm", "install"])

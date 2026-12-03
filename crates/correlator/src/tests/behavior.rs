@@ -912,13 +912,72 @@ fn node_running_a_payload_script_is_not_shielded() {
         "/usr/bin/node",
         &["node", "/tmp/evil.js", "/usr/bin/npm"],
     ));
-    // A virtualenv python under $HOME is not shielded either (the realpath gap, #453).
+    // A virtualenv python under $HOME whose link the sensor could not resolve is not
+    // shielded either: the unresolved image is a path under a user directory (#453).
     engine.on_event(manager_exec_argv(
         1017,
         "/home/bob/venv/bin/python",
         &["python", "-m", "pip", "install", "six"],
     ));
     for pid in [1015, 1016, 1017] {
+        assert_eq!(engine.kill_shield(pid, None), None, "pid {pid}");
+    }
+}
+
+/// [`manager_exec_argv`] with the symlink-resolved image the Linux sensor reads from
+/// `/proc/<pid>/exe` (`ExecEvent::image_realpath`).
+fn resolved_exec_argv(pid: u32, image: &str, realpath: &str, argv: &[&str]) -> Event {
+    let Event::Exec(mut exec) = manager_exec_argv(pid, image, argv) else {
+        unreachable!("manager_exec_argv builds an Exec event");
+    };
+    exec.image_realpath = Some(realpath.to_owned());
+    Event::Exec(exec)
+}
+
+#[test]
+fn a_virtualenv_python_running_pip_is_shielded_by_its_resolved_image() {
+    // `python3 -m venv` makes `venv/bin/python` a symlink to the system interpreter; the exec
+    // reports the symlink (debian12, 2026-12-01: `file=/tmp/vp/bin/python`) and the kernel
+    // resolves it to `/usr/bin/python3.11` (#453).
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(resolved_exec_argv(
+        1018,
+        "/tmp/vp/bin/python",
+        "/usr/bin/python3.11",
+        &["/tmp/vp/bin/python", "-m", "pip", "install", "six"],
+    ));
+    assert_eq!(
+        engine.kill_shield(1018, None),
+        Some(KillShield::PackageManager)
+    );
+}
+
+#[test]
+fn a_python_that_resolves_to_a_user_directory_is_not_shielded() {
+    // The anti-spoof boundary the realpath keeps: a `/tmp/python` payload that is a real file
+    // (or a link to one) resolves under a writable directory, so `-m pip` on its argv buys
+    // nothing. Neither does a resolved interpreter that is not a Python, nor a trusted
+    // interpreter running a module other than pip.
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(resolved_exec_argv(
+        1019,
+        "/tmp/python",
+        "/tmp/python",
+        &["python", "-m", "pip", "install", "six"],
+    ));
+    engine.on_event(resolved_exec_argv(
+        1020,
+        "/tmp/vp/bin/python",
+        "/tmp/evil/python3",
+        &["python", "-m", "pip", "install", "six"],
+    ));
+    engine.on_event(resolved_exec_argv(
+        1021,
+        "/tmp/vp/bin/python",
+        "/usr/bin/python3.11",
+        &["python", "/tmp/evil.py"],
+    ));
+    for pid in [1019, 1020, 1021] {
         assert_eq!(engine.kill_shield(pid, None), None, "pid {pid}");
     }
 }

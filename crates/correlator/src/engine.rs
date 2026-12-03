@@ -399,7 +399,10 @@ impl CorrelationEngine {
         // re-exec into a non-manager and clear. Re-exec clears, as for the shields above: an
         // installer that execs into a shell or payload is a different image with a non-manager
         // argv, so that process stays killable even if this pid once ran a package manager.
-        if policy::exec_is_package_manager(Some(exec.image_path.as_str()), &exec.argv) {
+        // The image judged is the symlink-resolved one where the sensor has it: a virtualenv's
+        // `bin/python` is a symlink under `$HOME`, the kernel's `/proc/<pid>/exe` says it is
+        // the system interpreter (#453). A `/tmp/python` that is a real file stays at /tmp.
+        if policy::exec_is_package_manager(Some(exec.resolved_image_path()), &exec.argv) {
             self.package_managers.insert(pid, generation);
         } else {
             self.package_managers.remove(&pid);

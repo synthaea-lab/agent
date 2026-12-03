@@ -478,25 +478,29 @@ dropper, and a payload the installer execs into) still fires them. The gate is a
 reduction on a surfaced finding; the kill decision is the shield, enforced separately in the
 sink.
 
-**Known gap — the virtualenv interpreter (#453).** The interpreter recognition above still
-requires the interpreter's own image to be at a trusted system path. A **virtualenv
-`python -m pip`** is not: `python3 -m venv` creates `venv/bin/python` as a symlink to the
-system interpreter, but the sensor reports `bprm->filename` (the symlink path under `$HOME`,
+**The virtualenv interpreter (#453).** The interpreter recognition above requires the
+interpreter's own image to be at a trusted system path. A **virtualenv `python -m pip`** used
+to fail that: `python3 -m venv` creates `venv/bin/python` as a symlink to the system
+interpreter, but the sensor reports `bprm->filename` (the symlink path under `$HOME`,
 confirmed by `sched_process_exec` on debian12, 2026-12-01: `EXEC comm=python
-file=/tmp/vp/bin/python`), so the image is in a user directory and, by the anti-spoof rule
-above, is not shielded. Dropping the trusted-path requirement for the interpreter would key on
-spoofable argv — a `/tmp/python -m pip` payload would inherit the shield — so it is
-deliberately not done. The sound fix is to resolve the exec image to its realpath
-(`/proc/<pid>/exe`, which the kernel resolves through symlinks and an attacker cannot forge)
-in the sensor and carry that alongside `bprm->filename`, which turns the venv `python` into
-`/usr/bin/python3.x`; that is a sensor and schema change, tracked as
-[#453](https://github.com/synthaea-lab/agent/issues/453) rather than bought here with a
-spoofable heuristic. Until then, a venv `pip install` can still surface the dropper-chain
-finding and escalate; because its belief crosses `BAYES` only with the ML term (its image path
-is not suspicious), it does not reach the kill gate on a stock host. Validated on debian12
-(2026-12-01): `benign-npm-install`'s dropper-chain finding and escalation are gone, while
-`benign-pip-install` in a venv still trips, and the `dropper-chain`/`download-exec` attacks
-still fire their T1105 chain and stay killable.
+file=/tmp/vp/bin/python`). Dropping the trusted-path requirement for the interpreter would key
+on spoofable argv — a `/tmp/python -m pip` payload would inherit the shield — so it is not
+done. Instead the Linux sensor resolves the image: when it drains the exec event it reads
+`/proc/<pid>/exe`, which the kernel resolves through symlinks and a process cannot forge, and
+carries it as `ExecEvent::image_realpath` (schema 73) beside the unchanged `image_path`. The
+venv `python` becomes `/usr/bin/python3.x`, and the shield and the dropper-chain gate judge
+`ExecEvent::resolved_image_path()` (the realpath, else the image path). A `/tmp/python` that is
+a real file resolves to `/tmp/python` and stays killable.
+
+The realpath is read at drain time, like `argv`, so the sensor keeps it only when it is sound:
+the link must agree with the exec path's own resolution (`canonicalize(image_path)`), so a
+process that re-exec'd into another image, or whose symlink was re-pointed after it ran,
+yields no realpath instead of a borrowed one; the process must be in the agent's mount
+namespace (a container's paths are not the host's); a relative exec path, a `(deleted)` image
+or a name that is not UTF-8 is dropped. No realpath means the shield falls back to the exec
+path, which is the behaviour before the field existed: unknown is never trusted. `image_path`
+is not replaced, so rules keyed on the name a process was started by (`sh`, `python3`) keep
+matching, and ML features, which read `image_path`, are unchanged.
 
 ## Verdict fusion
 

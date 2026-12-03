@@ -386,7 +386,11 @@ pub mod time;
 ///
 /// Bumped 71 → 72 for [`ExecEvent::parent_cmdline`]: the parent's command line, which
 /// Sigma's `ParentCommandLine` reads (a shell spawned by a Tomcat or a Celery worker).
-pub const SCHEMA_VERSION: u32 = 72;
+///
+/// Bumped 72 → 73 for [`ExecEvent::image_realpath`]: the executed image with its symlinks
+/// resolved by the kernel, so a virtualenv's `python -m pip` is told by where the
+/// interpreter really lives and not by the symlink under `$HOME` the exec reports.
+pub const SCHEMA_VERSION: u32 = 73;
 
 mod auth;
 mod event;
