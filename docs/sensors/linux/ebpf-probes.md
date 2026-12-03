@@ -179,7 +179,7 @@ Filtering happens before the ring buffer wherever volume would otherwise be unbo
 
 | Filter | Where | Effect |
 | --- | --- | --- |
-| Path prefix and write intent | [`is_filtered_path`](../../../crates/sensors/linux/wire/src/path_filter.rs), all 14 file programs | Drops `/dev/` (except `/dev/shm/`) always; drops `/sys/` except three tamper routes (a write-intent open of a cgroup limit file or of the `AppArmor` `.remove` file, any mutation under `/sys/fs/bpf/`, #356); drops `/proc/`, `/tmp/`, `/var/tmp/`, `/dev/shm/` only for read-only opens; never drops `/proc/<pid>/root/...` or a read of `/proc/<pid>/mem` (credential scraping, T1003.007), nor a path that can leave its prefix (a `.` or `..` segment, a repeated `/`, or a path below `/dev/fd/<n>` or `/dev/std*`, or one that fills the probe buffer, #350); never drops a write or mutation of `/dev/fd/<n>` or `/dev/std*` |
+| Path prefix and write intent | [`is_filtered_path`](../../../crates/sensors/linux/wire/src/path_filter.rs), all 14 file programs | Drops `/dev/` (except `/dev/shm/`) always; drops `/sys/` except three tamper routes (a write-intent open of a cgroup limit file or of the `AppArmor` `.remove` file, any mutation under `/sys/fs/bpf/`, #356); drops `/proc/`, `/tmp/`, `/var/tmp/`, `/dev/shm/` only for read-only opens; never drops `/proc/<pid>/root/...` or a read of a `mem` file under `/proc/` (another process's memory, read by a credential scraper, T1003.007), nor a path that can leave its prefix (a `.` or `..` segment, a repeated `/`, or a path below `/dev/fd/<n>` or `/dev/std*`, or one that fills the probe buffer, #350); never drops a write or mutation of `/dev/fd/<n>` or `/dev/std*` |
 | Agent's own pid | [`is_agent_own_pid`](../../../crates/sensors/linux/ebpf/src/mount_signal/signal.rs) in `open`, `write` and the DNS capture | The agent's spool writes would otherwise double write-ring pressure during bursts; userspace drops the rest |
 | Address family | `connect`, `bind`, `sendto`, `recvfrom`, `accept` | Only `AF_INET`/`AF_INET6`; a null address (`send`, `recv`) is skipped |
 | `bpf(2)` command | `sys_enter_bpf` | Only `BPF_MAP_CREATE`, `BPF_PROG_LOAD`, `BPF_PROG_ATTACH` |
@@ -204,8 +204,6 @@ or `..` counts: hidden names such as `/tmp/.X11-unix/X0` stay filtered.
 What the filter still cannot see:
 - a symlink under a filtered prefix. Any user can plant one under `/tmp`, `/var/tmp` or
   `/dev/shm`, and a read through it is dropped.
-- a read of a thread's `/proc/<pid>/task/<tid>/mem`: only `/proc/<pid>/mem` passes, because the
-  thread form needs a second digit scan. A scraper that reads a thread's file is not seen.
 - a read through a procfs descriptor alias (`/proc/self/fd/3/x`, `/proc/<pid>/fd/3/x`), or through
   `/proc/<pid>/cwd/x` by a number. Telling `fd` from `/proc/self/fd/63`, which bash opens for every
   process substitution, needs the pid digit scan a second time (#357, #351). `/proc/self/root/...`
@@ -242,7 +240,10 @@ These rules are not style; each one was a verifier rejection on a supported kern
   | the same, plus the length and alias-write tests after the loop | 695,505 | | | |
   | the same, those tests before the loop with a branch each | 688,939 | | | |
   | the same, every test before the loop and branchless | 489,405 | 579,663 | 487,591 | loads |
-  | the same, exact `.` and `..` segments (current) | 520,088 | 465,995 | 518,282 | loads |
+  | the same, exact `.` and `..` segments | 520,088 | 465,995 | 518,282 | loads |
+  | main on 2026-12-03, before #481 | | 561,657 | | |
+  | plus a `/mem` tail test in the `/proc/` prefix rule (#481, current) | | 650,067 | | |
+  | a test of the pid segment after `is_proc_pid_root`'s scan instead | | 773,718 | | |
   | eight bytes per step, one `u64` load | 379,054 | refused | 373,752 | refused |
   | eight bytes per step, from byte loads | 496,702 | 558,655 | | loads |
   | any of the above run before the prefix rules | `E2BIG` | `E2BIG` | | |

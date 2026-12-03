@@ -26,7 +26,7 @@
 //! not the only way to reach a real file through procfs — `/proc/self/root/...`
 //! and `/proc/self/cwd/...` resolve through the kernel exactly the same way
 //! (`/proc/self/root/etc/cron.d/x` *is* `/etc/cron.d/x`), and `self` isn't
-//! numeric, so [`is_proc_pid_root_or_mem`]'s pid check did not recognise it. Special-casing
+//! numeric, so [`is_proc_pid_root`]'s pid check did not recognise it. Special-casing
 //! `self` would only chase the next alias, so conditioning the whole `/proc/` prefix on write
 //! intent, like `/tmp/`, closes the class for writes: a write/mutation reaching a real path
 //! through *any* procfs alias always passes, and plain reads of procfs pseudo-files
@@ -48,7 +48,7 @@
 //! programs, so every loop multiplies verifier state across all of them: two small
 //! `while`-skip-the-slashes loops (d2f48bc) were enough to push every file program
 //! past the 1M-instruction limit on 5.15 (12/26 programs loaded, #429 review). The
-//! one existing loop, the pid-digit scan in [`is_proc_pid_root_or_mem`], was already there
+//! one existing loop, the pid-digit scan in [`is_proc_pid_root`], was already there
 //! and verified; prefer a fail-open early return over another loop. The single
 //! exception is [`may_leave_its_prefix`] (#350): a prefix filter that drops
 //! `/dev/../etc/x` is an evasion, and telling a path that leaves its prefix from one
@@ -72,13 +72,8 @@ fn is_write_intent(flags: i64) -> bool {
     flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | FLAGS_UNREAD) != 0
 }
 
-/// Whether `path` is `/proc/<pid>/root` or anything under it, or exactly `/proc/<pid>/mem` — a
-/// numeric pid segment, nothing else. `no_std`-safe: byte-slice parsing only, no allocation.
-///
-/// A read of another process's `mem` is how a credential scraper (mimipenguin) reads a
-/// password out of a running daemon (T1003.007), so it passes like a write does. Only the pid
-/// form: `/proc/self/mem` is the reader's own memory, and `/proc/<pid>/task/<tid>/mem` would need
-/// a second digit scan, which is a stated gap (`docs/sensors/linux/ebpf-probes.md`).
+/// Whether `path` is `/proc/<pid>/root` or anything under it — a numeric pid
+/// segment, nothing else. `no_std`-safe: byte-slice parsing only, no allocation.
 ///
 /// `.get()` throughout, never `path[i]`/`&path[a..b]`: a direct index/range panics
 /// (and generates a panic branch) on out-of-bounds, and the `no_std` bpfel target's
@@ -89,7 +84,7 @@ fn is_write_intent(flags: i64) -> bool {
 /// version, `strip_prefix`/`position`/`split_at`/`iter().all`, avoided panics too but
 /// verified so slowly probe load never finished within 15s+ on any of this
 /// function's 7 call sites — replaced for that, unrelated, reason.)
-fn is_proc_pid_root_or_mem(path: &[u8]) -> bool {
+fn is_proc_pid_root(path: &[u8]) -> bool {
     const PREFIX: &[u8] = b"/proc/";
     let Some(prefix) = path.get(..PREFIX.len()) else {
         return false;
@@ -132,11 +127,22 @@ fn is_proc_pid_root_or_mem(path: &[u8]) -> bool {
         return true;
     }
     const ROOT: &[u8] = b"root";
-    const MEM: &[u8] = b"mem";
-    let is_root = path.get(root_start..root_start + ROOT.len()) == Some(ROOT)
-        && matches!(path.get(root_start + ROOT.len()), None | Some(&b'/'));
-    let is_mem = path.get(root_start..) == Some(MEM);
-    is_root || is_mem
+    let Some(root_slice) = path.get(root_start..root_start + ROOT.len()) else {
+        return false;
+    };
+    if root_slice != ROOT {
+        return false;
+    }
+    matches!(path.get(root_start + ROOT.len()), None | Some(&b'/'))
+}
+
+/// Whether `path` (already known to start with `/proc/`) ends in a `mem` file: a process's
+/// memory, read by a credential scraper (mimipenguin, T1003.007). One compare of the last four
+/// bytes: a test of the pid segment after [`is_proc_pid_root`]'s scan took `raw_sys_enter` from
+/// 562k to 774k verified instructions on 6.1, over `verify_probes`' 700k. The tail alone also
+/// passes `/proc/self/mem` and a thread's `/proc/<pid>/task/<tid>/mem`, both rare to read.
+fn names_process_memory(path: &[u8]) -> bool {
+    path.ends_with(b"/mem")
 }
 
 /// Whether `path` (already known to start with `/sys/`) is a write to a cgroup control file that ends, freezes or starves the unit it
@@ -150,7 +156,7 @@ fn is_proc_pid_root_or_mem(path: &[u8]) -> bool {
 /// test for `/sys/fs/cgroup/`: the probe reads the path as the caller wrote it, and the kernel
 /// resolves `/sys/fs/../fs/cgroup/...`, `/sys//fs/cgroup/...` and `/sys/./fs/cgroup/...` to the
 /// same file, so a literal prefix test is one character from being bypassed. Fail-open
-/// like [`is_proc_pid_root_or_mem`]: a few constant compares of at most seven bytes, no loop and no
+/// like [`is_proc_pid_root`]: a few constant compares of at most seven bytes, no loop and no
 /// per-name `memcmp`, because this is inlined into the open program and the verifier budget on
 /// 5.15 is what bounded the earlier versions of this file. It lets through a few files the rule
 /// ignores (`io.max`, `memory.swap.max`); whether the unit is a listed tool is the rule's job
@@ -318,7 +324,7 @@ fn continues_below_a_descriptor_alias(
 /// Only the first 14 bytes are read, and the segment is matched on `roo` or `cwd`, not on its end:
 /// nothing else under `/proc/self/` starts with either, and a test for the end would need a second
 /// bounds check. `/proc/self/fd/<n>/...` and `/proc/<pid>/{root,cwd}/...` by a number other than
-/// `self` are not covered here (the numeric `root` form is [`is_proc_pid_root_or_mem`]'s).
+/// `self` are not covered here (the numeric `root` form is [`is_proc_pid_root`]'s).
 ///
 /// Why arithmetic and not `if` or slice equality: a first version of this test, two slice
 /// comparisons and a branch on the result before the scan in [`may_leave_its_prefix`], took
@@ -372,11 +378,11 @@ fn equality_bit(byte: u8, wanted: u8) -> u64 {
 
 /// The prefix rules alone, on the path as the caller spelled it.
 fn drops_by_prefix(path: &[u8], flags: i64, is_mutation: bool) -> bool {
-    if is_proc_pid_root_or_mem(path) {
+    if is_proc_pid_root(path) {
         return false;
     }
     if path.starts_with(b"/proc/") {
-        return !(is_mutation || is_write_intent(flags));
+        return !(is_mutation || is_write_intent(flags) || names_process_memory(path));
     }
     if path.starts_with(b"/sys/") {
         // Only the three tamper routes of the module doc leave `/sys/`; every other path under
@@ -416,18 +422,22 @@ mod tests {
     }
 
     #[test]
-    fn proc_pid_mem_read_is_never_filtered() {
-        assert!(!is_filtered_path(b"/proc/1/mem", 0, false));
-        assert!(!is_filtered_path(b"/proc/4242/mem", 0, false));
+    fn proc_mem_read_is_never_filtered() {
+        for path in [
+            &b"/proc/1/mem"[..],
+            b"/proc/4242/mem",
+            b"/proc/4242/task/4243/mem",
+            b"/proc/self/mem",
+        ] {
+            assert!(!is_filtered_path(path, 0, false));
+        }
     }
 
     #[test]
-    fn proc_pid_mem_lookalikes_read_only_stay_filtered() {
-        assert!(is_filtered_path(b"/proc/1/memfd", 0, false));
-        assert!(is_filtered_path(b"/proc/1/me", 0, false));
-        assert!(is_filtered_path(b"/proc/1/mem/x", 0, false));
-        assert!(is_filtered_path(b"/proc/self/mem", 0, false));
-        assert!(is_filtered_path(b"/proc/1/task/1/mem", 0, false));
+    fn proc_mem_lookalikes_read_only_stay_filtered() {
+        for path in [&b"/proc/1/memfd"[..], b"/proc/1/smem", b"/proc/meminfo"] {
+            assert!(is_filtered_path(path, 0, false));
+        }
     }
 
     #[test]
@@ -502,7 +512,7 @@ mod tests {
     #[test]
     fn proc_self_root_write_intent_escape_passes() {
         // #429 review: `/proc/self/root/etc/cron.d/x` *is* `/etc/cron.d/x` to the
-        // kernel, but `self` isn't numeric so `is_proc_pid_root_or_mem` never matches it —
+        // kernel, but `self` isn't numeric so `is_proc_pid_root` never matches it —
         // the write-intent exception (not a `self`-specific carve-out) is what
         // catches this, and the same reasoning covers `/proc/self/cwd/...`.
         assert!(!is_filtered_path(
@@ -530,7 +540,7 @@ mod tests {
     fn proc_pid_root_double_slash_is_not_mistaken_for_filtered() {
         // #429 review: the kernel collapses repeated `/`, so
         // `/proc//1//root/etc/shadow` resolves the same as `/proc/1/root/etc/shadow`
-        // — `is_proc_pid_root_or_mem` has to recognise it too, or `check_proc_root_escape`
+        // — `is_proc_pid_root` has to recognise it too, or `check_proc_root_escape`
         // never sees the event the filter already let through unfiltered anyway.
         assert!(!is_filtered_path(b"/proc//1//root/etc/shadow", 0, false));
     }
