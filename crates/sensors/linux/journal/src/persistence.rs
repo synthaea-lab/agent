@@ -8,6 +8,10 @@
 //! start is reported only when the unit's definition is new on the host: one of its files
 //! changed within [`RECENTLY_DEFINED`] of the start, or it has no file at all (a transient
 //! unit). A unit the distribution installed long ago and a timer starts today is routine.
+//! So is one a package upgrade rewrote today: a unit whose recently changed files are all regular
+//! files still matching the checksums dpkg recorded for them ([`crate::dpkg_sums`]) is the
+//! distribution's (after a systemd upgrade, `systemd-tmpfiles-clean.service` was reported for a
+//! day, lab 2026-12-03). RPM's checksums are not read.
 //!
 //! A unit a `systemd --user` manager starts is looked up in the user unit directories, not the
 //! system ones: Rocky and Fedora ship `grub-boot-success.service` in `/usr/lib/systemd/user`,
@@ -52,6 +56,14 @@ pub trait UnitDefinitions {
         self.last_changed_secs(unit)
     }
 
+    /// Whether every file defining `unit` that changed at or after `since_secs` is a regular file
+    /// a package installed, unchanged since: a package upgrade, not a new definition. The
+    /// default knows no packages.
+    fn is_distribution_definition(&self, unit: &str, user_manager: bool, since_secs: u64) -> bool {
+        let _ = (unit, user_manager, since_secs);
+        false
+    }
+
     /// The `ExecStart=` line of the transient unit `unit`, as the manager wrote it, or `None`
     /// when there is no transient file (the unit is gone, or never was one). The default knows
     /// no transient units.
@@ -93,7 +105,7 @@ impl UnitPersistenceTracker {
     /// A tracker that reads unit definitions from this host's systemd directories.
     #[must_use]
     pub fn new() -> Self {
-        Self::reading(HostUnitDefinitions)
+        Self::reading(HostUnitDefinitions::default())
     }
 }
 
@@ -168,6 +180,11 @@ impl<D: UnitDefinitions> UnitPersistenceTracker<D> {
         {
             Some(changed_secs) => {
                 started_secs.saturating_sub(changed_secs) <= RECENTLY_DEFINED_SECS
+                    && !self.definitions.is_distribution_definition(
+                        unit,
+                        record.from_user_manager,
+                        started_secs.saturating_sub(RECENTLY_DEFINED_SECS),
+                    )
             }
             // No file defines it: a transient unit. Only the system manager's are read, and a
             // unit whose file is gone by now stays a finding.
@@ -192,9 +209,13 @@ fn is_runtime_cgroup_unit(unit: &str) -> bool {
     unit.ends_with(".scope") || unit.ends_with(".slice")
 }
 
-/// The unit files of this host's system manager and of the `systemd --user` managers.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HostUnitDefinitions;
+/// The unit files of this host's system manager and of the `systemd --user` managers, and the
+/// checksums dpkg recorded for the ones its packages installed.
+#[derive(Debug, Default)]
+pub struct HostUnitDefinitions {
+    #[cfg(unix)]
+    package_sums: std::cell::RefCell<Option<crate::dpkg_sums::PackageSums>>,
+}
 
 /// Where the system manager reads unit files from. The generator directories are last: a
 /// unit made there at boot from `/etc/fstab` or an init script has a file, so it is not taken
@@ -257,6 +278,29 @@ impl UnitDefinitions for HostUnitDefinitions {
         )
     }
 
+    /// The unit's files and drop-ins that changed since `since_secs`, each read against dpkg's
+    /// checksums ([`crate::dpkg_sums`]); `false` when none changed, so a recent change this
+    /// cannot see (a removed file) stays a finding.
+    fn is_distribution_definition(&self, unit: &str, user_manager: bool, since_secs: u64) -> bool {
+        let directories = if user_manager {
+            USER_UNIT_DIRECTORIES
+        } else {
+            UNIT_DIRECTORIES
+        };
+        let recent: Vec<std::path::PathBuf> = defining_files(directories, unit)
+            .into_iter()
+            .filter(|file| newest_change_of(file).is_some_and(|changed| changed >= since_secs))
+            .collect();
+        if recent.is_empty() {
+            return false;
+        }
+        let mut cache = self.package_sums.borrow_mut();
+        let sums = cache.get_or_insert_with(|| {
+            crate::dpkg_sums::PackageSums::at(crate::dpkg_sums::DPKG_INFO_DIRECTORY)
+        });
+        recent.iter().all(|file| sums.is_pristine(file))
+    }
+
     fn transient_exec_start(&self, unit: &str) -> Option<String> {
         // A unit name is a file name: refuse anything that would walk out of the directory.
         if unit.is_empty() || unit.contains('/') || unit.starts_with('.') {
@@ -282,16 +326,36 @@ const TRANSIENT_DIRECTORY: &str = "/run/systemd/transient";
 /// The newest change among the files that define `unit` in any of `directories`.
 #[cfg(unix)]
 fn newest_change_in(directories: &[&str], unit: &str) -> Option<u64> {
-    let names = defining_names(unit);
-    directories
+    defining_files(directories, unit)
         .iter()
-        .flat_map(|directory| {
-            names
-                .iter()
-                .map(move |name| std::path::Path::new(directory).join(name))
-        })
-        .filter_map(|unit_file| newest_change_secs(&unit_file))
+        .filter_map(|file| newest_change_of(file))
         .max()
+}
+
+/// Every file that defines `unit` in `directories`: each unit file found, and the files of its
+/// drop-in directory (`<unit file>.d/`).
+#[cfg(unix)]
+fn defining_files(directories: &[&str], unit: &str) -> Vec<std::path::PathBuf> {
+    let names = defining_names(unit);
+    let mut files = Vec::new();
+    for directory in directories {
+        for name in &names {
+            let unit_file = std::path::Path::new(directory).join(name);
+            if std::fs::symlink_metadata(&unit_file).is_ok() {
+                files.push(unit_file.clone());
+            }
+            let mut drop_in_directory = unit_file.into_os_string();
+            drop_in_directory.push(".d");
+            files.extend(
+                std::fs::read_dir(&drop_in_directory)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path()),
+            );
+        }
+    }
+    files
 }
 
 #[cfg(not(unix))]
@@ -302,20 +366,11 @@ impl UnitDefinitions for HostUnitDefinitions {
     }
 }
 
-/// The newest change among `unit_file`, what it links to, and the files of its drop-in
-/// directory (`<unit file>.d/`), or `None` when none of them exists.
+/// The newer inode change of `file` and of what it links to.
 #[cfg(unix)]
-fn newest_change_secs(unit_file: &std::path::Path) -> Option<u64> {
-    let mut drop_in_directory = unit_file.as_os_str().to_owned();
-    drop_in_directory.push(".d");
-    let drop_ins = std::fs::read_dir(&drop_in_directory)
+fn newest_change_of(file: &std::path::Path) -> Option<u64> {
+    [std::fs::symlink_metadata(file), std::fs::metadata(file)]
         .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path());
-    std::iter::once(unit_file.to_path_buf())
-        .chain(drop_ins)
-        .flat_map(|path| [std::fs::symlink_metadata(&path), std::fs::metadata(&path)])
         .flatten()
         .filter_map(|metadata| u64::try_from(std::os::unix::fs::MetadataExt::ctime(&metadata)).ok())
         .max()
@@ -354,6 +409,38 @@ mod tests {
         fn last_changed_secs(&self, _unit: &str) -> Option<u64> {
             Some(self.0)
         }
+    }
+
+    /// Every unit's definition changed at this time, by a package upgrade that left every
+    /// changed file as its package shipped it.
+    struct UpgradedByPackage(u64);
+
+    impl UnitDefinitions for UpgradedByPackage {
+        fn last_changed_secs(&self, _unit: &str) -> Option<u64> {
+            Some(self.0)
+        }
+
+        fn is_distribution_definition(&self, _unit: &str, _user: bool, since_secs: u64) -> bool {
+            self.0 >= since_secs
+        }
+    }
+
+    #[test]
+    fn a_distribution_unit_rewritten_by_a_package_upgrade_is_not_reported() {
+        // Lab, debian12 2026-12-03: after a systemd upgrade the timer of
+        // systemd-tmpfiles-clean.service started it and it was reported as new on the host.
+        let (record, event) = started("systemd-tmpfiles-clean.service");
+        let started_secs = record.realtime_us / 1_000_000;
+        let mut tracker = UnitPersistenceTracker::reading(UpgradedByPackage(started_secs - 3600));
+        assert!(tracker.observe(&record, &event).is_none());
+    }
+
+    #[test]
+    fn a_unit_changed_within_the_day_by_anything_else_is_still_reported() {
+        let (record, event) = started("evil.service");
+        let started_secs = record.realtime_us / 1_000_000;
+        let mut tracker = UnitPersistenceTracker::reading(ChangedAt(started_secs - 3600));
+        assert!(tracker.observe(&record, &event).is_some());
     }
 
     /// A unit file only the user manager's directories hold, as `grub-boot-success.service`
@@ -537,7 +624,7 @@ mod tests {
     #[test]
     fn a_transient_unit_name_cannot_walk_out_of_the_transient_directory() {
         for unit in ["", "../../etc/passwd", "a/b.service", ".hidden.service"] {
-            assert!(HostUnitDefinitions.transient_exec_start(unit).is_none());
+            assert!(HostUnitDefinitions::default().transient_exec_start(unit).is_none());
         }
     }
 
@@ -608,17 +695,18 @@ mod tests {
     #[test]
     fn a_drop_in_written_now_makes_an_old_unit_file_recent() {
         let directory = std::env::temp_dir().join(format!("unit-defs-{}", std::process::id()));
-        let unit_file = directory.join("demo.service");
         let drop_ins = directory.join("demo.service.d");
         std::fs::create_dir_all(&drop_ins).unwrap();
-        assert_eq!(newest_change_secs(&unit_file), None);
+        let directories = [directory.to_str().unwrap()];
+        assert_eq!(newest_change_in(&directories, "demo.service"), None);
 
         std::fs::write(drop_ins.join("override.conf"), "[Service]\n").unwrap();
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let changed_secs = newest_change_secs(&unit_file).expect("the drop-in defines the unit");
+        let changed_secs =
+            newest_change_in(&directories, "demo.service").expect("the drop-in defines the unit");
         assert!(
             now_secs.abs_diff(changed_secs) <= 5,
             "{changed_secs} vs {now_secs}"
