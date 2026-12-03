@@ -21,10 +21,13 @@ const SSH_AUTHORIZED_KEYS: &str = "T1098.004";
 /// mapping is confirmed on that side (#495).
 const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
 
-/// Write-intent opens on known persistence paths, each with its technique. List
-/// deliberately restricted to the threat-model examples, not exhaustive coverage of
-/// Linux persistence mechanisms. Per-platform path sets are follow-up scope (Windows
-/// persistence arrives with registry telemetry, M3).
+/// Write-intent opens on known persistence paths, each with its technique. The first match
+/// wins, so `/etc/profile.d/` keeps its entry ahead of the `/etc/profile` file. dpkg and rpm
+/// write many of these on every upgrade of the package that owns the file (a PAM module, a
+/// vendor unit, `/etc/skel/.bashrc`), so `RuleState` reports a write only when the writer's
+/// lineage holds no package manager (`RuleState::check_persistence_write`). A malicious
+/// package installs through that same path: that is T1546.016, not watched here. Windows
+/// persistence arrives with registry telemetry (M3).
 const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (UNIX_SHELL_CONFIG_MODIFICATION, ".bashrc"),
     // zsh config is the same technique as bash's, and zsh runs on Linux as much as
@@ -55,27 +58,8 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     // at(1) jobs — rare on modern macOS, which is exactly why a write there
     // is signal.
     (MACOS_PATHS_PENDING_REVIEW, "/var/at/tabs/"),
-];
-
-const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
-const PLUGGABLE_AUTHENTICATION_MODULES: &str = "T1556.003";
-const UDEV_RULES: &str = "T1546.017";
-const XDG_AUTOSTART: &str = "T1547.013";
-const RC_SCRIPTS: &str = "T1037.004";
-/// ATT&CK has no sub-technique for System V init scripts; the parent is the honest tag.
-const BOOT_OR_LOGON_INITIALIZATION_SCRIPTS: &str = "T1037";
-const SUDO: &str = "T1548.003";
-
-/// Persistence locations that packages also ship files into, each with its technique
-/// (lab, 2026-12-03: none of them raised anything before). dpkg and rpm write a PAM module,
-/// a vendor unit, an init script or `/etc/profile` on every upgrade of the package that owns
-/// it, so a write here is reported only when the writer is not a package manager
-/// (`RuleState::check_package_shipped_persistence_write`). A malicious package installs
-/// through that same path: that is T1546.016, not watched here.
-///
-/// Looked up after [`PERSISTENCE_PATH_PATTERNS`], so `/etc/profile.d/` keeps its entry
-/// there and `/etc/profile` here only matches the file itself.
-const PACKAGE_SHIPPED_PATH_PATTERNS: &[(&str, &str)] = &[
+    // The locations added on 2026-12-03 (lab: none raised anything before), packages ship
+    // most of them too.
     // Read by the dynamic linker of every process; `/etc/ld.so.conf` also covers
     // `/etc/ld.so.conf.d/`, the search path an implanted library hides in.
     (DYNAMIC_LINKER_HIJACKING, "/etc/ld.so.preload"),
@@ -118,13 +102,21 @@ const PACKAGE_SHIPPED_PATH_PATTERNS: &[(&str, &str)] = &[
     (SUDO, "/etc/sudoers"),
 ];
 
+const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
+const PLUGGABLE_AUTHENTICATION_MODULES: &str = "T1556.003";
+const UDEV_RULES: &str = "T1546.017";
+const XDG_AUTOSTART: &str = "T1547.013";
+const RC_SCRIPTS: &str = "T1037.004";
+/// ATT&CK has no sub-technique for System V init scripts; the parent is the honest tag.
+const BOOT_OR_LOGON_INITIALIZATION_SCRIPTS: &str = "T1037";
+const SUDO: &str = "T1548.003";
+
 /// Debian keeps at(1)'s queue and its jobs' output under the cron spool. atd writes there
 /// on every job it runs, and an at job is not a cron job (T1053.002 is not covered yet).
 const NOT_CRON_SPOOL: &[&str] = &["/var/spool/cron/atjobs/", "/var/spool/cron/atspool/"];
 
-/// The first persistence location of [`PERSISTENCE_PATH_PATTERNS`] `path` holds, with its
-/// technique.
-fn first_list_location(path: &str) -> Option<(&'static str, &'static str)> {
+/// The first persistence location `path` holds, with its technique.
+fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
     if NOT_CRON_SPOOL.iter().any(|at| path.contains(at)) {
         return None;
     }
@@ -132,23 +124,6 @@ fn first_list_location(path: &str) -> Option<(&'static str, &'static str)> {
         .iter()
         .find(|(_, pattern)| path.contains(*pattern))
         .copied()
-}
-
-/// The package-shipped persistence location `path` holds, with its technique, unless the
-/// path is already one of [`PERSISTENCE_PATH_PATTERNS`].
-fn package_shipped_location(path: &str) -> Option<(&'static str, &'static str)> {
-    if first_list_location(path).is_some() {
-        return None;
-    }
-    PACKAGE_SHIPPED_PATH_PATTERNS
-        .iter()
-        .find(|(_, pattern)| path.contains(*pattern))
-        .copied()
-}
-
-/// The persistence location `path` holds, from either list, with its technique.
-fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
-    first_list_location(path).or_else(|| package_shipped_location(path))
 }
 
 /// The alert for a write-intent open of a persistence location.
@@ -169,22 +144,16 @@ fn persistence_write_alert(
     })
 }
 
-/// A write-intent open of a location in [`PACKAGE_SHIPPED_PATH_PATTERNS`], before the
-/// package-manager lineage gate that `RuleState` applies: without that gate, every package
-/// upgrade raises it.
-#[must_use]
-pub(crate) fn check_package_shipped_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
-    persistence_write_alert(event, package_shipped_location(&event.path)?)
-}
-
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
 /// relative one absolute from `/proc` (wire v30). A process that has already exited when the event
 /// is normalized leaves the raw relative path, so the substring filter still tolerates it as long
 /// as the meaningful path fragment (e.g. `.bashrc`) is present verbatim: a directory-only
 /// pattern such as `/etc/cron.d/` is then missed.
+///
+/// The match before the package-manager lineage gate, which `RuleState` applies.
 #[must_use]
 pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
-    persistence_write_alert(event, first_list_location(&event.path)?)
+    persistence_write_alert(event, persistence_location(&event.path)?)
 }
 
 /// A file renamed into a persistence location: `mv` of a file staged on the same

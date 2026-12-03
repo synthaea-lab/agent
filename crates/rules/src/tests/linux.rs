@@ -715,12 +715,14 @@ fn write_to_systemd_unit_matches_persistence() {
     assert!(check_persistence_write(&event).is_some());
 }
 
-// ── persistence locations packages also ship into (lab, 2026-12-03) ──────────
+// ── persistence locations added 2026-12-03, and the package-manager gate ─────
 //
 // persistence-paths.sh wrote in each of these on Debian 12 and nothing was raised: the
-// first list stopped at .bashrc/.zshrc, /etc/profile.d/, cron, /etc/systemd/system/ and
-// authorized_keys. dpkg and rpm write the same places on every upgrade, so a write is
-// reported only when the writer's recorded lineage holds no package manager.
+// list stopped at .bashrc/.zshrc, /etc/profile.d/, cron, /etc/systemd/system/ and
+// authorized_keys. dpkg and rpm write many of them on every upgrade (and dpkg raised
+// T1546.004 x7 on /etc/skel/.bashrc.dpkg-new and its siblings during a bash/base-files
+// reinstall), so a write is reported only when the writer's recorded lineage holds no
+// package manager.
 
 /// A write-intent open by `pid`, the way the eBPF sensor reports it.
 fn write_by(pid: u32, path: &str) -> FileOpenEvent {
@@ -734,7 +736,7 @@ fn raised(alerts: &[crate::Alert], technique: &str) -> bool {
 }
 
 #[test]
-fn every_package_shipped_persistence_location_alerts_with_its_own_technique() {
+fn every_added_persistence_location_alerts_with_its_own_technique() {
     for (path, technique) in [
         ("/etc/ld.so.preload", "T1574.006"),
         ("/etc/ld.so.conf", "T1574.006"),
@@ -781,16 +783,15 @@ fn every_package_shipped_persistence_location_alerts_with_its_own_technique() {
 }
 
 #[test]
-fn the_first_list_keeps_its_entry_and_is_not_reported_twice() {
-    // /etc/profile.d/ is the first list's; the package-shipped /etc/profile must not match
-    // it a second time.
+fn a_profile_d_script_is_reported_once() {
+    // /etc/profile.d/ and the /etc/profile file are two entries: the first match wins.
     let alerts = all_file_open_alerts(&write_by(4242, "/etc/profile.d/evil.sh"));
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0].technique, "T1546.004");
 }
 
 #[test]
-fn a_read_of_a_package_shipped_persistence_location_does_not_alert() {
+fn a_read_of_an_added_persistence_location_does_not_alert() {
     // Every login reads /etc/pam.d/ and /etc/profile; every process maps ld.so.preload.
     for path in [
         "/etc/pam.d/sshd",
@@ -855,6 +856,57 @@ fn a_maintainer_script_writing_an_init_script_under_dpkg_is_silent() {
 }
 
 #[test]
+fn dpkg_unpacking_the_skeleton_bashrc_is_silent() {
+    // The lab false positive (debian12, 2026-12-03): `apt-get install --reinstall bash
+    // base-files` raised T1546.004 x7, every one dpkg writing a `.dpkg-new`.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --unpack bash.deb",
+    ));
+    for path in [
+        "/etc/skel/.bashrc.dpkg-new",
+        "/etc/bash.bashrc.dpkg-new",
+        "/usr/share/base-files/dot.bashrc.dpkg-new",
+    ] {
+        let alerts = state.on_file_open(&write_by(100, path));
+        assert!(!raised(&alerts, "T1546.004"), "{path}: {alerts:?}");
+    }
+}
+
+#[test]
+fn dpkg_unpacking_a_cron_job_is_silent() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --unpack x.deb",
+    ));
+    let alerts = state.on_file_open(&write_by(100, "/etc/cron.d/x.dpkg-new"));
+    assert!(!raised(&alerts, "T1053.003"), "{alerts:?}");
+}
+
+#[test]
+fn a_shell_appending_to_bashrc_still_alerts_through_the_state() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(400, 1, "bash", "/usr/bin/bash", "bash"));
+    let alerts = state.on_file_open(&write_by(400, "/home/app/.bashrc"));
+    assert!(raised(&alerts, "T1546.004"), "{alerts:?}");
+}
+
+#[test]
+fn the_stateless_dispatcher_leaves_persistence_writes_to_the_state() {
+    // Reported once, by RuleState: the pipeline chains both, so a stateless copy would
+    // double every alert and bypass the gate.
+    assert!(crate::evaluate_file_open(&write_by(4242, "/etc/cron.d/x")).is_empty());
+}
+
+#[test]
 fn rpm_writing_a_vendor_unit_is_silent() {
     let mut state = RuleState::new();
     state.on_exec(&exec_with_image(
@@ -890,7 +942,7 @@ fn a_shell_writing_a_pam_module_alerts() {
 }
 
 #[test]
-fn a_file_renamed_into_a_package_shipped_location_alerts() {
+fn a_file_renamed_into_an_added_persistence_location_alerts() {
     let alert =
         check_persistence_rename(&rename_event("/tmp/stage", "/etc/udev/rules.d/99-x.rules"))
             .expect("mv into /etc/udev/rules.d/ installs a rule");

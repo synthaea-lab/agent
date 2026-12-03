@@ -1298,9 +1298,8 @@ impl RuleState {
     /// To be called for every `FileOpenEvent` in the stream. Reports T1053.005
     /// scheduled-task creation (deduplicated, see
     /// [`TaskRegistrations::check`]) and T1055.009, a write open of another process's
-    /// memory (see [`ProcMemState::on_file_open`]), a write to a persistence location packages
-    /// also ship files into, outside a package manager
-    /// ([`Self::check_package_shipped_persistence_write`]), and updates the history of
+    /// memory (see [`ProcMemState::on_file_open`]), a write to a persistence location outside
+    /// a package manager ([`Self::check_persistence_write`]), and updates the history of
     /// downloader writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
         self.unit_stops.advance_clock(event.meta.timestamp_ns);
@@ -1318,20 +1317,20 @@ impl RuleState {
         self.network.record_archive_open(event);
         alerts.extend(self.staging.check(event));
         alerts.extend(self.proc_mem.on_file_open(event));
-        alerts.extend(self.check_package_shipped_persistence_write(event));
+        alerts.extend(self.check_persistence_write(event));
         alerts
     }
 
-    /// A write to a persistence location packages also ship files into (a PAM module, a
-    /// vendor unit, an init script, `/etc/profile`, ...:
-    /// [`check_package_shipped_persistence_write`](crate::stateless::check_package_shipped_persistence_write)),
-    /// suppressed when the writer is a package manager or runs under one: dpkg unpacks
-    /// `<file>.dpkg-new` itself, and a maintainer script (`dpkg → sh → cp`) writes from
-    /// inside its tree. Read by image along the recorded lineage
-    /// ([`Self::lineage_rooted_in_package_manager`]), starting at the writer itself, never by
-    /// `comm`. A writer whose exec the rules never saw has no recorded image and is reported.
-    fn check_package_shipped_persistence_write(&self, event: &FileOpenEvent) -> Option<Alert> {
-        let alert = crate::stateless::check_package_shipped_persistence_write(event)?;
+    /// A write to a persistence location
+    /// ([`check_persistence_write`](crate::stateless::check_persistence_write)), suppressed when
+    /// the writer is a package manager or runs under one: dpkg unpacks `<file>.dpkg-new`
+    /// itself (`/etc/skel/.bashrc`, a PAM module, a vendor unit, on every upgrade), and a
+    /// maintainer script (`dpkg → sh → pam-auth-update`) writes from inside its tree. Read by
+    /// image along the recorded lineage ([`Self::lineage_rooted_in_package_manager`]),
+    /// starting at the writer itself, never by `comm`. A writer whose exec the rules never saw
+    /// has no recorded image and is reported.
+    fn check_persistence_write(&self, event: &FileOpenEvent) -> Option<Alert> {
+        let alert = crate::stateless::check_persistence_write(event)?;
         if self.lineage_rooted_in_package_manager((event.meta.pid, event.meta.process_generation)) {
             return None;
         }

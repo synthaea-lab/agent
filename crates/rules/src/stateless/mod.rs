@@ -37,9 +37,9 @@ pub(crate) use initial_access::check_service_write_outside_datadir;
 pub use persistence::evaluate_kernel_module;
 pub(crate) use persistence::{
     check_account_creation_persistence, check_btm_launch_item_persistence,
-    check_package_shipped_persistence_write, check_persistence_rename, check_persistence_write,
-    check_scheduled_task_persistence, check_scheduled_task_update_persistence,
-    check_service_install_persistence, check_systemd_service_persistence,
+    check_persistence_rename, check_persistence_write, check_scheduled_task_persistence,
+    check_scheduled_task_update_persistence, check_service_install_persistence,
+    check_systemd_service_persistence,
 };
 pub(crate) use privilege_escalation::{
     check_ld_preload_hijack, check_parent_pid_spoof, check_proc_root_escape,
@@ -76,12 +76,13 @@ pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
 /// registration arrives twice (4698 and 106), so `RuleState::on_file_open`
 /// reports it, deduplicated (#422). Neither is T1190
 /// ([`check_service_write_outside_datadir`]): it needs the pid's process name,
-/// which only `RuleState` can resolve (#498 review).
+/// which only `RuleState` can resolve (#498 review). Nor is a write to a persistence path
+/// ([`check_persistence_write`]): it is gated on the writer's package-manager lineage, which
+/// only `RuleState` records.
 #[must_use]
 pub fn evaluate_file_open(event: &FileOpenEvent) -> Vec<Alert> {
-    check_persistence_write(event)
+    check_proc_root_escape(event)
         .into_iter()
-        .chain(check_proc_root_escape(event))
         .chain(check_scheduled_task_update_persistence(event))
         .chain(check_service_install_persistence(event))
         .chain(check_account_creation_persistence(event))
