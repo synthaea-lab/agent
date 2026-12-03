@@ -605,10 +605,31 @@ fn every_place_cron_reads_a_job_from_is_t1053_003() {
     }
 }
 
+// ── at(1) jobs (T1053.002, lab 2026-12-03: Debian 12, at 3.2.5) ──────────────
+
 #[test]
-fn atds_own_queue_and_output_under_the_debian_cron_spool_are_not_cron() {
+fn a_job_file_written_in_the_at_queue_is_t1053_002() {
+    // What `at` opens, as root or as a user: O_WRONLY|O_CREAT|O_EXCL on `atjobs/a<job><time>`.
+    let alert = check_persistence_write(&file_open_event(
+        "/var/spool/cron/atjobs/a0000101c8d367",
+        O_WRONLY | O_CREAT,
+    ))
+    .expect("an at job was scheduled");
+    assert_eq!(alert.technique, "T1053.002");
+    assert!(
+        alert.message.contains("a0000101c8d367"),
+        "{}",
+        alert.message
+    );
+}
+
+#[test]
+fn the_at_queues_own_files_and_the_jobs_output_are_not_a_schedule() {
+    // `.SEQ` is the counter every `at` rewrites; atspool is where atd writes a job's output.
     for path in [
-        "/var/spool/cron/atjobs/a0000101a2b3c4",
+        "/var/spool/cron/atjobs/.SEQ",
+        "/var/spool/cron/atjobs/.lockfile",
+        "/var/spool/cron/atspool/a0000101c8d367",
         "/var/spool/cron/atspool/=0000101a2b3c4",
     ] {
         assert!(
@@ -616,6 +637,39 @@ fn atds_own_queue_and_output_under_the_debian_cron_spool_are_not_cron() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn atd_reading_the_job_it_runs_does_not_alert() {
+    // atd opens the job file read-only when its time comes.
+    assert!(
+        check_persistence_write(&file_open_event(
+            "/var/spool/cron/atjobs/a0000101c8d367",
+            O_RDONLY
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn the_at_queue_is_not_taken_for_a_cron_job() {
+    // The cron entry `/var/spool/cron/` also holds the at spool: the at check comes first.
+    let alert = check_persistence_write(&file_open_event(
+        "/var/spool/cron/atjobs/a0000201c8d367",
+        O_WRONLY | O_CREAT,
+    ))
+    .expect("an at job");
+    assert_ne!(alert.technique, "T1053.003");
+}
+
+#[test]
+fn a_file_renamed_into_the_at_queue_is_t1053_002() {
+    let alert = check_persistence_rename(&rename_event(
+        "/tmp/staged",
+        "/var/spool/cron/atjobs/a0000301c8d3a2",
+    ))
+    .expect("mv into the queue schedules a job");
+    assert_eq!(alert.technique, "T1053.002");
 }
 
 fn rename_event(old_path: &str, new_path: &str) -> schema::FileRenameEvent {
