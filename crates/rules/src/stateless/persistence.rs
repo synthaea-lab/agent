@@ -111,14 +111,37 @@ const RC_SCRIPTS: &str = "T1037.004";
 const BOOT_OR_LOGON_INITIALIZATION_SCRIPTS: &str = "T1037";
 const SUDO: &str = "T1548.003";
 
-/// Debian keeps at(1)'s queue and its jobs' output under the cron spool. atd writes there
-/// on every job it runs, and an at job is not a cron job (T1053.002 is not covered yet).
-const NOT_CRON_SPOOL: &[&str] = &["/var/spool/cron/atjobs/", "/var/spool/cron/atspool/"];
+const AT_JOB: &str = "T1053.002";
+
+/// Debian's at(1) queue, under the cron spool: `at` writes one file per job there, which `atd`
+/// runs at its time. Measured on Debian 12 (at 3.2.5, lab 2026-12-03): `at` creates
+/// `atjobs/a<job><time>` with `O_WRONLY|O_CREAT|O_EXCL`, for root and for any user, and rewrites
+/// the queue's sequence counter `atjobs/.SEQ`; `atd` only reads a job file when it runs it, and
+/// writes the job's output under [`AT_OUTPUT_SPOOL`]. So a write to a job file is a job being
+/// scheduled, by whoever wrote it, and the dot files are the queue's own bookkeeping.
+/// RHEL's `/var/spool/at/` is not measured and not covered.
+const AT_JOB_SPOOL: &str = "/var/spool/cron/atjobs/";
+
+/// Where Debian's `atd` writes the output of the job it runs: not a schedule.
+const AT_OUTPUT_SPOOL: &str = "/var/spool/cron/atspool/";
+
+/// The at(1) job `path` schedules, if it is a job file of the queue.
+fn at_job_location(path: &str) -> Option<Option<(&'static str, &'static str)>> {
+    if path.contains(AT_OUTPUT_SPOOL) {
+        return Some(None);
+    }
+    let (_, name) = path.split_once(AT_JOB_SPOOL)?;
+    Some(
+        (!name.is_empty() && !name.starts_with('.') && !name.contains('/'))
+            .then_some((AT_JOB, AT_JOB_SPOOL)),
+    )
+}
 
 /// The first persistence location `path` holds, with its technique.
 fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
-    if NOT_CRON_SPOOL.iter().any(|at| path.contains(at)) {
-        return None;
+    // Before the list: the at spool is under the cron spool, which the cron entry matches.
+    if let Some(at_job) = at_job_location(path) {
+        return at_job;
     }
     PERSISTENCE_PATH_PATTERNS
         .iter()
