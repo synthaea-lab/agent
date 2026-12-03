@@ -96,14 +96,15 @@ POLICY-DENIAL-DRIFT (`known_listeners`, `known_policy_denials`, `policy_denial_b
 [`DriftState`](../../crates/rules/src/drift_state.rs), and the file-open readers in their rule's
 module: STAGING-DIR's reads and creates in
 [`StagingState`](../../crates/rules/src/staging.rs), CREDENTIAL-READ's alert windows in
-[`CredentialReads`](../../crates/rules/src/credfiles.rs), and the T1053.005 registration dedup
+[`CredentialReads`](../../crates/rules/src/credfiles.rs), INPUT-DEVICE-READ's in
+[`InputDeviceReads`](../../crates/rules/src/input_capture.rs), and the T1053.005 registration dedup
 in [`TaskRegistrations`](../../crates/rules/src/task_registration.rs). The main families:
 
 | Family | Fields (examples) | Key | Feeds |
 | --- | --- | --- | --- |
 | Process facts | `pid_comm`, `pid_image_path`, `exec_history`, `exec_lineage` | pid ([`PidFact`](../../crates/rules/src/state.rs) carries the generation) | parent-name checks (T1059), rename exclusions, SETUID-ROOT-REQUEST |
 | Download provenance | `recent_writes`, `recent_quarantines`, `recent_bits_downloads`, `recent_motw_removals` | case-folded path | T1105, T1204.002, T1197, T1553.005 |
-| Sliding counters | `self_spawn`, `beacon`, `auth_failures`, `ransomware_rename`, `credential_reads`, `lsass_access` | rule-specific | threshold-in-window rules |
+| Sliding counters | `self_spawn`, `beacon`, `auth_failures`, `ransomware_rename`, `credential_reads`, `input_device_reads`, `lsass_access` | rule-specific | threshold-in-window rules |
 | Distinct sets | `scan_vertical`, `scan_spread`, `ssh_fanout`, `security_discovery`, `service_stop` | pid or lineage | N distinct things in a window |
 | Exfiltration chain | `archive_writers`, `staged_archives`, `archive_readers`, `egress_flow_last`, `egress_volume`, `dns_class`, `staging` | pid / path / (comm, addr) | ARCHIVE-EXFIL, EGRESS-VOLUME, EGRESS-DOMAIN, STAGING-DIR |
 | First-seen shapes | `known_listeners`, `known_policy_denials`, `logon_baseline` | shape tuple | LISTENER-DRIFT, POLICY-DENIAL-DRIFT, FIRST-SEEN-LOGON |
@@ -204,6 +205,21 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   means a request served by a worker that has just alerted raises nothing new. Telling
   `systemd-logind` apart from another client needs the sensor to identify the peer of the
   userdb socket, which it does not do today.
+
+### Linux keylogging: who may open an input device
+
+- **INPUT-DEVICE-READ (T1056.001).** A read open of `/dev/input/event<N>` alerts unless the
+  reader is in the input stack (`INPUT_STACK` in
+  [`input_capture.rs`](../../crates/rules/src/input_capture.rs)): `systemd-logind` and
+  `elogind`, which open the node and hand it to a compositor, the X server, udev, and the
+  daemons that act on keys (`acpid`, `thd`, `gpm`, `brltty`). Keyed like `AUTH_STACK`: the
+  image basename at a trusted system path, the `comm` only when no image is known.
+- **A choice, not a measurement.** The lab machines are headless, so no desktop capture of
+  the openers exists. A desktop daemon missing from the list alerts once per process per five
+  minutes. An administrator's `evtest` or `libinput debug-events` alerts too, which is why the
+  alert is Medium.
+- **Not seen.** An open through a `/dev/input/by-id/` or `by-path/` link: the sensor reports
+  the path as spelled, and its filter passes only the `event<N>` form.
 
 ### Incarnation-aware facts
 

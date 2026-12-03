@@ -340,15 +340,26 @@ fn basename(path: &str) -> &str {
 /// applies on it (`policy::name_exclusion_applies`: a sensor limitation is not evidence of
 /// masquerade).
 pub(crate) fn is_auth_stack(comm: &str, image: Option<&str>) -> bool {
+    let is_sd_pam = match image {
+        Some(path) if !path.is_empty() => {
+            policy::name_exclusion_applies(Some(path))
+                && basename(path) == SD_PAM_IMAGE
+                && comm == SD_PAM_COMM
+        }
+        _ => comm == SD_PAM_COMM,
+    };
+    is_sd_pam || is_listed_program(AUTH_STACK, comm, image)
+}
+
+/// Whether the process is one of `programs`: by the basename of its exec-time image at a
+/// trusted system path when the sensor gave one, by its `comm` only when it gave none. See
+/// [`is_auth_stack`] for why a known image outranks the name.
+pub(crate) fn is_listed_program(programs: &[&str], comm: &str, image: Option<&str>) -> bool {
     match image {
         Some(path) if !path.is_empty() => {
-            if !policy::name_exclusion_applies(Some(path)) {
-                return false;
-            }
-            let name = basename(path);
-            AUTH_STACK.contains(&name) || (name == SD_PAM_IMAGE && comm == SD_PAM_COMM)
+            policy::name_exclusion_applies(Some(path)) && programs.contains(&basename(path))
         }
-        _ => AUTH_STACK.iter().any(|name| comm_is(comm, name)) || comm == SD_PAM_COMM,
+        _ => programs.iter().any(|name| comm_is(comm, name)),
     }
 }
 
@@ -508,7 +519,7 @@ impl CredentialReads {
 /// The image the pid was exec'd from, else its parent's: a child that forked and never
 /// exec'd (an older `sshd`'s privilege-separated child) is the same binary as its parent,
 /// and is in no exec table of its own.
-fn reader_image<'a>(
+pub(crate) fn reader_image<'a>(
     pid_image_path: &'a BoundedMap<u32, PidFact>,
     meta: &schema::EventMeta,
 ) -> Option<&'a str> {

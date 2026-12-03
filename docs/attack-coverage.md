@@ -170,6 +170,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1048 | 3 | `rules:crates/rules/src/network_state.rs` |
 | T1055.008 | 3 | `rules:crates/rules/src/ptrace_state.rs` |
 | T1055.009 | 3 | `rules:crates/rules/src/proc_mem_state.rs` |
+| T1056.001 | 3 | `rules:crates/rules/src/input_capture.rs` |
 | T1059.005 | 3 | `rules:crates/rules/src/amsi.rs` |
 | T1059.006 | 3 | `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/linux/python_os_system_shell.yml`, `sigma:rules/sigma/linux/python_pty_spawn.yml` |
 | T1059.007 | 3 | `rules:crates/rules/src/amsi.rs` |

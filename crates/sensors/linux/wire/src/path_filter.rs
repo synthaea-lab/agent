@@ -266,6 +266,7 @@ fn may_leave_its_prefix(path: &[u8], writes: u64) -> bool {
     let below_fd = starts_with_8(path, *b"/dev/fd/");
     let below_std = starts_with_8(path, *b"/dev/std");
     let proc_self_alias = is_proc_self_alias(path);
+    let input_event_node = is_input_event_node(path);
     let mut slashes = 0u64;
     let mut previous_is_slash = 0u64;
     // The segment read so far is exactly `.` / exactly `..`.
@@ -290,7 +291,7 @@ fn may_leave_its_prefix(path: &[u8], writes: u64) -> bool {
     // The end of the path closes the last segment too: `/dev/..` is `/`.
     leaves |= segment_is_dot | segment_is_dot_dot;
     let below_alias = continues_below_a_descriptor_alias(below_fd, below_std, slashes, writes);
-    (leaves | truncated | below_alias | proc_self_alias) != 0
+    (leaves | truncated | below_alias | proc_self_alias | input_event_node) != 0
 }
 
 /// `/dev/fd/<n>/...` has this many `/`: one more than the alias itself.
@@ -348,6 +349,21 @@ fn is_proc_self_alias(path: &[u8]) -> u64 {
     let is_root = (prefix_differs | not_root).wrapping_sub(1) >> 63;
     let is_cwd = (prefix_differs | not_cwd).wrapping_sub(1) >> 63;
     is_root | is_cwd
+}
+
+/// 1 when `path` begins `/dev/input/event`, a keyboard's evdev node, else 0, with one bounds
+/// branch and no branch on the bytes. A keylogger opens one (T1056.001), and only the input
+/// stack does otherwise, a handful of opens per boot. A prefix test in the prefix rules instead
+/// took `raw_sys_enter` past the 1M-instruction limit on 6.1 (`E2BIG`).
+fn is_input_event_node(path: &[u8]) -> u64 {
+    let Some(head) = path.get(..16) else {
+        return 0;
+    };
+    let mut differs = 0u64;
+    for (byte, wanted) in head.iter().zip(*b"/dev/input/event") {
+        differs |= u64::from(byte ^ wanted);
+    }
+    differs.wrapping_sub(1) >> 63
 }
 
 /// 1 when `path` starts with the 8 bytes of `prefix`, else 0, with one bounds branch and no
@@ -419,6 +435,23 @@ mod tests {
     fn proc_pid_rootfs_lookalike_is_not_mistaken_for_root() {
         // "/rootfs" is not the "/root" segment — must not false-positive.
         assert!(is_filtered_path(b"/proc/1/rootfs", 0, false));
+    }
+
+    #[test]
+    fn input_event_node_read_is_never_filtered() {
+        assert!(!is_filtered_path(b"/dev/input/event0", 0, false));
+        assert!(!is_filtered_path(b"/dev/input/event17", 0, false));
+    }
+
+    #[test]
+    fn other_dev_input_reads_stay_filtered() {
+        assert!(is_filtered_path(b"/dev/input/mice", 0, false));
+        assert!(is_filtered_path(
+            b"/dev/input/by-id/usb-kbd-event-kbd",
+            0,
+            false
+        ));
+        assert!(is_filtered_path(b"/dev/null", 0, false));
     }
 
     #[test]
