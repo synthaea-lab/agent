@@ -31,6 +31,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
+| T1037 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1037.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1053.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1053.005 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_scheduled_task_system.yml` |
@@ -40,6 +41,8 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1543.002 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1543.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_service_shell_command.yml`, `sigma:rules/sigma/windows/service_created_with_shell_binpath.yml` |
 | T1546.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1546.017 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1547.013 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1547.015 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 
 ## Privilege Escalation
@@ -49,6 +52,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1134.004 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 | T1548 | 3 | `sigma:rules/sigma/linux/lolbin_shell_breakout.yml`, `sigma:rules/sigma/linux/setcap_shell_uid.yml` |
 | T1548.001 | 3 | `rules:crates/rules/src/privesc.rs`, `sigma:rules/sigma/linux/chown_root_setuid.yml` |
+| T1548.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `rules:crates/rules/src/sudo.rs`, `sigma:rules/sigma/linux/sudo_vim_shell_escape.yml` |
 | T1611 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 
 ## Defense Evasion
@@ -75,7 +79,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_rules_deleted.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/linux/kaspersky_stopped.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
 | T1562.004 | 3 | `sigma:rules/sigma/linux/firewall_flush.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/linux/ufw_disabled.yml`, `sigma:rules/sigma/windows/firewall_allprofiles_disabled.yml` |
 | T1562.010 | 3 | `sigma:rules/sigma/windows/powershell_v2_downgrade.yml` |
-| T1574.006 | 3 | `rules:crates/rules/src/stateless/privilege_escalation.rs` |
+| T1574.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `rules:crates/rules/src/stateless/privilege_escalation.rs` |
 | T1620 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/memfd_state.rs` |
 
 ## Credential Access
@@ -94,6 +98,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1552.004 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1555.001 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1555.003 | 3 | `rules:crates/rules/src/credfiles.rs` |
+| T1556.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 
 ## Discovery
 
@@ -178,7 +183,6 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1496 | 3 | `sigma:rules/sigma/linux/crypto_miner_arguments.yml` |
 | T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
-| T1548.003 | 3 | `rules:crates/rules/src/sudo.rs`, `sigma:rules/sigma/linux/sudo_vim_shell_escape.yml` |
 | T1552.003 | 3 | `sigma:rules/sigma/linux/shell_history_read.yml` |
 | T1557 | 3 | `rules:crates/rules/src/ntlm.rs` |
 | T1558 | 3 | `rules:crates/rules/src/stateless/credential_access.rs` |

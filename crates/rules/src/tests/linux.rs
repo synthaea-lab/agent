@@ -715,6 +715,251 @@ fn write_to_systemd_unit_matches_persistence() {
     assert!(check_persistence_write(&event).is_some());
 }
 
+// ── persistence locations added 2026-12-03, and the package-manager gate ─────
+//
+// persistence-paths.sh wrote in each of these on Debian 12 and nothing was raised: the
+// list stopped at .bashrc/.zshrc, /etc/profile.d/, cron, /etc/systemd/system/ and
+// authorized_keys. dpkg and rpm write many of them on every upgrade (and dpkg raised
+// T1546.004 x7 on /etc/skel/.bashrc.dpkg-new and its siblings during a bash/base-files
+// reinstall), so a write is reported only when the writer's recorded lineage holds no
+// package manager.
+
+/// A write-intent open by `pid`, the way the eBPF sensor reports it.
+fn write_by(pid: u32, path: &str) -> FileOpenEvent {
+    let mut event = file_open_event(path, O_WRONLY | O_CREAT);
+    event.meta.pid = pid;
+    event
+}
+
+fn raised(alerts: &[crate::Alert], technique: &str) -> bool {
+    alerts.iter().any(|a| a.technique == technique)
+}
+
+#[test]
+fn every_added_persistence_location_alerts_with_its_own_technique() {
+    for (path, technique) in [
+        ("/etc/ld.so.preload", "T1574.006"),
+        ("/etc/ld.so.conf", "T1574.006"),
+        ("/etc/ld.so.conf.d/evil.conf", "T1574.006"),
+        ("/etc/pam.d/sshd", "T1556.003"),
+        ("/etc/pam.conf", "T1556.003"),
+        ("/lib/x86_64-linux-gnu/security/pam_evil.so", "T1556.003"),
+        ("/usr/lib64/security/pam_evil.so", "T1556.003"),
+        ("/usr/lib/systemd/system/evil.service", "T1543.002"),
+        ("/lib/systemd/system/evil.timer", "T1543.002"),
+        ("/etc/systemd/user/evil.service", "T1543.002"),
+        ("/root/.config/systemd/user/evil.service", "T1543.002"),
+        (
+            "/home/app/.local/share/systemd/user/evil.service",
+            "T1543.002",
+        ),
+        ("/etc/systemd/system-generators/evil", "T1543.002"),
+        ("/usr/lib/systemd/user-generators/evil", "T1543.002"),
+        ("/root/.profile", "T1546.004"),
+        ("/home/app/.bash_profile", "T1546.004"),
+        ("/home/app/.bash_login", "T1546.004"),
+        ("/home/app/.bash_logout", "T1546.004"),
+        ("/etc/profile", "T1546.004"),
+        ("/home/app/.zprofile", "T1546.004"),
+        ("/home/app/.zshenv", "T1546.004"),
+        ("/home/app/.zlogin", "T1546.004"),
+        ("/home/app/.zlogout", "T1546.004"),
+        ("/etc/zsh/zshrc", "T1546.004"),
+        ("/etc/udev/rules.d/99-evil.rules", "T1546.017"),
+        ("/usr/lib/udev/rules.d/99-evil.rules", "T1546.017"),
+        ("/etc/xdg/autostart/evil.desktop", "T1547.013"),
+        ("/home/app/.config/autostart/evil.desktop", "T1547.013"),
+        ("/etc/rc.local", "T1037.004"),
+        ("/etc/rc.d/rc.local", "T1037.004"),
+        ("/etc/init.d/evil", "T1037"),
+        ("/etc/rc.d/init.d/evil", "T1037"),
+        ("/etc/sudoers", "T1548.003"),
+        ("/etc/sudoers.d/evil", "T1548.003"),
+    ] {
+        let alerts = all_file_open_alerts(&write_by(4242, path));
+        assert_eq!(alerts.len(), 1, "{path}: {alerts:?}");
+        assert_eq!(alerts[0].technique, technique, "{path}");
+    }
+}
+
+#[test]
+fn a_profile_d_script_is_reported_once() {
+    // /etc/profile.d/ and the /etc/profile file are two entries: the first match wins.
+    let alerts = all_file_open_alerts(&write_by(4242, "/etc/profile.d/evil.sh"));
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].technique, "T1546.004");
+}
+
+#[test]
+fn a_read_of_an_added_persistence_location_does_not_alert() {
+    // Every login reads /etc/pam.d/ and /etc/profile; every process maps ld.so.preload.
+    for path in [
+        "/etc/pam.d/sshd",
+        "/etc/profile",
+        "/etc/ld.so.preload",
+        "/root/.profile",
+    ] {
+        assert!(
+            all_file_open_alerts(&file_open_event(path, O_RDONLY)).is_empty(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_file_merely_named_like_a_profile_is_not_a_shell_profile() {
+    assert!(all_file_open_alerts(&write_by(4242, "/opt/app/default.profile")).is_empty());
+}
+
+#[test]
+fn dpkg_unpacking_a_pam_configuration_is_silent() {
+    // dpkg writes `<file>.dpkg-new` itself, then renames it in place.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --unpack libpam-runtime.deb",
+    ));
+    let alerts = state.on_file_open(&write_by(100, "/etc/pam.d/common-auth.dpkg-new"));
+    assert!(!raised(&alerts, "T1556.003"), "{alerts:?}");
+}
+
+#[test]
+fn a_maintainer_script_writing_an_init_script_under_dpkg_is_silent() {
+    // dpkg → sh <postinst> → cp: the walk climbs past the shell to dpkg.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --configure x",
+    ));
+    state.on_exec(&exec_with_image(
+        101,
+        100,
+        "sh",
+        "/bin/sh",
+        "/bin/sh /var/lib/dpkg/info/x.postinst configure",
+    ));
+    state.on_exec(&exec_with_image(
+        102,
+        101,
+        "cp",
+        "/usr/bin/cp",
+        "cp /usr/share/x/x.init /etc/init.d/x",
+    ));
+    let alerts = state.on_file_open(&write_by(102, "/etc/init.d/x"));
+    assert!(!raised(&alerts, "T1037"), "{alerts:?}");
+}
+
+#[test]
+fn dpkg_unpacking_the_skeleton_bashrc_is_silent() {
+    // The lab false positive (debian12, 2026-12-03): `apt-get install --reinstall bash
+    // base-files` raised T1546.004 x7, every one dpkg writing a `.dpkg-new`.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --unpack bash.deb",
+    ));
+    for path in [
+        "/etc/skel/.bashrc.dpkg-new",
+        "/etc/bash.bashrc.dpkg-new",
+        "/usr/share/base-files/dot.bashrc.dpkg-new",
+    ] {
+        let alerts = state.on_file_open(&write_by(100, path));
+        assert!(!raised(&alerts, "T1546.004"), "{path}: {alerts:?}");
+    }
+}
+
+#[test]
+fn dpkg_unpacking_a_cron_job_is_silent() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --unpack x.deb",
+    ));
+    let alerts = state.on_file_open(&write_by(100, "/etc/cron.d/x.dpkg-new"));
+    assert!(!raised(&alerts, "T1053.003"), "{alerts:?}");
+}
+
+#[test]
+fn a_shell_appending_to_bashrc_still_alerts_through_the_state() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(400, 1, "bash", "/usr/bin/bash", "bash"));
+    let alerts = state.on_file_open(&write_by(400, "/home/app/.bashrc"));
+    assert!(raised(&alerts, "T1546.004"), "{alerts:?}");
+}
+
+#[test]
+fn the_stateless_dispatcher_leaves_persistence_writes_to_the_state() {
+    // Reported once, by RuleState: the pipeline chains both, so a stateless copy would
+    // double every alert and bypass the gate.
+    assert!(crate::evaluate_file_open(&write_by(4242, "/etc/cron.d/x")).is_empty());
+}
+
+#[test]
+fn rpm_writing_a_vendor_unit_is_silent() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        200,
+        1,
+        "rpm",
+        "/usr/bin/rpm",
+        "rpm -U x.rpm",
+    ));
+    let alerts = state.on_file_open(&write_by(200, "/usr/lib/systemd/system/x.service;6750a1b2"));
+    assert!(!raised(&alerts, "T1543.002"), "{alerts:?}");
+}
+
+#[test]
+fn a_package_manager_name_outside_a_system_directory_does_not_silence_the_write() {
+    // A copy named `dpkg` under /tmp is not a package manager: the PAM write is reported.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(300, 1, "dpkg", "/tmp/dpkg", "/tmp/dpkg"));
+    let alerts = state.on_file_open(&write_by(300, "/etc/pam.d/sshd"));
+    assert!(raised(&alerts, "T1556.003"), "{alerts:?}");
+}
+
+#[test]
+fn a_shell_writing_a_pam_module_alerts() {
+    // The attack shape: a root shell drops a module next to pam_unix.so.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(400, 1, "bash", "/usr/bin/bash", "bash"));
+    let alerts = state.on_file_open(&write_by(
+        400,
+        "/lib/x86_64-linux-gnu/security/pam_synthaea-scenario-1.so",
+    ));
+    assert!(raised(&alerts, "T1556.003"), "{alerts:?}");
+}
+
+#[test]
+fn a_file_renamed_into_an_added_persistence_location_alerts() {
+    let alert =
+        check_persistence_rename(&rename_event("/tmp/stage", "/etc/udev/rules.d/99-x.rules"))
+            .expect("mv into /etc/udev/rules.d/ installs a rule");
+    assert_eq!(alert.technique, "T1546.017");
+}
+
+#[test]
+fn dpkg_renaming_its_dpkg_new_file_in_place_is_not_reported() {
+    assert!(
+        check_persistence_rename(&rename_event(
+            "/etc/pam.d/common-auth.dpkg-new",
+            "/etc/pam.d/common-auth",
+        ))
+        .is_none()
+    );
+}
+
 // ── T1190 mysqld/mariadbd write outside datadir (issue #478) ───────────────
 // Driven through `RuleState`: the rule resolves the process name from the pid
 // (#498 review), so a stateless call with a hand-written `comm` is exactly the
