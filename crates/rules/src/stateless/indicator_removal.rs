@@ -148,7 +148,9 @@ pub fn evaluate_log_cleared(event: &schema::LogClearedEvent) -> Vec<Alert> {
 /// Linux (#1036): the BPF-LSM `inode_setattr` hook does know the process, so `comm` is printed.
 /// The package managers (`rpm`/`dpkg`/`pacman` and their frontends set the archive's stored mtime
 /// on every file they unpack) are skipped by `RuleState::on_file_set_time`, not here: the skip
-/// needs the exec-time image, because `comm` alone is attacker-controlled. So is systemd (pid 1)
+/// needs the exec-time image, because `comm` alone is attacker-controlled. So are their children
+/// (`tar` extracting a control archive, `update-alternatives`, a maintainer script's `cp`), by the
+/// recorded lineage, and the `cp -p` of Debian's initramfs builder ([`is_initramfs_builder`]). So is systemd (pid 1)
 /// stamping a persistent timer under `/var/lib/systemd/timers/` (#353), or recording its units-load
 /// time in `/run/systemd/systemd-units-load` at each `daemon-reload`. Everything else stays
 /// Low for the reason above (`touch -d`, `cp -p`, `tar x`, `rsync -t` are ordinary too). Telling a build tool's
@@ -194,6 +196,34 @@ pub fn evaluate_file_set_time(event: &FileSetTimeEvent) -> Vec<Alert> {
 pub(crate) fn is_package_manager_comm(comm: &str) -> bool {
     PACKAGE_MANAGERS.contains(&comm)
 }
+
+/// Whether `image` is Debian's initramfs builder or one of its hooks, at its trusted system path.
+/// `mkinitramfs` copies every kernel module and helper into its staging directory with `cp -p`,
+/// one `cp` per file: an `update-initramfs -u` (run by hand, or by dpkg's trigger after a kernel,
+/// udev or systemd upgrade) raised T1070.006 ×782 for `/usr/sbin/mkinitramfs` and ×71 for its
+/// hooks on Debian 12 (lab, 2026-12-03). The `cp`'s parent is a forked subshell of the script,
+/// with no exec of its own, so the recorded lineage cannot climb to it: the exec-time parent image
+/// (`ExecEvent::parent_image_path`) is what names it. `/etc/initramfs-tools/hooks/` (a local, root-
+/// written hook) is deliberately not trusted. dracut (RHEL) is not measured and not covered.
+#[must_use]
+pub(crate) fn is_initramfs_builder(image: Option<&str>) -> bool {
+    let Some(path) = image.filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    if path.split('/').any(|component| component == "..")
+        || !policy::name_exclusion_applies(Some(path))
+    {
+        return false;
+    }
+    INITRAMFS_BUILDERS.contains(&path)
+        || INITRAMFS_HOOK_DIRS.iter().any(|dir| path.starts_with(dir))
+}
+
+/// The builder itself, before and after usrmerge.
+const INITRAMFS_BUILDERS: &[&str] = &["/usr/sbin/mkinitramfs", "/sbin/mkinitramfs"];
+
+/// The hooks and scripts initramfs-tools ships.
+const INITRAMFS_HOOK_DIRS: &[&str] = &["/usr/share/initramfs-tools/"];
 
 /// Exact `comm` values (15 bytes at most: `unattended-upgr` is the kernel's own truncation of
 /// `unattended-upgrade`, a script run by an interpreter, so it never passes the image check and

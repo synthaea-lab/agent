@@ -30,7 +30,7 @@ pub(crate) use impair_defenses::{
     check_security_process_signal, check_signal_events_lost,
 };
 pub(crate) use indicator_removal::{
-    check_log_clear_exec, check_log_file_delete, is_package_manager_comm,
+    check_log_clear_exec, check_log_file_delete, is_initramfs_builder, is_package_manager_comm,
 };
 pub use indicator_removal::{evaluate_file_set_time, evaluate_log_cleared};
 pub(crate) use initial_access::check_service_write_outside_datadir;

@@ -41,6 +41,7 @@ mod remote_thread;
 mod securitytool;
 mod servicestop;
 mod session;
+mod settime;
 mod signature_gate;
 mod sliding;
 mod staging;

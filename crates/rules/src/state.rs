@@ -118,6 +118,14 @@ pub struct RuleState {
     /// keeps, recomputed here because a detection engine must not depend on the correlator.
     /// LRU-bounded like `pid_image_path`.
     package_managers: BoundedMap<u32, Option<u64>>,
+    /// pid → generation of the processes of a Debian initramfs build: the builder's own exec,
+    /// each exec whose exec-time parent image is the builder ([`crate::stateless::is_initramfs_builder`]), that parent
+    /// itself (the script, or the forked subshell it runs `cp` from, which never execs), and every
+    /// exec under one of them (`find … -exec cp`). Their `cp -p` copies are not a timestomp. A
+    /// re-exec outside the build clears the pid. LRU-bounded like `pid_image_path`.
+    initramfs_tree: BoundedMap<u32, Option<u64>>,
+    /// Linux T1070.006 requests waiting for their writer's exec: see [`crate::settime`].
+    set_times: crate::settime::SetTimeQueue,
     /// SETUID-ROOT-REQUEST's queued requests, stream clock and exec history: see
     /// [`IdentityRequests`].
     identity: IdentityRequests,
@@ -226,6 +234,8 @@ impl RuleState {
             pid_comm: BoundedMap::new(PID_COMM_CAP),
             pid_image_path: BoundedMap::new(PID_COMM_CAP),
             package_managers: BoundedMap::new(PID_COMM_CAP),
+            initramfs_tree: BoundedMap::new(PID_COMM_CAP),
+            set_times: crate::settime::SetTimeQueue::default(),
             identity: IdentityRequests::new(),
             downloads: DownloadState::new(),
             self_spawn: BoundedMap::new(COUNTER_CAP),
@@ -1038,7 +1048,9 @@ impl RuleState {
         } else {
             self.package_managers.remove(&event.meta.pid);
         }
+        self.record_initramfs_tree(event);
         self.identity.record_exec(event);
+        self.set_times.advance_clock(event.meta.timestamp_ns);
         alerts
     }
 
@@ -1376,8 +1388,107 @@ impl RuleState {
         if alerts.is_empty() || !matches!(event.meta.user, schema::User::Unix { .. }) {
             return alerts;
         }
+        if PidFact::current(
+            &self.pid_image_path,
+            event.meta.pid,
+            event.meta.process_generation,
+        )
+        .is_none()
+        {
+            self.set_times.push(event.clone());
+            return Vec::new();
+        }
+        self.set_times.advance_clock(event.meta.timestamp_ns);
+        self.judge_set_time(event, alerts)
+    }
+
+    /// [`Self::on_file_set_time`], then every queued request judged as if its wait were over:
+    /// what the sink sees once the clock has moved on.
+    #[cfg(test)]
+    pub(crate) fn on_file_set_time_settled(
+        &mut self,
+        event: &schema::FileSetTimeEvent,
+    ) -> Vec<Alert> {
+        let mut alerts = self.on_file_set_time(event);
+        alerts.extend(
+            self.take_due_set_times(u64::MAX)
+                .into_iter()
+                .map(|(_, alert)| alert),
+        );
+        alerts
+    }
+
+    /// The Linux T1070.006 requests whose writer's exec had time to arrive, judged, each with its
+    /// own event (see [`crate::settime`]). `now_ns` is the timestamp of the event the sink just
+    /// handled, whatever its kind: any event moves the clock, so a lone `touch -d` on a quiet host
+    /// is judged as soon as anything else happens.
+    pub fn take_due_set_times(&mut self, now_ns: u64) -> Vec<(schema::FileSetTimeEvent, Alert)> {
+        self.set_times.advance_clock(now_ns);
+        let mut judged = Vec::new();
+        for event in self.set_times.take_due() {
+            let alerts = crate::evaluate_file_set_time(&event);
+            for alert in self.judge_set_time(&event, alerts) {
+                judged.push((event.clone(), alert));
+            }
+        }
+        judged
+    }
+
+    /// A Unix time request's `alerts`, unless the system set the time, deduplicated per process.
+    fn judge_set_time(
+        &mut self,
+        event: &schema::FileSetTimeEvent,
+        alerts: Vec<Alert>,
+    ) -> Vec<Alert> {
+        if self.sets_times_for_the_system(&event.meta) {
+            return Vec::new();
+        }
         self.impact
             .dedup_file_set_time(event, alerts, &self.pid_image_path)
+    }
+
+    /// Records `event` in [`Self::initramfs_tree`] when it belongs to an initramfs build.
+    fn record_initramfs_tree(&mut self, event: &ExecEvent) {
+        let meta = &event.meta;
+        let builder_parent =
+            crate::stateless::is_initramfs_builder(event.parent_image_path.as_deref());
+        if builder_parent {
+            self.initramfs_tree
+                .insert(meta.ppid, meta.parent_process_generation);
+        }
+        // The builder's own exec (its image is the script, `/usr/sbin/mkinitramfs`): dpkg's
+        // trigger runs it before any of its `cp`, whose execs can arrive after their copies.
+        let builder_itself =
+            crate::stateless::is_initramfs_builder(Some(event.image_path.as_str()));
+        if builder_parent
+            || builder_itself
+            || self.in_initramfs_tree(meta.ppid, meta.parent_process_generation)
+        {
+            self.initramfs_tree
+                .insert(meta.pid, meta.process_generation);
+        } else {
+            self.initramfs_tree.remove(&meta.pid);
+        }
+    }
+
+    fn in_initramfs_tree(&self, pid: u32, generation: Option<u64>) -> bool {
+        self.initramfs_tree
+            .peek(&pid)
+            .is_some_and(|&recorded| same_incarnation(recorded, generation))
+    }
+
+    /// Whether the process setting a time is a package manager's child or Debian's initramfs
+    /// builder's `cp`: a dpkg upgrade that rebuilt the initramfs raised T1070.006 ×838 on Debian
+    /// 12 (lab, 2026-12-03), every one from `tar`, `update-alternatives` or `cp` under dpkg, or
+    /// from `mkinitramfs`' `cp -p`. Both facts are read by image, never by `comm`: the recorded
+    /// lineage ([`Self::lineage_rooted_in_package_manager`], from the writer itself), and the
+    /// build's process tree ([`Self::initramfs_tree`]), for the writer or its parent: a `cp`'s
+    /// time request can reach the rules before its own exec (the exec-enrichment race), and its
+    /// parent, the build's subshell, is then already known from an earlier sibling `cp`.
+    fn sets_times_for_the_system(&self, meta: &schema::EventMeta) -> bool {
+        self.lineage_rooted_in_package_manager((meta.pid, meta.process_generation))
+            || self.in_initramfs_tree(meta.pid, meta.process_generation)
+            || self.in_initramfs_tree(meta.ppid, meta.parent_process_generation)
     }
 
     /// The renames and deletions of the process incarnation `(pid, generation)` still

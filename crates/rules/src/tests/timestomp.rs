@@ -103,7 +103,7 @@ fn set_time_after_exec(comm: &str, image: Option<&str>) -> Vec<crate::Alert> {
         exec.image_path = image.to_string();
         state.on_exec(&exec);
     }
-    state.on_file_set_time(&linux_event(comm))
+    state.on_file_set_time_settled(&linux_event(comm))
 }
 
 #[test]
@@ -238,21 +238,26 @@ fn linux_one_alert_per_process_per_window_not_one_per_file() {
         e
     };
     // A 3000-file unpack by one process: a single alert, for the first file.
-    let first = state.on_file_set_time(&at(7, 1_000, "/srv/a/f0"));
+    let first = state.on_file_set_time_settled(&at(7, 1_000, "/srv/a/f0"));
     assert_eq!(first.len(), 1);
     for i in 1..3000u64 {
         assert!(
             state
-                .on_file_set_time(&at(7, 1_000 + i * 1_000_000, &format!("/srv/a/f{i}")))
+                .on_file_set_time_settled(&at(7, 1_000 + i * 1_000_000, &format!("/srv/a/f{i}")))
                 .is_empty()
         );
     }
     // Another process (a stomping script's next `touch`) alerts on its own.
-    assert_eq!(state.on_file_set_time(&at(8, 5_000, "/srv/b")).len(), 1);
+    assert_eq!(
+        state
+            .on_file_set_time_settled(&at(8, 5_000, "/srv/b"))
+            .len(),
+        1
+    );
     // The same process alerts again once the window has passed.
     assert_eq!(
         state
-            .on_file_set_time(&at(7, 1_000 + 61_000_000_000, "/srv/late"))
+            .on_file_set_time_settled(&at(7, 1_000 + 61_000_000_000, "/srv/late"))
             .len(),
         1
     );
@@ -266,9 +271,9 @@ fn a_recycled_pid_is_another_process_for_the_dedup() {
     a.meta.process_generation = Some(1);
     let mut b = linux_event("touch");
     b.meta.process_generation = Some(2);
-    assert_eq!(state.on_file_set_time(&a).len(), 1);
+    assert_eq!(state.on_file_set_time_settled(&a).len(), 1);
     assert_eq!(
-        state.on_file_set_time(&b).len(),
+        state.on_file_set_time_settled(&b).len(),
         1,
         "same pid, other incarnation"
     );
@@ -279,7 +284,7 @@ fn windows_set_time_events_are_not_deduplicated_per_process() {
     use crate::RuleState;
     let mut state = RuleState::new();
     for _ in 0..3 {
-        assert_eq!(state.on_file_set_time(&event()).len(), 1);
+        assert_eq!(state.on_file_set_time_settled(&event()).len(), 1);
     }
 }
 
@@ -292,7 +297,7 @@ fn the_alert_after_a_window_says_how_many_requests_it_folded() {
         e.meta.timestamp_ns = ts;
         e
     };
-    let first = state.on_file_set_time(&at(1_000));
+    let first = state.on_file_set_time_settled(&at(1_000));
     assert_eq!(first.len(), 1);
     assert!(
         !first[0].message.contains("not reported"),
@@ -300,9 +305,9 @@ fn the_alert_after_a_window_says_how_many_requests_it_folded() {
         first[0].message
     );
     for i in 1..=499u64 {
-        assert!(state.on_file_set_time(&at(1_000 + i)).is_empty());
+        assert!(state.on_file_set_time_settled(&at(1_000 + i)).is_empty());
     }
-    let next = state.on_file_set_time(&at(1_000 + 61_000_000_000));
+    let next = state.on_file_set_time_settled(&at(1_000 + 61_000_000_000));
     assert_eq!(next.len(), 1);
     assert!(
         next[0].message.contains("499 more request(s)"),
@@ -317,7 +322,7 @@ fn set_time_by_init(path: &str) -> Vec<crate::Alert> {
     let mut event = linux_event("systemd");
     event.meta.pid = 1;
     event.path = path.into();
-    crate::RuleState::new().on_file_set_time(&event)
+    crate::RuleState::new().on_file_set_time_settled(&event)
 }
 
 #[test]
@@ -348,7 +353,9 @@ fn the_units_load_file_is_skipped_for_pid_1_only() {
     event.meta.pid = 4242;
     event.path = "/run/systemd/systemd-units-load".into();
     assert_eq!(
-        crate::RuleState::new().on_file_set_time(&event).len(),
+        crate::RuleState::new()
+            .on_file_set_time_settled(&event)
+            .len(),
         1,
         "a process that merely calls itself systemd is not init"
     );
@@ -416,5 +423,275 @@ fn pid_1_setting_a_time_anywhere_else_still_alerts() {
 fn a_process_named_systemd_stamping_a_timer_still_alerts() {
     let mut event = linux_event("systemd");
     event.path = "/var/lib/systemd/timers/stamp-logrotate.timer".into();
-    assert_eq!(crate::RuleState::new().on_file_set_time(&event).len(), 1);
+    assert_eq!(
+        crate::RuleState::new()
+            .on_file_set_time_settled(&event)
+            .len(),
+        1
+    );
+}
+
+// ── children of a package manager and Debian's initramfs builder (lab, 2026-12-03) ──
+//
+// A dpkg upgrade that rebuilt the initramfs on Debian 12 raised T1070.006 ×838: `tar` extracting
+// a control archive and `update-alternatives` under dpkg, and one `cp -p` per module copied by
+// `mkinitramfs` and its hooks. The dedup is per process, and each `cp` is its own process.
+
+/// An exec of `image` by `pid` under `ppid`, carrying the sensor's exec-time parent image.
+fn exec_under(pid: u32, ppid: u32, image: &str, parent_image: Option<&str>) -> schema::ExecEvent {
+    let comm = image.rsplit('/').next().unwrap_or(image);
+    let mut exec = super::exec_event_full(pid, ppid, comm, "", u64::from(pid));
+    exec.image_path = image.to_string();
+    exec.parent_image_path = parent_image.map(str::to_string);
+    exec
+}
+
+fn set_time_by(pid: u32, comm: &str) -> FileSetTimeEvent {
+    let mut event = linux_event(comm);
+    event.meta.pid = pid;
+    event
+}
+
+#[test]
+fn tar_under_dpkg_extracting_a_control_archive_does_not_alert() {
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(100, 1, "/usr/bin/dpkg", None));
+    state.on_exec(&exec_under(101, 100, "/usr/bin/tar", Some("/usr/bin/dpkg")));
+    assert!(
+        state
+            .on_file_set_time_settled(&set_time_by(101, "tar"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn update_alternatives_from_a_maintainer_script_does_not_alert() {
+    // dpkg → sh <postinst> → update-alternatives: the walk climbs past the shell.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(100, 1, "/usr/bin/dpkg", None));
+    state.on_exec(&exec_under(101, 100, "/bin/sh", Some("/usr/bin/dpkg")));
+    state.on_exec(&exec_under(
+        102,
+        101,
+        "/usr/bin/update-alternatives",
+        Some("/bin/sh"),
+    ));
+    assert!(
+        state
+            .on_file_set_time_settled(&set_time_by(102, "update-alternat"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn mkinitramfs_copying_modules_with_cp_p_does_not_alert() {
+    // The cp's parent is a forked subshell of the script, whose exec the rules never saw: only
+    // the exec-time parent image names the builder (the lab shape).
+    for parent in [
+        "/usr/sbin/mkinitramfs",
+        "/usr/share/initramfs-tools/hooks/udev",
+        "/usr/share/initramfs-tools/hooks/klibc-utils",
+    ] {
+        let mut state = crate::RuleState::new();
+        state.on_exec(&exec_under(18_500, 18_452, "/usr/bin/cp", Some(parent)));
+        assert!(
+            state
+                .on_file_set_time_settled(&set_time_by(18_500, "cp"))
+                .is_empty(),
+            "{parent}"
+        );
+    }
+}
+
+#[test]
+fn a_cp_under_a_local_or_fake_initramfs_builder_still_alerts() {
+    for parent in [
+        // A hook an administrator (or an intruder with root) drops: not shipped by the package.
+        "/etc/initramfs-tools/hooks/evil",
+        "/tmp/mkinitramfs",
+        "/usr/share/initramfs-tools/../../../tmp/x",
+        "/usr/bin/bash",
+    ] {
+        let mut state = crate::RuleState::new();
+        state.on_exec(&exec_under(500, 499, "/usr/bin/cp", Some(parent)));
+        assert_eq!(
+            state
+                .on_file_set_time_settled(&set_time_by(500, "cp"))
+                .len(),
+            1,
+            "{parent}"
+        );
+    }
+}
+
+#[test]
+fn a_touch_from_an_interactive_shell_still_alerts() {
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(600, 1, "/usr/bin/bash", None));
+    state.on_exec(&exec_under(
+        601,
+        600,
+        "/usr/bin/touch",
+        Some("/usr/bin/bash"),
+    ));
+    assert_eq!(
+        state
+            .on_file_set_time_settled(&set_time_by(601, "touch"))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_reexec_away_from_the_initramfs_builder_loses_the_skip() {
+    // The pid is recorded at exec: a later exec of the same pid under another parent is
+    // another incarnation and alerts.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        700,
+        699,
+        "/usr/bin/cp",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    state.on_exec(&exec_under(700, 1, "/usr/bin/touch", Some("/usr/bin/bash")));
+    assert_eq!(
+        state
+            .on_file_set_time_settled(&set_time_by(700, "touch"))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_cp_whose_time_request_beats_its_exec_is_known_by_its_parent() {
+    // The exec-enrichment race (lab, 2026-12-03): the second `cp` of a build subshell sends its
+    // time request before its exec reaches the rules; the subshell is known from the first `cp`.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        18_500,
+        18_452,
+        "/usr/bin/cp",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    let mut early = set_time_by(18_501, "cp");
+    early.meta.ppid = 18_452;
+    assert!(state.on_file_set_time_settled(&early).is_empty());
+}
+
+#[test]
+fn a_cp_run_by_find_inside_the_build_does_not_alert() {
+    // `find … -exec cp -p` in a hook: the cp's parent is find, whose parent is the builder.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        800,
+        799,
+        "/usr/bin/find",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    state.on_exec(&exec_under(801, 800, "/usr/bin/cp", Some("/usr/bin/find")));
+    assert!(
+        state
+            .on_file_set_time_settled(&set_time_by(801, "cp"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unrelated_process_whose_parent_is_unknown_still_alerts() {
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        18_500,
+        18_452,
+        "/usr/bin/cp",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    let mut other = set_time_by(900, "touch");
+    other.meta.ppid = 899;
+    assert_eq!(state.on_file_set_time_settled(&other).len(), 1);
+}
+
+#[test]
+fn a_cp_of_the_builder_process_is_known_before_its_own_exec() {
+    // dpkg's trigger (lab, 2026-12-03): update-initramfs execs mkinitramfs, whose cp children
+    // send their time requests long before their execs reach the rules.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        37_564,
+        37_555,
+        "/usr/sbin/mkinitramfs",
+        Some("/usr/sbin/update-initramfs"),
+    ));
+    let mut early = set_time_by(37_594, "cp");
+    early.meta.ppid = 37_564;
+    assert!(state.on_file_set_time_settled(&early).is_empty());
+}
+
+// ── the queue of requests waiting for their writer's exec ──
+
+fn at_ns(mut event: FileSetTimeEvent, timestamp_ns: u64) -> FileSetTimeEvent {
+    event.meta.timestamp_ns = timestamp_ns;
+    event
+}
+
+#[test]
+fn a_request_before_its_exec_waits_and_is_judged_with_the_exec() {
+    // The lab shape: the first cp of a build subshell, whose parent nothing names yet. Its exec,
+    // carrying the builder as parent image, arrives after the request.
+    let mut state = crate::RuleState::new();
+    let request = at_ns(set_time_by(18_501, "cp"), 1_000);
+    assert!(state.on_file_set_time(&request).is_empty());
+    let mut exec = exec_under(18_501, 18_452, "/usr/bin/cp", Some("/usr/sbin/mkinitramfs"));
+    exec.meta.timestamp_ns = 900;
+    state.on_exec(&exec);
+    assert!(
+        state
+            .take_due_set_times(1_000 + crate::settime::SET_TIME_DEFER_NS)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_request_whose_exec_never_comes_alerts_once_the_wait_is_over() {
+    let mut state = crate::RuleState::new();
+    let request = at_ns(set_time_by(4_242, "touch"), 1_000);
+    assert!(state.on_file_set_time(&request).is_empty());
+    assert!(
+        state
+            .take_due_set_times(999 + crate::settime::SET_TIME_DEFER_NS)
+            .is_empty(),
+        "not due yet"
+    );
+    // Any event moves the clock, not only an exec: here, the timestamp the sink passes.
+    let due = state.take_due_set_times(1_000 + crate::settime::SET_TIME_DEFER_NS);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0.meta.pid, 4_242, "attributed to its own event");
+    assert_eq!(due[0].1.technique, "T1070.006");
+}
+
+#[test]
+fn a_request_from_a_known_process_is_judged_at_once() {
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        601,
+        600,
+        "/usr/bin/touch",
+        Some("/usr/bin/bash"),
+    ));
+    assert_eq!(state.on_file_set_time(&set_time_by(601, "touch")).len(), 1);
+}
+
+#[test]
+fn a_full_queue_judges_its_oldest_request_instead_of_dropping_it() {
+    let mut state = crate::RuleState::new();
+    for i in 0..=crate::settime::SET_TIME_PENDING_CAP {
+        let pid = 100_000 + u32::try_from(i).expect("cap fits a pid");
+        assert!(
+            state
+                .on_file_set_time(&at_ns(set_time_by(pid, "touch"), 1_000))
+                .is_empty()
+        );
+    }
+    let due = state.take_due_set_times(0);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0.meta.pid, 100_000);
 }
