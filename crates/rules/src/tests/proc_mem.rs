@@ -1,5 +1,5 @@
-//! T1055.009: a write-intent open of another process's `/proc/<pid>/mem`
-//! (`RuleState::on_file_open`, `ProcMemState`).
+//! T1055.009 and T1003.007: a write-intent or read-only open of another process's
+//! `/proc/<pid>/mem` (`RuleState::on_file_open`, `ProcMemState`).
 
 use schema::detection::Severity;
 
@@ -56,9 +56,33 @@ fn a_threads_mem_file_and_a_non_normalized_spelling_alert() {
 }
 
 #[test]
-fn a_read_only_open_is_silent() {
+fn a_read_only_open_of_a_siblings_mem_file_alerts_credential_scraping_medium() {
     let mut state = state_with_target_parent(SHELL);
+    let alerts = open_by_writer(&mut state, "/proc/41026/mem", O_RDONLY);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].technique, "T1003.007");
+    assert_eq!(alerts[0].severity, Severity::Medium);
+    assert_eq!(
+        alerts[0].message,
+        "pid=41029 comm=python3: opened the memory of pid=41026 for reading (/proc/41026/mem)"
+    );
+}
+
+#[test]
+fn a_debugger_reading_the_program_it_runs_is_silent() {
+    let mut state = state_with_target_parent(WRITER);
     assert!(open_by_writer(&mut state, "/proc/41026/mem", O_RDONLY).is_empty());
+}
+
+#[test]
+fn a_read_of_the_readers_own_memory_is_silent() {
+    let mut state = RuleState::new();
+    for path in ["/proc/self/mem", "/proc/41029/mem"] {
+        assert!(
+            open_by_writer(&mut state, path, O_RDONLY).is_empty(),
+            "{path}"
+        );
+    }
 }
 
 #[test]

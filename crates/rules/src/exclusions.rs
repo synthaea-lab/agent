@@ -660,6 +660,9 @@ pub(crate) const POLICY_DENIAL_SUBJECT_CAP: usize = 2048;
 /// `/home` opens the same credential files again and again, and the first open is the finding.
 /// Sliding (timestamp-based), never a reset bucket. Uncalibrated (first cut, 2026-10-21).
 pub(crate) const CREDENTIAL_READ_ALERT_WINDOW_NS: u64 = 300_000_000_000; // 5 min
+/// INPUT-DEVICE-READ (T1056.001): one alert per process per window. A keylogger opens every
+/// keyboard it finds, and a restarted one opens them again.
+pub(crate) const INPUT_DEVICE_READ_ALERT_WINDOW_NS: u64 = 300_000_000_000; // 5 min
 
 /// STAGING-DIR (T1074.001, #380): distinct user-data files one pid must open for reading
 /// inside [`STAGING_WINDOW_NS`] ...

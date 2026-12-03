@@ -26,6 +26,7 @@ use crate::{
         SUSPECT_PARENTS_WIN,
     },
     impact_state::ImpactState,
+    input_capture::InputDeviceReads,
     lsass::{self, LSASS_ACCESS_ALERT_WINDOW_NS, LSASS_THREAD_ALERT_WINDOW_NS},
     memfd_state::MemfdState,
     network_state::NetworkState,
@@ -175,6 +176,9 @@ pub struct RuleState {
     auth: AuthState,
     /// CREDENTIAL-READ (T1003.008, T1552, T1555, #377): see [`CredentialReads`].
     credential_reads: CredentialReads,
+    /// T1056.001, a read of a keyboard's evdev node outside the input stack: see
+    /// [`InputDeviceReads`].
+    input_device_reads: InputDeviceReads,
     /// (caller pid, process generation, granted) → the last alert, for LSASS-ACCESS
     /// (T1003.001, <https://github.com/synthaea-lab/agent/issues/45>): one alert per outcome per window, whatever masks the caller tries;
     /// the generation keeps a new process on a recycled pid from inheriting the window.
@@ -206,7 +210,8 @@ pub struct RuleState {
     memfd: MemfdState,
     /// T1055.008, writes into a process after attaching to it: see [`PtraceState`].
     ptrace: PtraceState,
-    /// T1055.009, writes into a process through its `/proc/<pid>/mem`: see [`ProcMemState`].
+    /// T1055.009 and T1003.007, writes into and reads of a process through its `/proc/<pid>/mem`:
+    /// see [`ProcMemState`].
     proc_mem: ProcMemState,
 }
 /// The deepest package-manager ancestry the base64-decode suppression walks
@@ -255,6 +260,7 @@ impl RuleState {
             drift: DriftState::new(),
             auth: AuthState::new(),
             credential_reads: CredentialReads::new(),
+            input_device_reads: InputDeviceReads::new(),
             lsass_access: BoundedMap::new(COUNTER_CAP),
             lsass_threads: BoundedMap::new(COUNTER_CAP),
             remote_threads: BoundedMap::new(COUNTER_CAP),
@@ -1309,8 +1315,8 @@ impl RuleState {
 
     /// To be called for every `FileOpenEvent` in the stream. Reports T1053.005
     /// scheduled-task creation (deduplicated, see
-    /// [`TaskRegistrations::check`]) and T1055.009, a write open of another process's
-    /// memory (see [`ProcMemState::on_file_open`]), a write to a persistence location outside
+    /// [`TaskRegistrations::check`]) and T1055.009 or T1003.007, a write or read open of
+    /// another process's memory (see [`ProcMemState::on_file_open`]), a write to a persistence location outside
     /// a package manager ([`Self::check_persistence_write`]), and updates the history of
     /// downloader writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
@@ -1324,6 +1330,7 @@ impl RuleState {
             self.credential_reads
                 .check(event, &self.pid_comm, &self.pid_image_path),
         );
+        alerts.extend(self.input_device_reads.check(event, &self.pid_image_path));
         alerts.extend(self.impact.record_create(event, &self.pid_image_path));
         self.downloads.record_downloader_write(event);
         self.network.record_archive_open(event);

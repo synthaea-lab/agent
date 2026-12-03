@@ -21,6 +21,7 @@ mod exclusions;
 mod failure_join;
 mod impact_state;
 mod impactctx;
+mod input_capture;
 mod inventory;
 mod ld_trust;
 mod ldap;
