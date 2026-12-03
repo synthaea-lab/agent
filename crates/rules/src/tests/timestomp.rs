@@ -359,3 +359,118 @@ fn a_process_named_systemd_stamping_a_timer_still_alerts() {
     event.path = "/var/lib/systemd/timers/stamp-logrotate.timer".into();
     assert_eq!(crate::RuleState::new().on_file_set_time(&event).len(), 1);
 }
+
+// ── children of a package manager and Debian's initramfs builder (lab, 2026-12-03) ──
+//
+// A dpkg upgrade that rebuilt the initramfs on Debian 12 raised T1070.006 ×838: `tar` extracting
+// a control archive and `update-alternatives` under dpkg, and one `cp -p` per module copied by
+// `mkinitramfs` and its hooks. The dedup is per process, and each `cp` is its own process.
+
+/// An exec of `image` by `pid` under `ppid`, carrying the sensor's exec-time parent image.
+fn exec_under(pid: u32, ppid: u32, image: &str, parent_image: Option<&str>) -> schema::ExecEvent {
+    let comm = image.rsplit('/').next().unwrap_or(image);
+    let mut exec = super::exec_event_full(pid, ppid, comm, "", u64::from(pid));
+    exec.image_path = image.to_string();
+    exec.parent_image_path = parent_image.map(str::to_string);
+    exec
+}
+
+fn set_time_by(pid: u32, comm: &str) -> FileSetTimeEvent {
+    let mut event = linux_event(comm);
+    event.meta.pid = pid;
+    event
+}
+
+#[test]
+fn tar_under_dpkg_extracting_a_control_archive_does_not_alert() {
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(100, 1, "/usr/bin/dpkg", None));
+    state.on_exec(&exec_under(101, 100, "/usr/bin/tar", Some("/usr/bin/dpkg")));
+    assert!(state.on_file_set_time(&set_time_by(101, "tar")).is_empty());
+}
+
+#[test]
+fn update_alternatives_from_a_maintainer_script_does_not_alert() {
+    // dpkg → sh <postinst> → update-alternatives: the walk climbs past the shell.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(100, 1, "/usr/bin/dpkg", None));
+    state.on_exec(&exec_under(101, 100, "/bin/sh", Some("/usr/bin/dpkg")));
+    state.on_exec(&exec_under(
+        102,
+        101,
+        "/usr/bin/update-alternatives",
+        Some("/bin/sh"),
+    ));
+    assert!(
+        state
+            .on_file_set_time(&set_time_by(102, "update-alternat"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn mkinitramfs_copying_modules_with_cp_p_does_not_alert() {
+    // The cp's parent is a forked subshell of the script, whose exec the rules never saw: only
+    // the exec-time parent image names the builder (the lab shape).
+    for parent in [
+        "/usr/sbin/mkinitramfs",
+        "/usr/share/initramfs-tools/hooks/udev",
+        "/usr/share/initramfs-tools/hooks/klibc-utils",
+    ] {
+        let mut state = crate::RuleState::new();
+        state.on_exec(&exec_under(18_500, 18_452, "/usr/bin/cp", Some(parent)));
+        assert!(
+            state
+                .on_file_set_time(&set_time_by(18_500, "cp"))
+                .is_empty(),
+            "{parent}"
+        );
+    }
+}
+
+#[test]
+fn a_cp_under_a_local_or_fake_initramfs_builder_still_alerts() {
+    for parent in [
+        // A hook an administrator (or an intruder with root) drops: not shipped by the package.
+        "/etc/initramfs-tools/hooks/evil",
+        "/tmp/mkinitramfs",
+        "/usr/share/initramfs-tools/../../../tmp/x",
+        "/usr/bin/bash",
+    ] {
+        let mut state = crate::RuleState::new();
+        state.on_exec(&exec_under(500, 499, "/usr/bin/cp", Some(parent)));
+        assert_eq!(
+            state.on_file_set_time(&set_time_by(500, "cp")).len(),
+            1,
+            "{parent}"
+        );
+    }
+}
+
+#[test]
+fn a_touch_from_an_interactive_shell_still_alerts() {
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(600, 1, "/usr/bin/bash", None));
+    state.on_exec(&exec_under(
+        601,
+        600,
+        "/usr/bin/touch",
+        Some("/usr/bin/bash"),
+    ));
+    assert_eq!(state.on_file_set_time(&set_time_by(601, "touch")).len(), 1);
+}
+
+#[test]
+fn a_reexec_away_from_the_initramfs_builder_loses_the_skip() {
+    // The pid is recorded at exec: a later exec of the same pid under another parent is
+    // another incarnation and alerts.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        700,
+        699,
+        "/usr/bin/cp",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    state.on_exec(&exec_under(700, 1, "/usr/bin/touch", Some("/usr/bin/bash")));
+    assert_eq!(state.on_file_set_time(&set_time_by(700, "touch")).len(), 1);
+}

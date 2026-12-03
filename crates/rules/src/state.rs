@@ -118,6 +118,11 @@ pub struct RuleState {
     /// keeps, recomputed here because a detection engine must not depend on the correlator.
     /// LRU-bounded like `pid_image_path`.
     package_managers: BoundedMap<u32, Option<u64>>,
+    /// pid → the exec generation at which this pid was started by Debian's initramfs builder
+    /// ([`crate::stateless::is_initramfs_builder`], read from the exec-time parent image), whose
+    /// `cp -p` copies are not a timestomp. A re-exec under another parent clears it.
+    /// LRU-bounded like `pid_image_path`.
+    initramfs_children: BoundedMap<u32, Option<u64>>,
     /// SETUID-ROOT-REQUEST's queued requests, stream clock and exec history: see
     /// [`IdentityRequests`].
     identity: IdentityRequests,
@@ -226,6 +231,7 @@ impl RuleState {
             pid_comm: BoundedMap::new(PID_COMM_CAP),
             pid_image_path: BoundedMap::new(PID_COMM_CAP),
             package_managers: BoundedMap::new(PID_COMM_CAP),
+            initramfs_children: BoundedMap::new(PID_COMM_CAP),
             identity: IdentityRequests::new(),
             downloads: DownloadState::new(),
             self_spawn: BoundedMap::new(COUNTER_CAP),
@@ -1038,6 +1044,11 @@ impl RuleState {
         } else {
             self.package_managers.remove(&event.meta.pid);
         }
+        if crate::stateless::is_initramfs_builder(event.parent_image_path.as_deref()) {
+            self.initramfs_children.insert(event.meta.pid, generation);
+        } else {
+            self.initramfs_children.remove(&event.meta.pid);
+        }
         self.identity.record_exec(event);
         alerts
     }
@@ -1376,8 +1387,25 @@ impl RuleState {
         if alerts.is_empty() || !matches!(event.meta.user, schema::User::Unix { .. }) {
             return alerts;
         }
+        if self.sets_times_for_the_system(&event.meta) {
+            return Vec::new();
+        }
         self.impact
             .dedup_file_set_time(event, alerts, &self.pid_image_path)
+    }
+
+    /// Whether the process setting a time is a package manager's child or Debian's initramfs
+    /// builder's `cp`: a dpkg upgrade that rebuilt the initramfs raised T1070.006 ×838 on Debian
+    /// 12 (lab, 2026-12-03), every one from `tar`, `update-alternatives` or `cp` under dpkg, or
+    /// from `mkinitramfs`' `cp -p`. Both facts are read by image, never by `comm`: the recorded
+    /// lineage ([`Self::lineage_rooted_in_package_manager`], from the writer itself), and the
+    /// exec-time parent image the builder's children carry ([`Self::initramfs_children`]).
+    fn sets_times_for_the_system(&self, meta: &schema::EventMeta) -> bool {
+        self.lineage_rooted_in_package_manager((meta.pid, meta.process_generation))
+            || self
+                .initramfs_children
+                .peek(&meta.pid)
+                .is_some_and(|&recorded| same_incarnation(recorded, meta.process_generation))
     }
 
     /// The renames and deletions of the process incarnation `(pid, generation)` still
