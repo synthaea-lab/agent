@@ -218,6 +218,31 @@ fn the_package_configuration_exclusion_is_image_keyed_not_comm_keyed() {
 }
 
 #[test]
+fn an_account_service_reading_etc_shadow_does_not_alert() {
+    // accountsservice reloads its user list after each login or logout (fedora41).
+    let mut state = state_with(&[(200, 1, "accounts-daemon", "/usr/libexec/accounts-daemon")]);
+    assert!(read(&mut state, 200, "accounts-daemon", "/etc/shadow").is_empty());
+}
+
+#[test]
+fn the_account_service_exclusion_is_image_keyed_not_comm_keyed() {
+    for image in ["/usr/bin/python3", "/tmp/accounts-daemon"] {
+        let mut state = state_with(&[(200, 1, "accounts-daemon", image)]);
+        assert_eq!(
+            techniques(&read(&mut state, 200, "accounts-daemon", "/etc/shadow")),
+            ["T1003.008"],
+            "{image}"
+        );
+    }
+    let mut no_image = RuleState::new();
+    assert_eq!(
+        techniques(&read(&mut no_image, 202, "accounts-daemon", "/etc/shadow")),
+        ["T1003.008"],
+        "comm is never trusted for the account-service exclusion"
+    );
+}
+
+#[test]
 fn a_write_only_open_of_etc_shadow_is_not_a_read() {
     let mut state = state_with(&[(200, 1, "vim", "/usr/bin/vim")]);
     assert!(open(&mut state, 200, 1, "vim", "/etc/shadow", O_WRONLY, 0).is_empty());

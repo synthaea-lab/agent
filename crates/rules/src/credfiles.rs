@@ -382,6 +382,28 @@ fn reads_shadow_for_package_config(image: Option<&str>) -> bool {
     }
 }
 
+/// Account services that read the shadow files to describe accounts, not to authenticate.
+/// `accounts-daemon` (accountsservice) reloads its user list, from `/etc/shadow`,
+/// `/etc/passwd` and the login records, about ten seconds after a login session opens or
+/// closes (fedora41, 2026-12-03), so every login raised T1003.008. The decision is in
+/// `docs/detection/rules.md`.
+///
+/// Matched like [`PACKAGE_CONFIG_TOOLS`]: the basename of the exec-time image at a trusted
+/// system path, never `comm`. The daemon usually starts before the agent, whose start-up seed
+/// of running processes records its image.
+const ACCOUNT_SERVICES: &[&str] = &["accounts-daemon"];
+
+/// Whether the shadow reader is an account service (see [`ACCOUNT_SERVICES`]). Image-keyed
+/// only: an unknown image is not excluded.
+fn reads_shadow_for_account_listing(image: Option<&str>) -> bool {
+    match image {
+        Some(path) if !path.is_empty() => {
+            policy::name_exclusion_applies(Some(path)) && ACCOUNT_SERVICES.contains(&basename(path))
+        }
+        _ => false,
+    }
+}
+
 /// Whether an image path the sensor reported lies outside the system directories, where only
 /// a privileged installer writes: a home directory, `/tmp`, `/var/tmp`, `/dev/shm`. An unknown
 /// path is not "outside": the absence of evidence is not evidence.
@@ -412,8 +434,8 @@ impl CredentialReads {
     /// the file) is not one. Who may read differs by file, because who legitimately does
     /// differs:
     /// - The **shadow files** have a short, fixed list of readers (the authentication stack,
-    ///   `AUTH_STACK`, and the package-configuration tools of `PACKAGE_CONFIG_TOOLS` that read
-    ///   them incidentally); anything else that opens them alerts. Medium, not High:
+    ///   `AUTH_STACK`, the package-configuration tools of `PACKAGE_CONFIG_TOOLS` that read
+    ///   them incidentally, and the account services of `ACCOUNT_SERVICES`); anything else that opens them alerts. Medium, not High:
     ///   an administrator's `cat`, a backup or integrity tool (`tar`, `rsync`, `rpm -V`,
     ///   AIDE) and a PAM service the list lacks look the same, and none is excluded here
     ///   because each is also what an attacker runs.
@@ -445,7 +467,9 @@ impl CredentialReads {
         let comm = event.meta.comm.as_str();
         let why = match kind {
             CredFile::Shadow
-                if is_auth_stack(comm, image) || reads_shadow_for_package_config(image) =>
+                if is_auth_stack(comm, image)
+                    || reads_shadow_for_package_config(image)
+                    || reads_shadow_for_account_listing(image) =>
             {
                 return None;
             }
