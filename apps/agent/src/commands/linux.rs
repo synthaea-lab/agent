@@ -1787,7 +1787,10 @@ mod tests {
 
     const KERNEL_LINE: &str = r#"{"__CURSOR":"c1","__REALTIME_TIMESTAMP":"1","SYSLOG_IDENTIFIER":"kernel","MESSAGE":"eth0 up"}"#;
     const SUDO_LINE: &str = r#"{"__CURSOR":"c2","__REALTIME_TIMESTAMP":"2","SYSLOG_IDENTIFIER":"sudo","_COMM":"sudo","_PID":"100","_UID":"0","_GID":"0","MESSAGE":"     lab : TTY=pts/0 ; USER=root ; COMMAND=/bin/true"}"#;
-    const UNIT_START_LINE: &str = r#"{"__CURSOR":"c3","__REALTIME_TIMESTAMP":"3","_PID":"1","JOB_TYPE":"start","JOB_RESULT":"done","UNIT":"cron.service","MESSAGE":"Started cron.service."}"#;
+    /// A unit no file defines on any host (a transient unit, always new): the test must not depend
+    /// on the runner's own `cron.service`, which a package installed and the tracker now reads
+    /// as the distribution's (sensor-linux-journal's dpkg checksums).
+    const UNIT_START_LINE: &str = r#"{"__CURSOR":"c3","__REALTIME_TIMESTAMP":"3","_PID":"1","JOB_TYPE":"start","JOB_RESULT":"done","UNIT":"synthaea-test-unit.service","MESSAGE":"Started synthaea-test-unit.service."}"#;
 
     fn forwarded(input: &[&str]) -> (Vec<schema::Event>, Option<String>) {
         let dir = tempfile::tempdir().unwrap();

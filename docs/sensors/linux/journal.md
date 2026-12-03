@@ -75,8 +75,13 @@ journald stamps itself:
   2026-11-30 a Rocky 9 lab run alerted on `grub-boot-success.service`, a user unit the
   distribution ships in `/usr/lib/systemd/user` that the user manager starts after a login: it
   was looked up in the system directories only. A user's own `~/.config/systemd/user` is not
-  read, so a unit written there is still reported. Limits: the day is provisional; a package upgrade rewrites unit files and
-  makes them new again; a unit a generator makes at boot is new for a day after each boot.
+  read, so a unit written there is still reported. A unit whose recently changed files are all regular
+  files matching the MD5 dpkg recorded for them in `/var/lib/dpkg/info/*.md5sums` is the
+  package's and is not reported: after a systemd upgrade on Debian 12,
+  `systemd-tmpfiles-clean.service` was reported for a day (lab, 2026-12-03). Limits: the day is
+  provisional; on RPM systems a package upgrade still makes its unit files new again (RPM's
+  checksums are in its database, not read); a unit a generator makes at boot is new for a day
+  after each boot.
   This is one of the few places a synthetic flag is set on Linux, and it is set by a userspace
   sensor, never by the probe (see the open-flag mask in
   [normalization](userspace-loader.md#normalization)).

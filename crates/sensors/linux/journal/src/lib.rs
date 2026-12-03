@@ -74,6 +74,8 @@ mod auth;
 mod canary;
 mod classify;
 pub mod cursor;
+#[cfg(unix)]
+mod dpkg_sums;
 mod pam_filter;
 mod persistence;
 mod record;
