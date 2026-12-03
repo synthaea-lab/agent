@@ -198,7 +198,8 @@ pub struct RuleState {
     memfd: MemfdState,
     /// T1055.008, writes into a process after attaching to it: see [`PtraceState`].
     ptrace: PtraceState,
-    /// T1055.009, writes into a process through its `/proc/<pid>/mem`: see [`ProcMemState`].
+    /// T1055.009 and T1003.007, writes into and reads of a process through its `/proc/<pid>/mem`:
+    /// see [`ProcMemState`].
     proc_mem: ProcMemState,
 }
 /// The deepest package-manager ancestry the base64-decode suppression walks
@@ -1297,8 +1298,8 @@ impl RuleState {
 
     /// To be called for every `FileOpenEvent` in the stream. Reports T1053.005
     /// scheduled-task creation (deduplicated, see
-    /// [`TaskRegistrations::check`]) and T1055.009, a write open of another process's
-    /// memory (see [`ProcMemState::on_file_open`]), a write to a persistence location outside
+    /// [`TaskRegistrations::check`]) and T1055.009 or T1003.007, a write or read open of
+    /// another process's memory (see [`ProcMemState::on_file_open`]), a write to a persistence location outside
     /// a package manager ([`Self::check_persistence_write`]), and updates the history of
     /// downloader writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
