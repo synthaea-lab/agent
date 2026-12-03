@@ -188,6 +188,72 @@ pub(crate) fn read_proc_environ_security(pid: u32) -> Vec<(String, String)> {
     }
 }
 
+/// The executed image of `pid` with its symlinks resolved, for [`ExecEvent::image_realpath`]
+/// (#453), read from `/proc/<pid>/exe` when the exec event is drained.
+///
+/// The exec reports `bprm->filename`, the path the caller named: a virtualenv's
+/// `venv/bin/python` is reported under `$HOME`, though it is a symlink to the system
+/// interpreter. The kernel resolves the link when it loads the image and exposes the result
+/// at `/proc/<pid>/exe`, which the process cannot forge. Same drain-time read, and same
+/// exit race (a process already gone gives `None`), as [`read_proc_cmdline`].
+///
+/// The link is kept only when [`confirmed_realpath`] agrees with it, and only for a process
+/// in the agent's own mount namespace, whose paths the agent can resolve itself. `None`
+/// means "no resolved image to add": the exec path is not a symlink, the process is gone, in
+/// another mount namespace, or its image changed since the exec.
+pub(crate) fn read_exec_realpath(pid: u32, image_path: &str) -> Option<String> {
+    let exe = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(target) => target,
+        Err(e) if is_proc_exit_race(&e) => return None,
+        Err(e) => {
+            tracing::debug!(pid, error = %e, "readlink /proc/<pid>/exe failed");
+            return None;
+        }
+    };
+    // The common case, an exec path that is not a symlink: nothing to add, and no further
+    // syscall spent on it.
+    if exe.as_os_str() == image_path {
+        return None;
+    }
+    if !shares_mount_namespace(pid) {
+        return None;
+    }
+    confirmed_realpath(image_path, &exe, |path| std::fs::canonicalize(path).ok())
+}
+
+/// Whether `pid` is in the agent's own mount namespace: a path in another one (a container's
+/// root) names a different file on the host, so the agent cannot check it against its own view.
+fn shares_mount_namespace(pid: u32) -> bool {
+    let theirs = std::fs::read_link(format!("/proc/{pid}/ns/mnt"));
+    let ours = std::fs::read_link("/proc/self/ns/mnt");
+    matches!((theirs, ours), (Ok(theirs), Ok(ours)) if theirs == ours)
+}
+
+/// The pure half of [`read_exec_realpath`]: `exe` (what `/proc/<pid>/exe` named) when it is
+/// the same file the exec path resolves to, else `None`.
+///
+/// Agreement is what makes the read sound against the drain-time race. `exe` alone could name
+/// an image the process re-exec'd into after the exec this event describes, and the exec path
+/// alone, resolved now, could be a symlink an attacker re-pointed after it ran something else.
+/// Both name the same file only when neither happened. An exec path that is relative cannot be
+/// resolved from the agent's directory, a link to a file that was deleted (`… (deleted)`) is no
+/// longer a path, and a name that is not UTF-8 cannot be carried: each gives `None`.
+fn confirmed_realpath(
+    image_path: &str,
+    exe: &std::path::Path,
+    canonicalize: impl Fn(&std::path::Path) -> Option<std::path::PathBuf>,
+) -> Option<String> {
+    let image = std::path::Path::new(image_path);
+    if !image.is_absolute() {
+        return None;
+    }
+    let exe_str = exe.to_str()?;
+    if exe_str.is_empty() || exe_str.ends_with(" (deleted)") || exe_str == image_path {
+        return None;
+    }
+    (canonicalize(image)?.as_path() == exe).then(|| exe_str.to_owned())
+}
+
 /// Whether an error from reading `/proc/<pid>/*` is the process having already exited
 /// (the accepted race) rather than a real capture gap. `open()` on a dead pid gives
 /// `ENOENT`; a `read()` that loses the task mid-flight can surface `ESRCH`, which
@@ -347,9 +413,9 @@ mod tests {
     use sensor_linux_wire::{ARGV_HEAD_BYTES, ARGV_TAIL_BYTES, ARGV_WINDOW_BYTES, ExecArgv};
 
     use super::{
-        argv_from_windows, is_proc_exit_race, parse_proc_cmdline, parse_proc_environ_security,
-        parse_stat_ppid_comm, parse_stat_starttime, primed_generation, read_cmdline_file,
-        read_proc_images, read_seed_processes,
+        argv_from_windows, confirmed_realpath, is_proc_exit_race, parse_proc_cmdline,
+        parse_proc_environ_security, parse_stat_ppid_comm, parse_stat_starttime, primed_generation,
+        read_cmdline_file, read_exec_realpath, read_proc_images, read_seed_processes,
     };
 
     /// Writes `blob` to a fresh file under the temp dir and returns its path.
@@ -659,6 +725,107 @@ mod tests {
         assert_eq!(
             primed_generation(stat),
             98765 | sensor_linux_wire::PRIMED_GENERATION_BIT
+        );
+    }
+
+    #[test]
+    fn a_resolved_image_the_exec_path_agrees_with_is_kept() {
+        // The venv shape: the exec path is the symlink, `/proc/<pid>/exe` its target.
+        let resolve = |_: &std::path::Path| Some(std::path::PathBuf::from("/usr/bin/python3.11"));
+        assert_eq!(
+            confirmed_realpath(
+                "/tmp/vp/bin/python",
+                std::path::Path::new("/usr/bin/python3.11"),
+                resolve
+            )
+            .as_deref(),
+            Some("/usr/bin/python3.11")
+        );
+    }
+
+    #[test]
+    fn a_resolved_image_the_exec_path_disagrees_with_is_dropped() {
+        // The process re-exec'd (or the link was re-pointed) after the exec this event
+        // describes: `/proc/<pid>/exe` names one file, the exec path now resolves to another.
+        let resolve = |_: &std::path::Path| Some(std::path::PathBuf::from("/tmp/evil"));
+        assert_eq!(
+            confirmed_realpath(
+                "/tmp/vp/bin/python",
+                std::path::Path::new("/usr/bin/python3.11"),
+                resolve
+            ),
+            None
+        );
+        // An exec path that no longer resolves at all.
+        assert_eq!(
+            confirmed_realpath(
+                "/tmp/vp/bin/python",
+                std::path::Path::new("/usr/bin/python3.11"),
+                |_: &std::path::Path| None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_resolved_image_that_adds_nothing_or_cannot_be_trusted_is_dropped() {
+        let same = |_: &std::path::Path| Some(std::path::PathBuf::from("/usr/bin/python3.11"));
+        // Not a symlink: the exec path is the image.
+        assert_eq!(
+            confirmed_realpath(
+                "/usr/bin/python3.11",
+                std::path::Path::new("/usr/bin/python3.11"),
+                same
+            ),
+            None
+        );
+        // A relative exec path cannot be resolved from the agent's working directory.
+        assert_eq!(
+            confirmed_realpath(
+                "bin/python",
+                std::path::Path::new("/usr/bin/python3.11"),
+                same
+            ),
+            None
+        );
+        // The image was deleted after it ran: the kernel appends a marker, it is not a path.
+        let gone =
+            |_: &std::path::Path| Some(std::path::PathBuf::from("/usr/bin/python3.11 (deleted)"));
+        assert_eq!(
+            confirmed_realpath(
+                "/tmp/vp/bin/python",
+                std::path::Path::new("/usr/bin/python3.11 (deleted)"),
+                gone
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_symlinked_exec_path_resolves_through_the_real_filesystem() {
+        // This process's own image, reached through a symlink: `/proc/self/exe` is what the
+        // kernel resolved, the symlink is what an exec would have reported.
+        let exe = std::fs::read_link("/proc/self/exe").expect("own exe");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = dir.path().join("python");
+        std::os::unix::fs::symlink(&exe, &link).expect("symlink");
+        let expected = std::fs::canonicalize(&exe).expect("canonicalize");
+        assert_eq!(
+            confirmed_realpath(link.to_str().expect("utf-8"), &exe, |p| {
+                std::fs::canonicalize(p).ok()
+            })
+            .as_deref(),
+            expected.to_str()
+        );
+        // The same pid, a path that is not a link to this image: nothing to add.
+        assert_eq!(
+            read_exec_realpath(std::process::id(), exe.to_str().expect("utf-8")),
+            None
+        );
+        // The same pid, the symlink as the exec path: its mount namespace is ours.
+        assert_eq!(
+            read_exec_realpath(std::process::id(), link.to_str().expect("utf-8")).as_deref(),
+            expected.to_str()
         );
     }
 }

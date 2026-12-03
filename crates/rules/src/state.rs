@@ -1044,7 +1044,7 @@ impl RuleState {
         // the running process's to rewrite; read later by the scan rules when a connect
         // arrives. A re-exec into a non-manager removes the pid, so only the incarnation
         // that is the package manager is shielded.
-        if policy::exec_is_package_manager(Some(event.image_path.as_str()), &event.argv) {
+        if policy::exec_is_package_manager(Some(event.resolved_image_path()), &event.argv) {
             self.package_managers.insert(event.meta.pid, generation);
         } else {
             self.package_managers.remove(&event.meta.pid);

@@ -24,7 +24,7 @@ use crate::{
     },
     normalize,
     parent_image::{ExecStamps, IMAGE_CACHE_CAP, ParentImageEvictions, ParentImages},
-    proc::{exec_argv, read_proc_environ_security, read_proc_images},
+    proc::{exec_argv, read_exec_realpath, read_proc_environ_security, read_proc_images},
     ring_drops::{RingDropTotals, RingDrops},
     rings::{RingBuffers, drain_ready, drain_wire, readable_or_pending},
     unit_procs::{ToolProcs, ToolWatch, UnitResolver},
@@ -441,7 +441,7 @@ impl LinuxSensor {
                     }
                 }
                 guard = rings.exec.readable_mut() => {
-                    // Two synchronous procfs reads per exec event, on this task (see
+                    // Synchronous procfs reads per exec event (cmdline, environ, exe), on this task (see
                     // `read_proc_cmdline`'s doc comment on why this hasn't warranted
                     // `spawn_blocking` yet — `read_proc_environ_security` is the same
                     // file family, same tradeoff).
@@ -450,6 +450,7 @@ impl LinuxSensor {
                         let captured = exec_argv(&e, &windows);
                         let mut event = normalize::exec(&e, offset, captured.argv, captured.omitted_bytes, read_proc_environ_security(e.meta.pid), containers.resolve(e.meta.cgroup_id));
                         if let schema::Event::Exec(exec) = &mut event {
+                            exec.image_realpath = read_exec_realpath(e.meta.pid, &exec.image_path);
                             parent_images.annotate(exec, ExecStamps {
                                 ktime_ns: e.meta.timestamp_ns,
                                 grandparent_pid: e.grandparent_pid,

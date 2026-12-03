@@ -158,6 +158,20 @@ pub struct ExecEvent {
     /// image, and on every other platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_file_id: Option<String>,
+    /// The executed image with every symlink resolved, when it is not [`Self::image_path`]
+    /// and the sensor could prove it. The Linux sensor reports the exec filename
+    /// (`bprm->filename`), so a virtualenv's `venv/bin/python` — a symlink to the system
+    /// interpreter — is reported at its path under `$HOME`; the kernel resolves the symlink
+    /// itself and exposes the result at `/proc/<pid>/exe`, which a process cannot forge. The
+    /// sensor keeps that path only when it agrees with the filename's own resolution, so an
+    /// image that was swapped or re-exec'd between the exec and the read is dropped, never
+    /// misattributed. `None` is the ordinary case: the filename is not a symlink, the process
+    /// had already exited, or the sensor cannot resolve it (every other platform). A consumer
+    /// that judges the image by its location uses [`Self::resolved_image_path`], which falls
+    /// back to [`Self::image_path`]; the field never replaces it, so a rule keyed on the
+    /// name the process was started by (`sh`, `python3`) keeps matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_realpath: Option<String>,
     /// Security-relevant environment variables present at exec time, `(name, value)`
     /// pairs (#363) — the dynamic-linker-hijack family: `LD_PRELOAD`,
     /// `LD_LIBRARY_PATH`, `LD_AUDIT` (the quieter sibling of `LD_PRELOAD`),
@@ -173,6 +187,14 @@ pub struct ExecEvent {
 }
 
 impl ExecEvent {
+    /// The path to judge the executed image by: [`Self::image_realpath`] when the sensor
+    /// resolved one, else [`Self::image_path`]. For a trust decision keyed on where the
+    /// image lives (a package manager at a system path), never for a name match.
+    #[must_use]
+    pub fn resolved_image_path(&self) -> &str {
+        self.image_realpath.as_deref().unwrap_or(&self.image_path)
+    }
+
     /// The command line in the one canonical form the ML cmdline scorer and its
     /// training pipeline agree on: `argv` tokens joined (and terminated) by NUL.
     ///

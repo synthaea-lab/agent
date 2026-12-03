@@ -62,6 +62,7 @@ pub fn exec(
         file_description: None,
         product_name: None,
         image_file_id: None,
+        image_realpath: None,
         env_security,
     })
 }

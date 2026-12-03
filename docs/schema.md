@@ -243,7 +243,7 @@ rules.
 
 ### The rule
 
-[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 71) is bumped on
+[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 73) is bumped on
 **every serialization-visible change**, including additive ones. A change is
 visible in three ways:
 

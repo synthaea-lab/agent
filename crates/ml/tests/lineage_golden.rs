@@ -52,6 +52,7 @@ fn event_from_json(value: &Value) -> ExecEvent {
         file_description: None,
         product_name: None,
         image_file_id: None,
+        image_realpath: None,
         cmdline_truncated: false,
         argv_omitted_bytes: None,
         env_security: vec![],

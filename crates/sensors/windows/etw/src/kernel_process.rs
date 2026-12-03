@@ -223,6 +223,7 @@ impl ProcessStart {
             file_description: None,
             product_name: None,
             image_file_id,
+            image_realpath: None, // Linux-only: Windows paths carry no symlink indirection to resolve
         }
     }
 }
