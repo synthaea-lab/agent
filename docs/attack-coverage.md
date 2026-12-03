@@ -166,6 +166,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1014 | 3 | `sigma:rules/sigma/linux/triple_cross_execve_hijack.yml`, `sigma:rules/sigma/linux/triple_cross_tc_install.yml` |
 | T1021.001 | 3 | `rules:crates/rules/src/rdp.rs` |
 | T1027.010 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
+| T1040 | 3 | `sigma:rules/sigma/linux/network_sniffing.yml` |
 | T1046 | 3 | `rules:crates/rules/src/network_state.rs` |
 | T1048 | 3 | `rules:crates/rules/src/network_state.rs` |
 | T1055.008 | 3 | `rules:crates/rules/src/ptrace_state.rs` |
