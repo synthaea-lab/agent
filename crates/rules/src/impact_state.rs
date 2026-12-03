@@ -109,6 +109,19 @@ fn is_systemd_units_load_stamp(event: &schema::FileSetTimeEvent) -> bool {
         && segments.next() == Some("systemd")
 }
 
+/// Whether a time change by `crontab` is on its scratch file, `crontab.<random>` directly under a
+/// `tmp` directory (`/tmp`). Read on the last two segments: the hook rebuilds the path from dentries, so where `/tmp`
+/// is a mount of its own (a tmpfs on Fedora) the path is `/crontab.<random>`. The caller also
+/// requires the image to be the real `crontab`.
+fn is_crontab_scratch_file(event: &schema::FileSetTimeEvent) -> bool {
+    let mut segments = event.path.rsplit('/');
+    let name = segments.next().unwrap_or_default();
+    event.meta.comm == "crontab"
+        && name.len() > "crontab.".len()
+        && name.starts_with("crontab.")
+        && matches!(segments.next(), Some("tmp" | ""))
+}
+
 /// Whether `name` is `stamp-<unit>.timer`. A unit name over 19 characters reaches the rule cut
 /// to [`PROBE_NAME_KEPT_BYTES`], without its `.timer` (#360 review): such a name, in a path the
 /// sensor marked as cut, counts as long as it starts with `stamp-`. A complete name, such as
@@ -561,7 +574,17 @@ impl ImpactState {
         // before the agent) alerts at Low until it exits.
         let package_manager = crate::stateless::is_package_manager_comm(&event.meta.comm)
             && Self::runs_trusted_binary_named(&event.meta, images);
-        if package_manager || is_systemd_timer_stamp(event) || is_systemd_units_load_stamp(event) {
+        // `crontab` sets the time of its own scratch file (`/tmp/crontab.XXXXXX`) when it edits or
+        // installs a crontab: cronie records it to tell whether the editor changed anything
+        // (`sigma-persistence-tmp-exec` on Rocky 9). Same image check as the package managers, and
+        // only that file: `crontab` cannot be pointed at another one.
+        let own_scratch_file =
+            is_crontab_scratch_file(event) && Self::runs_trusted_binary_named(&event.meta, images);
+        if package_manager
+            || own_scratch_file
+            || is_systemd_timer_stamp(event)
+            || is_systemd_units_load_stamp(event)
+        {
             return Vec::new();
         }
         let key = (event.meta.pid, event.meta.process_generation.unwrap_or(0));
