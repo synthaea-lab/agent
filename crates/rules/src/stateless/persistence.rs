@@ -57,12 +57,74 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (MACOS_PATHS_PENDING_REVIEW, "/var/at/tabs/"),
 ];
 
+const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
+const PLUGGABLE_AUTHENTICATION_MODULES: &str = "T1556.003";
+const UDEV_RULES: &str = "T1546.017";
+const XDG_AUTOSTART: &str = "T1547.013";
+const RC_SCRIPTS: &str = "T1037.004";
+/// ATT&CK has no sub-technique for System V init scripts; the parent is the honest tag.
+const BOOT_OR_LOGON_INITIALIZATION_SCRIPTS: &str = "T1037";
+const SUDO: &str = "T1548.003";
+
+/// Persistence locations that packages also ship files into, each with its technique
+/// (lab, 2026-12-03: none of them raised anything before). dpkg and rpm write a PAM module,
+/// a vendor unit, an init script or `/etc/profile` on every upgrade of the package that owns
+/// it, so a write here is reported only when the writer is not a package manager
+/// (`RuleState::check_package_shipped_persistence_write`). A malicious package installs
+/// through that same path: that is T1546.016, not watched here.
+///
+/// Looked up after [`PERSISTENCE_PATH_PATTERNS`], so `/etc/profile.d/` keeps its entry
+/// there and `/etc/profile` here only matches the file itself.
+const PACKAGE_SHIPPED_PATH_PATTERNS: &[(&str, &str)] = &[
+    // Read by the dynamic linker of every process; `/etc/ld.so.conf` also covers
+    // `/etc/ld.so.conf.d/`, the search path an implanted library hides in.
+    (DYNAMIC_LINKER_HIJACKING, "/etc/ld.so.preload"),
+    (DYNAMIC_LINKER_HIJACKING, "/etc/ld.so.conf"),
+    // A service configuration (`/etc/pam.d/<service>`, the legacy `/etc/pam.conf`) or a
+    // module (`<libdir>/security/pam_*.so`, whose directory differs per distribution).
+    (PLUGGABLE_AUTHENTICATION_MODULES, "/etc/pam.d/"),
+    (PLUGGABLE_AUTHENTICATION_MODULES, "/etc/pam.conf"),
+    (PLUGGABLE_AUTHENTICATION_MODULES, "/security/pam_"),
+    // Vendor units (`/usr/lib/systemd/system/`, `/lib/...` before usrmerge), user units in
+    // every place systemd reads them (`/etc/systemd/user/`, `~/.config/systemd/user/`,
+    // `~/.local/share/systemd/user/`, `/usr/lib/systemd/user/`), and generators, which
+    // systemd runs at every boot and daemon-reload.
+    (SYSTEMD_SERVICE, "/lib/systemd/system/"),
+    (SYSTEMD_SERVICE, "/systemd/user/"),
+    (SYSTEMD_SERVICE, "/systemd/system-generators/"),
+    (SYSTEMD_SERVICE, "/systemd/user-generators/"),
+    // Login and logout files of bash and zsh, and the system-wide profile. `/.profile`
+    // keeps its slash so that a `*.profile` file elsewhere is not a shell profile.
+    (UNIX_SHELL_CONFIG_MODIFICATION, "/.profile"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, ".bash_profile"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, ".bash_login"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, ".bash_logout"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, "/etc/profile"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, ".zprofile"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, ".zshenv"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, ".zlogin"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, ".zlogout"),
+    (UNIX_SHELL_CONFIG_MODIFICATION, "/etc/zsh/"),
+    // `/etc/udev/rules.d/` and the vendor `/usr/lib/udev/rules.d/` (`/lib/...` before
+    // usrmerge): udev runs a rule's RUN+= program as root on a matching device event.
+    (UDEV_RULES, "/udev/rules.d/"),
+    (XDG_AUTOSTART, "/xdg/autostart/"),
+    (XDG_AUTOSTART, "/.config/autostart/"),
+    // Debian's `/etc/rc.local`, RHEL's `/etc/rc.d/rc.local`.
+    (RC_SCRIPTS, "/rc.local"),
+    // Debian's `/etc/init.d/`, RHEL's `/etc/rc.d/init.d/`.
+    (BOOT_OR_LOGON_INITIALIZATION_SCRIPTS, "/init.d/"),
+    // `/etc/sudoers`, `/etc/sudoers.d/` and visudo's `/etc/sudoers.tmp`.
+    (SUDO, "/etc/sudoers"),
+];
+
 /// Debian keeps at(1)'s queue and its jobs' output under the cron spool. atd writes there
 /// on every job it runs, and an at job is not a cron job (T1053.002 is not covered yet).
 const NOT_CRON_SPOOL: &[&str] = &["/var/spool/cron/atjobs/", "/var/spool/cron/atspool/"];
 
-/// The first persistence location `path` holds, with its technique.
-fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
+/// The first persistence location of [`PERSISTENCE_PATH_PATTERNS`] `path` holds, with its
+/// technique.
+fn first_list_location(path: &str) -> Option<(&'static str, &'static str)> {
     if NOT_CRON_SPOOL.iter().any(|at| path.contains(at)) {
         return None;
     }
@@ -72,6 +134,49 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
         .copied()
 }
 
+/// The package-shipped persistence location `path` holds, with its technique, unless the
+/// path is already one of [`PERSISTENCE_PATH_PATTERNS`].
+fn package_shipped_location(path: &str) -> Option<(&'static str, &'static str)> {
+    if first_list_location(path).is_some() {
+        return None;
+    }
+    PACKAGE_SHIPPED_PATH_PATTERNS
+        .iter()
+        .find(|(_, pattern)| path.contains(*pattern))
+        .copied()
+}
+
+/// The persistence location `path` holds, from either list, with its technique.
+fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
+    first_list_location(path).or_else(|| package_shipped_location(path))
+}
+
+/// The alert for a write-intent open of a persistence location.
+fn persistence_write_alert(
+    event: &FileOpenEvent,
+    (technique, matched_pattern): (&'static str, &'static str),
+) -> Option<Alert> {
+    if !has_write_intent(event.flags) {
+        return None;
+    }
+    Some(Alert {
+        technique,
+        severity: Severity::High,
+        message: format!(
+            "pid={} comm={}: write to a known persistence path ({matched_pattern}): {}",
+            event.meta.pid, event.meta.comm, event.path,
+        ),
+    })
+}
+
+/// A write-intent open of a location in [`PACKAGE_SHIPPED_PATH_PATTERNS`], before the
+/// package-manager lineage gate that `RuleState` applies: without that gate, every package
+/// upgrade raises it.
+#[must_use]
+pub(crate) fn check_package_shipped_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
+    persistence_write_alert(event, package_shipped_location(&event.path)?)
+}
+
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
 /// relative one absolute from `/proc` (wire v30). A process that has already exited when the event
 /// is normalized leaves the raw relative path, so the substring filter still tolerates it as long
@@ -79,21 +184,7 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
 /// pattern such as `/etc/cron.d/` is then missed.
 #[must_use]
 pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
-    let path = &event.path;
-    let (technique, matched_pattern) = persistence_location(path)?;
-
-    if !has_write_intent(event.flags) {
-        return None;
-    }
-
-    Some(Alert {
-        technique,
-        severity: Severity::High,
-        message: format!(
-            "pid={} comm={}: write to a known persistence path ({matched_pattern}): {path}",
-            event.meta.pid, event.meta.comm,
-        ),
-    })
+    persistence_write_alert(event, first_list_location(&event.path)?)
 }
 
 /// A file renamed into a persistence location: `mv` of a file staged on the same
