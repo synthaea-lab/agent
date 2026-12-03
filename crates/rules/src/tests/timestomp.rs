@@ -142,6 +142,65 @@ fn a_renamed_binary_named_mandb_still_alerts() {
     );
 }
 
+/// A state that saw `pid` exec `image`, then returns the alerts for one explicit mtime set by
+/// `comm` on `path`.
+fn set_time_on_after_exec(comm: &str, image: &str, path: &str) -> Vec<crate::Alert> {
+    use crate::RuleState;
+    let mut state = RuleState::new();
+    let mut exec = super::exec_event_full(4242, 1, comm, "", 0);
+    exec.image_path = image.to_string();
+    state.on_exec(&exec);
+    let mut event = linux_event(comm);
+    event.path = path.to_string();
+    state.on_file_set_time(&event)
+}
+
+#[test]
+fn crontab_setting_the_time_of_its_scratch_file_does_not_alert() {
+    // `/tmp/crontab.XXXXXX`, and `/crontab.XXXXXX` where /tmp is a mount of its own. The match is on
+    // the last two segments, so a `tmp` directory elsewhere (`/var/tmp`) counts too.
+    for path in [
+        "/tmp/crontab.5TU3of",
+        "/crontab.5TU3of",
+        "/var/tmp/crontab.5TU3of",
+    ] {
+        assert!(
+            set_time_on_after_exec("crontab", "/usr/bin/crontab", path).is_empty(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn crontab_setting_the_time_of_any_other_file_still_alerts() {
+    for path in [
+        "/etc/passwd",
+        "/tmp/payload",
+        "/tmp/crontab",
+        "/tmp/crontab.",
+        "/tmp/x/crontab.abc",
+        "/home/u/crontab.abc",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec("crontab", "/usr/bin/crontab", path).len(),
+            1,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_renamed_binary_named_crontab_still_alerts_on_the_scratch_path() {
+    // A copy of `touch` exec'd as /tmp/crontab, and the system python3 renamed to `crontab`.
+    for image in ["/tmp/crontab", "/usr/bin/python3"] {
+        assert_eq!(
+            set_time_on_after_exec("crontab", image, "/tmp/crontab.abc").len(),
+            1,
+            "{image}"
+        );
+    }
+}
+
 #[test]
 fn a_package_manager_comm_with_no_known_exec_fails_closed() {
     // The sensor never saw the exec (the process predates the agent): unknown is not evidence of
