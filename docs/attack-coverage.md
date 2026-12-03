@@ -162,6 +162,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
+| T1003.007 | 3 | `rules:crates/rules/src/proc_mem_state.rs` |
 | T1014 | 3 | `sigma:rules/sigma/linux/triple_cross_execve_hijack.yml`, `sigma:rules/sigma/linux/triple_cross_tc_install.yml` |
 | T1021.001 | 3 | `rules:crates/rules/src/rdp.rs` |
 | T1027.010 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |

@@ -136,6 +136,15 @@ fn is_proc_pid_root(path: &[u8]) -> bool {
     matches!(path.get(root_start + ROOT.len()), None | Some(&b'/'))
 }
 
+/// Whether `path` (already known to start with `/proc/`) ends in a `mem` file: a process's
+/// memory, read by a credential scraper (mimipenguin, T1003.007). One compare of the last four
+/// bytes: a test of the pid segment after [`is_proc_pid_root`]'s scan took `raw_sys_enter` from
+/// 562k to 774k verified instructions on 6.1, over `verify_probes`' 700k. The tail alone also
+/// passes `/proc/self/mem` and a thread's `/proc/<pid>/task/<tid>/mem`, both rare to read.
+fn names_process_memory(path: &[u8]) -> bool {
+    path.ends_with(b"/mem")
+}
+
 /// Whether `path` (already known to start with `/sys/`) is a write to a cgroup control file that ends, freezes or starves the unit it
 /// sits in (<https://github.com/synthaea-lab/agent/issues/49>): `memory.max`, `memory.high`,
 /// `pids.max` (and any other `*.max`, `cpu.max` included), `cgroup.freeze`, and the cgroup v1
@@ -373,7 +382,7 @@ fn drops_by_prefix(path: &[u8], flags: i64, is_mutation: bool) -> bool {
         return false;
     }
     if path.starts_with(b"/proc/") {
-        return !(is_mutation || is_write_intent(flags));
+        return !(is_mutation || is_write_intent(flags) || names_process_memory(path));
     }
     if path.starts_with(b"/sys/") {
         // Only the three tamper routes of the module doc leave `/sys/`; every other path under
@@ -410,6 +419,25 @@ mod tests {
     fn proc_pid_rootfs_lookalike_is_not_mistaken_for_root() {
         // "/rootfs" is not the "/root" segment — must not false-positive.
         assert!(is_filtered_path(b"/proc/1/rootfs", 0, false));
+    }
+
+    #[test]
+    fn proc_mem_read_is_never_filtered() {
+        for path in [
+            &b"/proc/1/mem"[..],
+            b"/proc/4242/mem",
+            b"/proc/4242/task/4243/mem",
+            b"/proc/self/mem",
+        ] {
+            assert!(!is_filtered_path(path, 0, false));
+        }
+    }
+
+    #[test]
+    fn proc_mem_lookalikes_read_only_stay_filtered() {
+        for path in [&b"/proc/1/memfd"[..], b"/proc/1/smem", b"/proc/meminfo"] {
+            assert!(is_filtered_path(path, 0, false));
+        }
     }
 
     #[test]
