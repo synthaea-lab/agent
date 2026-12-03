@@ -178,6 +178,17 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   complementary, non-deterministic signal stays the ML model's (`threat-model.md`); demoting this
   heuristic to belief-evidence is the roadmap's longer-term path.
 
+### Linux account-service false positive
+
+- **`accounts-daemon` reading `/etc/shadow` (T1003.008).** accountsservice reloads its user
+  list from `/etc/shadow`, `/etc/passwd` and `/var/log/wtmp` about ten seconds after a login
+  session opens or closes (traced with `strace` on fedora41, 2026-12-03), so an ordinary login
+  raised an alert. It describes accounts and authenticates nobody, so it has its own reader set
+  (`ACCOUNT_SERVICES` in [`credfiles.rs`](../../crates/rules/src/credfiles.rs)), keyed like
+  `PACKAGE_CONFIG_TOOLS` on the image basename at a trusted system path, with no `comm`
+  fallback. The daemon usually predates the agent: its image comes from the start-up seed of
+  running processes. If that link cannot be read (binary replaced by an upgrade), it alerts.
+
 ### Incarnation-aware facts
 
 The process-fact tables store [`PidFact`](../../crates/rules/src/state.rs) values: the fact and
