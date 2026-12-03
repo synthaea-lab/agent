@@ -518,3 +518,19 @@ fn an_unrelated_process_whose_parent_is_unknown_still_alerts() {
     other.meta.ppid = 899;
     assert_eq!(state.on_file_set_time(&other).len(), 1);
 }
+
+#[test]
+fn a_cp_of_the_builder_process_is_known_before_its_own_exec() {
+    // dpkg's trigger (lab, 2026-12-03): update-initramfs execs mkinitramfs, whose cp children
+    // send their time requests long before their execs reach the rules.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        37_564,
+        37_555,
+        "/usr/sbin/mkinitramfs",
+        Some("/usr/sbin/update-initramfs"),
+    ));
+    let mut early = set_time_by(37_594, "cp");
+    early.meta.ppid = 37_564;
+    assert!(state.on_file_set_time(&early).is_empty());
+}

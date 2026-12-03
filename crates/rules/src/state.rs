@@ -118,8 +118,8 @@ pub struct RuleState {
     /// keeps, recomputed here because a detection engine must not depend on the correlator.
     /// LRU-bounded like `pid_image_path`.
     package_managers: BoundedMap<u32, Option<u64>>,
-    /// pid → generation of the processes of a Debian initramfs build: each exec whose exec-time
-    /// parent image is the builder ([`crate::stateless::is_initramfs_builder`]), that parent
+    /// pid → generation of the processes of a Debian initramfs build: the builder's own exec,
+    /// each exec whose exec-time parent image is the builder ([`crate::stateless::is_initramfs_builder`]), that parent
     /// itself (the script, or the forked subshell it runs `cp` from, which never execs), and every
     /// exec under one of them (`find … -exec cp`). Their `cp -p` copies are not a timestomp. A
     /// re-exec outside the build clears the pid. LRU-bounded like `pid_image_path`.
@@ -1400,7 +1400,14 @@ impl RuleState {
             self.initramfs_tree
                 .insert(meta.ppid, meta.parent_process_generation);
         }
-        if builder_parent || self.in_initramfs_tree(meta.ppid, meta.parent_process_generation) {
+        // The builder's own exec (its image is the script, `/usr/sbin/mkinitramfs`): dpkg's
+        // trigger runs it before any of its `cp`, whose execs can arrive after their copies.
+        let builder_itself =
+            crate::stateless::is_initramfs_builder(Some(event.image_path.as_str()));
+        if builder_parent
+            || builder_itself
+            || self.in_initramfs_tree(meta.ppid, meta.parent_process_generation)
+        {
             self.initramfs_tree
                 .insert(meta.pid, meta.process_generation);
         } else {
