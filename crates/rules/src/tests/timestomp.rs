@@ -474,3 +474,47 @@ fn a_reexec_away_from_the_initramfs_builder_loses_the_skip() {
     state.on_exec(&exec_under(700, 1, "/usr/bin/touch", Some("/usr/bin/bash")));
     assert_eq!(state.on_file_set_time(&set_time_by(700, "touch")).len(), 1);
 }
+
+#[test]
+fn a_cp_whose_time_request_beats_its_exec_is_known_by_its_parent() {
+    // The exec-enrichment race (lab, 2026-12-03): the second `cp` of a build subshell sends its
+    // time request before its exec reaches the rules; the subshell is known from the first `cp`.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        18_500,
+        18_452,
+        "/usr/bin/cp",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    let mut early = set_time_by(18_501, "cp");
+    early.meta.ppid = 18_452;
+    assert!(state.on_file_set_time(&early).is_empty());
+}
+
+#[test]
+fn a_cp_run_by_find_inside_the_build_does_not_alert() {
+    // `find … -exec cp -p` in a hook: the cp's parent is find, whose parent is the builder.
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        800,
+        799,
+        "/usr/bin/find",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    state.on_exec(&exec_under(801, 800, "/usr/bin/cp", Some("/usr/bin/find")));
+    assert!(state.on_file_set_time(&set_time_by(801, "cp")).is_empty());
+}
+
+#[test]
+fn an_unrelated_process_whose_parent_is_unknown_still_alerts() {
+    let mut state = crate::RuleState::new();
+    state.on_exec(&exec_under(
+        18_500,
+        18_452,
+        "/usr/bin/cp",
+        Some("/usr/sbin/mkinitramfs"),
+    ));
+    let mut other = set_time_by(900, "touch");
+    other.meta.ppid = 899;
+    assert_eq!(state.on_file_set_time(&other).len(), 1);
+}
