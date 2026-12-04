@@ -265,7 +265,7 @@ fn the_argv_scenario_shape_fires_on_both_the_wrapper_and_its_base64_child() {
     assert!(raises_base64_decode(&child), "the base64 child");
 }
 
-// ── T1027.010 command line cut at capture (#1112, stateless) ──────────────
+// ── T1027.010 command line cut at capture (#1112, stateful since dracut) ──────────────
 
 /// The exec a sensor emits for `sh -c "<pad>; echo X | base64 -d | sh"` once the
 /// argv crossed the capture budget: the payload after the padding is gone.
@@ -296,7 +296,7 @@ fn a_padded_command_line_that_hides_its_payload_from_the_content_rules_still_ale
         check_base64_decode(&event).is_none(),
         "the payload sits past the cut, so the content rule is blind to it"
     );
-    let alerts = crate::evaluate_exec(&event);
+    let alerts = RuleState::new().on_exec(&event);
     let alert = alerts
         .iter()
         .find(|a| a.technique == "T1027.010")
@@ -621,6 +621,54 @@ fn a_job_file_written_in_the_at_queue_is_t1053_002() {
         "{}",
         alert.message
     );
+}
+
+#[test]
+fn a_job_file_written_in_rhels_at_queue_is_t1053_002() {
+    // Rocky 9.7 (lab, 2026-12-04): an ordinary user's `at` opens `/var/spool/at/a<job><time>`
+    // with flags 705 and `.SEQ` twice.
+    let alert = check_persistence_write(&file_open_event(
+        "/var/spool/at/a0000101c8d7ed",
+        O_WRONLY | O_CREAT,
+    ))
+    .expect("an at job was scheduled");
+    assert_eq!(alert.technique, "T1053.002");
+    assert!(
+        alert.message.contains("/var/spool/at/") && alert.message.contains("a0000101c8d7ed"),
+        "{}",
+        alert.message
+    );
+}
+
+#[test]
+fn rhels_at_queue_bookkeeping_and_output_directory_are_not_a_schedule() {
+    for path in [
+        "/var/spool/at/.SEQ",
+        "/var/spool/at/.lockfile",
+        "/var/spool/at/spool/a0000101c8d7ed",
+        "/var/spool/at/spool",
+        "/var/spool/at/",
+    ] {
+        assert!(
+            check_persistence_write(&file_open_event(path, O_WRONLY | O_CREAT)).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn reading_rhels_at_queue_does_not_alert() {
+    // `atd` reads a job when its time comes, `atq` and `atrm` list and open the directory.
+    for path in [
+        "/var/spool/at/a0000101c8d7ed",
+        "/var/spool/at/.",
+        "/var/spool/at",
+    ] {
+        assert!(
+            check_persistence_write(&file_open_event(path, O_RDONLY)).is_none(),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -5071,4 +5119,242 @@ fn archive_exfil_a_small_rewrite_does_not_inherit_the_earlier_staging() {
             .on_connect(&connect_to(200, "curl", [203, 0, 113, 9], 1202 * SEC))
             .is_empty()
     );
+}
+
+// ── dracut's initramfs build (lab, Rocky 9.7, 2026-12-04) ──────────────────────────────────
+//
+// `dracut --force` raised 345 alerts for nothing installed: T1070.006 ×208 (`dracut-install`'s
+// time requests), T1543.002 ×84 and T1546.017 ×12 (the units and udev rules it copies into
+// `/var/tmp/dracut.<id>/initramfs/`), T1222.002 ×30 (a Sigma rule, in the rules repository) and
+// T1027.010 ×5 (`dracut-install -a …` over a long module list).
+
+const DRACUT_STAGING: &str = "/var/tmp/dracut.KsPpZz/initramfs";
+
+/// The sensor's exec of `image` by `pid` under `ppid`, with the exec-time parent image.
+fn exec_with_parent(
+    pid: u32,
+    ppid: u32,
+    image: &str,
+    parent_image: Option<&str>,
+    cmdline: &str,
+) -> ExecEvent {
+    let comm = image.rsplit('/').next().unwrap_or(image);
+    let mut exec = exec_with_image(pid, ppid, comm, image, cmdline);
+    exec.parent_image_path = parent_image.map(str::to_string);
+    exec
+}
+
+/// A long module list: crosses the capture budget and is read as head and tail.
+fn cut_exec(pid: u32, ppid: u32, image: &str, parent_image: Option<&str>) -> ExecEvent {
+    let mut exec = exec_with_parent(pid, ppid, image, parent_image, "");
+    exec.argv = vec![
+        image.to_string(),
+        "-D".to_string(),
+        DRACUT_STAGING.to_string(),
+    ];
+    exec.cmdline = exec.argv.join(" ");
+    exec.cmdline_truncated = true;
+    exec.argv_omitted_bytes = Some(7800);
+    exec
+}
+
+#[test]
+fn the_staging_tree_of_a_dracut_build_is_read_lexically() {
+    use crate::stateless::is_initramfs_staging_path;
+    for path in [
+        "/var/tmp/dracut.KsPpZz/initramfs/usr/lib/systemd/system/debug-shell.service",
+        "/tmp/dracut.a1B2c3/initramfs/usr/lib/udev/rules.d/99-systemd.rules",
+        "/var/tmp/dracut.KsPpZz/initramfs",
+        "/dev/shm/dracut.KsPpZz/initramfs/x",
+        // dracut's relative links (lab, Rocky 9.7): the `..` stays in the tree.
+        "/var/tmp/dracut.vrY9fI/initramfs/usr/lib/systemd/system/sockets.target.wants/../systemd-journald-dev-log.socket",
+    ] {
+        assert!(is_initramfs_staging_path(path), "{path}");
+    }
+    for path in [
+        "/usr/lib/systemd/system/debug-shell.service",
+        "/var/tmp/dracut.KsPpZz/usr/lib/systemd/system/x.service",
+        "/var/tmp/dracut.short/initramfs/x",
+        "/var/tmp/dracut.toolong1/initramfs/x",
+        "/var/tmp/dracut.KsPp-z/initramfs/x",
+        "/var/tmp/dracut.KsPpZz/initramfs/../../../../etc/systemd/system/x.service",
+        "/var/tmp/dracut.KsPpZz/initramfs/usr/../../x.service",
+        "/var/tmp/dracut.KsPpZz/../../etc/systemd/system/x.service",
+        "/tmp/../etc/systemd/system/dracut.KsPpZz/initramfs/x",
+        "/var/tmp/dracut.KsPpZz",
+        // A directory of that name under a persistence location, or in a home: not a staging
+        // tree. (Under /tmp anyone can make one: the writer's place in the build decides too.)
+        "/etc/systemd/system/dracut.KsPpZz/initramfs/evil.service",
+        "/home/user/dracut.KsPpZz/initramfs/x",
+        "/var/tmp/x/dracut.KsPpZz/initramfs/x",
+    ] {
+        assert!(!is_initramfs_staging_path(path), "{path}");
+    }
+}
+
+#[test]
+fn dracut_install_writing_units_and_udev_rules_into_its_staging_tree_is_silent() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_parent(
+        100,
+        1,
+        "/usr/bin/dracut",
+        None,
+        "dracut --force",
+    ));
+    // Seen as `/bin/dracut` by the exec-time parent read, and a helper under /usr/lib/dracut.
+    state.on_exec(&exec_with_parent(
+        101,
+        100,
+        "/usr/lib/dracut/dracut-install",
+        Some("/bin/dracut"),
+        "dracut-install -D x -a systemd",
+    ));
+    for (pid, path) in [
+        (101, "usr/lib/systemd/system/debug-shell.service"),
+        (
+            101,
+            "usr/lib/systemd/system-generators/systemd-fstab-generator",
+        ),
+        (101, "usr/lib/udev/rules.d/99-systemd.rules"),
+        (
+            101,
+            "usr/lib/systemd/system/sockets.target.wants/../systemd-journald-dev-log.socket",
+        ),
+        (100, "usr/lib/udev/rules.d/90-vconsole.rules"),
+    ] {
+        let alerts = state.on_file_open(&write_by(pid, &format!("{DRACUT_STAGING}/{path}")));
+        assert!(
+            !raised(&alerts, "T1543.002") && !raised(&alerts, "T1546.017"),
+            "{path}: {alerts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_write_into_the_staging_tree_by_a_process_outside_the_build_still_alerts() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_parent(200, 1, "/usr/bin/bash", None, "bash"));
+    state.on_exec(&exec_with_parent(
+        201,
+        200,
+        "/usr/bin/cp",
+        Some("/usr/bin/bash"),
+        "cp x y",
+    ));
+    let alerts = state.on_file_open(&write_by(
+        201,
+        &format!("{DRACUT_STAGING}/usr/lib/systemd/system/evil.service"),
+    ));
+    assert!(raised(&alerts, "T1543.002"), "{alerts:?}");
+}
+
+#[test]
+fn a_dracut_build_does_not_cover_a_write_to_the_system() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_parent(
+        100,
+        1,
+        "/usr/bin/dracut",
+        None,
+        "dracut --force",
+    ));
+    state.on_exec(&exec_with_parent(
+        101,
+        100,
+        "/usr/bin/cp",
+        Some("/bin/dracut"),
+        "cp x /etc/systemd/system/evil.service",
+    ));
+    for path in [
+        "/etc/systemd/system/evil.service",
+        "/usr/lib/systemd/system/evil.service",
+        "/etc/udev/rules.d/99-evil.rules",
+        // A directory named like a staging tree, under the system's own location.
+        "/etc/systemd/system/dracut.KsPpZz/initramfs/evil.service",
+    ] {
+        let alerts = state.on_file_open(&write_by(101, path));
+        assert!(
+            raised(&alerts, "T1543.002") || raised(&alerts, "T1546.017"),
+            "{path}: {alerts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_fake_dracut_builder_covers_nothing() {
+    for parent in [
+        "/tmp/dracut",
+        "/etc/dracut.conf.d/evil",
+        "/usr/lib/dracut/../../../tmp/x",
+        "/usr/bin/bash",
+    ] {
+        let mut state = RuleState::new();
+        state.on_exec(&exec_with_parent(
+            300,
+            1,
+            "/usr/bin/cp",
+            Some(parent),
+            "cp x y",
+        ));
+        let alerts = state.on_file_open(&write_by(
+            300,
+            &format!("{DRACUT_STAGING}/usr/lib/systemd/system/evil.service"),
+        ));
+        assert!(raised(&alerts, "T1543.002"), "{parent}: {alerts:?}");
+        let cut = RuleState::new().on_exec(&cut_exec(
+            301,
+            1,
+            "/usr/lib/dracut/dracut-install",
+            Some(parent),
+        ));
+        assert!(raised(&cut, "T1027.010"), "{parent}: {cut:?}");
+    }
+}
+
+#[test]
+fn a_long_command_line_inside_a_dracut_build_raises_no_truncation_alert() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_parent(
+        100,
+        1,
+        "/usr/bin/dracut",
+        None,
+        "dracut --force",
+    ));
+    // A direct child, and a grandchild (`xargs touch -h -m -c -r …`) whose parent is not the
+    // builder but sits in its tree.
+    let direct = cut_exec(
+        101,
+        100,
+        "/usr/lib/dracut/dracut-install",
+        Some("/bin/dracut"),
+    );
+    assert!(!raised(&state.on_exec(&direct), "T1027.010"));
+    state.on_exec(&exec_with_parent(
+        102,
+        100,
+        "/usr/bin/xargs",
+        Some("/bin/dracut"),
+        "xargs",
+    ));
+    let grandchild = cut_exec(103, 102, "/usr/bin/touch", Some("/usr/bin/xargs"));
+    assert!(!raised(&state.on_exec(&grandchild), "T1027.010"));
+}
+
+#[test]
+fn a_long_command_line_outside_a_build_or_from_an_untrusted_image_still_alerts() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_parent(
+        100,
+        1,
+        "/usr/bin/dracut",
+        None,
+        "dracut --force",
+    ));
+    // The same cut, from an image dropped in a temporary directory but run under the builder.
+    let dropped = cut_exec(101, 100, "/tmp/payload", Some("/bin/dracut"));
+    assert!(raised(&state.on_exec(&dropped), "T1027.010"));
+    let outside = cut_exec(201, 200, "/usr/bin/touch", Some("/usr/bin/bash"));
+    assert!(raised(&RuleState::new().on_exec(&outside), "T1027.010"));
 }

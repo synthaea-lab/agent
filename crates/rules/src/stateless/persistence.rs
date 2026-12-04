@@ -118,28 +118,38 @@ const SUDO: &str = "T1548.003";
 
 const AT_JOB: &str = "T1053.002";
 
-/// Debian's at(1) queue, under the cron spool: `at` writes one file per job there, which `atd`
-/// runs at its time. Measured on Debian 12 (at 3.2.5, lab 2026-12-03): `at` creates
-/// `atjobs/a<job><time>` with `O_WRONLY|O_CREAT|O_EXCL`, for root and for any user, and rewrites
-/// the queue's sequence counter `atjobs/.SEQ`; `atd` only reads a job file when it runs it, and
-/// writes the job's output under [`AT_OUTPUT_SPOOL`]. So a write to a job file is a job being
-/// scheduled, by whoever wrote it, and the dot files are the queue's own bookkeeping.
-/// RHEL's `/var/spool/at/` is not measured and not covered.
-const AT_JOB_SPOOL: &str = "/var/spool/cron/atjobs/";
+/// The at(1) queues: `at` writes one file per job there, which `atd` runs at its time. Measured
+/// on Debian 12 (at 3.2.5, lab 2026-12-03): `at` creates `atjobs/a<job><time>` with
+/// `O_WRONLY|O_CREAT|O_EXCL`, for root and for any user, and rewrites the queue's sequence
+/// counter `atjobs/.SEQ`; `atd` only reads a job file when it runs it, and writes the job's output
+/// under [`AT_OUTPUT_SPOOL`]. Measured on Rocky 9.7 (at 3.1.23, lab 2026-12-04): the same shape
+/// in RHEL's `/var/spool/at/` (`a0000101c8d7ed`, flags 705, as an ordinary user; `.SEQ` opened
+/// twice), whose output directory `/var/spool/at/spool/` is a subdirectory, so no job file name
+/// has a `/`. So a write to a job file is a job being scheduled, by whoever wrote it, and the dot
+/// files are the queue's own bookkeeping.
+const AT_JOB_SPOOLS: &[&str] = &["/var/spool/cron/atjobs/", "/var/spool/at/"];
 
 /// Where Debian's `atd` writes the output of the job it runs: not a schedule.
 const AT_OUTPUT_SPOOL: &str = "/var/spool/cron/atspool/";
+
+/// RHEL's output directory inside the queue, `/var/spool/at/spool`: a directory, not a job.
+const AT_OUTPUT_DIR: &str = "spool";
 
 /// The at(1) job `path` schedules, if it is a job file of the queue.
 fn at_job_location(path: &str) -> Option<Option<(&'static str, &'static str)>> {
     if path.contains(AT_OUTPUT_SPOOL) {
         return Some(None);
     }
-    let (_, name) = path.split_once(AT_JOB_SPOOL)?;
-    Some(
-        (!name.is_empty() && !name.starts_with('.') && !name.contains('/'))
-            .then_some((AT_JOB, AT_JOB_SPOOL)),
-    )
+    AT_JOB_SPOOLS.iter().find_map(|spool| {
+        let (_, name) = path.split_once(spool)?;
+        Some(
+            (!name.is_empty()
+                && !name.starts_with('.')
+                && !name.contains('/')
+                && name != AT_OUTPUT_DIR)
+                .then_some((AT_JOB, *spool)),
+        )
+    })
 }
 
 const COMPROMISE_HOST_SOFTWARE_BINARY: &str = "T1554";
