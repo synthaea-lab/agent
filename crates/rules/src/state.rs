@@ -119,7 +119,7 @@ pub struct RuleState {
     /// keeps, recomputed here because a detection engine must not depend on the correlator.
     /// LRU-bounded like `pid_image_path`.
     package_managers: BoundedMap<u32, Option<u64>>,
-    /// pid → generation of the processes of a Debian initramfs build: the builder's own exec,
+    /// pid → generation of the processes of an initramfs build (Debian's, dracut): the builder's own exec,
     /// each exec whose exec-time parent image is the builder ([`crate::stateless::is_initramfs_builder`]), that parent
     /// itself (the script, or the forked subshell it runs `cp` from, which never execs), and every
     /// exec under one of them (`find … -exec cp`). Their `cp -p` copies are not a timestomp. A
@@ -1026,6 +1026,7 @@ impl RuleState {
         self.proc_mem.on_exec(event);
         let lineage = self.record_lineage(event);
         alerts.extend(self.check_base64_decode(event, lineage));
+        alerts.extend(self.check_truncated_cmdline(event));
         alerts.extend(self.check_recon_burst(event, lineage));
         alerts.extend(self.check_security_discovery(event, lineage));
         alerts.extend(self.check_service_stop_burst(event, lineage));
@@ -1361,6 +1362,34 @@ impl RuleState {
     fn check_persistence_write(&self, event: &FileOpenEvent) -> Option<Alert> {
         let alert = crate::stateless::check_persistence_write(event)?;
         if self.lineage_rooted_in_package_manager((event.meta.pid, event.meta.process_generation)) {
+            return None;
+        }
+        // dracut assembles the image's root under `<tmp>/dracut.<id>/initramfs/`: every unit,
+        // udev rule and generator of the system is copied there, and nothing is installed. Both
+        // facts are needed: the writer is in the build's process tree (itself or its parent, as
+        // for a time request: the open can reach the rules before the writer's exec), and the
+        // path is the build's own staging tree, so a build cannot cover a write to the system.
+        if crate::stateless::is_initramfs_staging_path(&event.path)
+            && (self.in_initramfs_tree(event.meta.pid, event.meta.process_generation)
+                || self.in_initramfs_tree(event.meta.ppid, event.meta.parent_process_generation))
+        {
+            return None;
+        }
+        Some(alert)
+    }
+
+    /// T1027.010, a command line not captured whole
+    /// ([`check_truncated_cmdline`](crate::stateless::check_truncated_cmdline)), unless the exec
+    /// is part of an initramfs build: `dracut-install -a …` and `cp`/`touch` over a whole module
+    /// list carry 80 to 110 arguments and a few KB (lab, Rocky 9.7, 2026-12-04: 5 alerts). The
+    /// exec is read by image at a trusted system path and by its place in the build's process
+    /// tree, never by `comm`. Stateful, like the base64 decode, because it needs that tree.
+    fn check_truncated_cmdline(&self, event: &ExecEvent) -> Option<Alert> {
+        let alert = crate::stateless::check_truncated_cmdline(event)?;
+        let in_build = is_known_trusted(Some(event.image_path.as_str()))
+            && (crate::stateless::is_initramfs_builder(event.parent_image_path.as_deref())
+                || self.in_initramfs_tree(event.meta.ppid, event.meta.parent_process_generation));
+        if in_build {
             return None;
         }
         Some(alert)

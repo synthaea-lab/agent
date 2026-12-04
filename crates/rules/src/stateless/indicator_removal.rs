@@ -204,7 +204,13 @@ pub(crate) fn is_package_manager_comm(comm: &str) -> bool {
 /// hooks on Debian 12 (lab, 2026-12-03). The `cp`'s parent is a forked subshell of the script,
 /// with no exec of its own, so the recorded lineage cannot climb to it: the exec-time parent image
 /// (`ExecEvent::parent_image_path`) is what names it. `/etc/initramfs-tools/hooks/` (a local, root-
-/// written hook) is deliberately not trusted. dracut (RHEL) is not measured and not covered.
+/// written hook) is deliberately not trusted.
+///
+/// dracut (RHEL, Fedora) is the same shape (lab, Rocky 9.7, 2026-12-04): `dracut-install` copies
+/// every module and unit into `<tmp>/dracut.<id>/initramfs/` with explicit time requests (T1070.006
+/// ×208), and the build's `cp`, `sed`, `touch` and `dracut-install` itself are children of the
+/// script (`/usr/bin/dracut`, seen as `/bin/dracut`) or of its helpers under `/usr/lib/dracut/`.
+/// Only the shipped script and helpers are trusted, never `/etc/dracut.conf.d/`.
 #[must_use]
 pub(crate) fn is_initramfs_builder(image: Option<&str>) -> bool {
     let Some(path) = image.filter(|path| !path.is_empty()) else {
@@ -219,11 +225,62 @@ pub(crate) fn is_initramfs_builder(image: Option<&str>) -> bool {
         || INITRAMFS_HOOK_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
-/// The builder itself, before and after usrmerge.
-const INITRAMFS_BUILDERS: &[&str] = &["/usr/sbin/mkinitramfs", "/sbin/mkinitramfs"];
+/// The builders themselves, before and after usrmerge: initramfs-tools' `mkinitramfs` and dracut.
+const INITRAMFS_BUILDERS: &[&str] = &[
+    "/usr/sbin/mkinitramfs",
+    "/sbin/mkinitramfs",
+    "/usr/bin/dracut",
+    "/bin/dracut",
+];
 
-/// The hooks and scripts initramfs-tools ships.
-const INITRAMFS_HOOK_DIRS: &[&str] = &["/usr/share/initramfs-tools/"];
+/// The hooks and scripts initramfs-tools and dracut ship (`dracut-install`, `dracut-functions.sh`,
+/// the module scripts).
+const INITRAMFS_HOOK_DIRS: &[&str] = &["/usr/share/initramfs-tools/", "/usr/lib/dracut/"];
+
+/// Whether `path` lies in the staging tree of a dracut build, `<tmp>/dracut.<6 characters>/
+/// initramfs/…` with `<tmp>` one of the temporary directories dracut uses (`/var/tmp`, its default,
+/// `/tmp`, `/dev/shm`): the copy of the image's root dracut assembles before packing it. Every
+/// unit, udev rule and generator of the running system is copied there, so the path ends like a
+/// persistence location while nothing is installed. Read lexically: dracut links with relative
+/// targets (`…/sockets.target.wants/../systemd-journald-dev-log.socket`, lab 2026-12-04), so a
+/// `..` is followed, but one that would leave the tree refuses. A directory of that name anywhere
+/// else (under `/etc/systemd/system/`, in a home) is not a staging tree. The caller must also know
+/// that the writer belongs to the build ([`is_initramfs_builder`], the build's process tree), as
+/// a directory anyone can create under `/tmp` names no builder.
+#[must_use]
+pub(crate) fn is_initramfs_staging_path(path: &str) -> bool {
+    let Some(rest) = STAGING_TMP_DIRS
+        .iter()
+        .find_map(|dir| path.strip_prefix(dir))
+    else {
+        return false;
+    };
+    let mut components = rest.split('/');
+    let root_named = components.next().is_some_and(|component| {
+        component
+            .strip_prefix("dracut.")
+            .is_some_and(|id| id.len() == 6 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    }) && components.next() == Some("initramfs");
+    if !root_named {
+        return false;
+    }
+    // Depth below `initramfs/`: a `..` at depth 0 would name the staging root's parent.
+    let mut depth = 0_usize;
+    for component in components {
+        match component {
+            "" | "." => {}
+            ".." => match depth.checked_sub(1) {
+                Some(shallower) => depth = shallower,
+                None => return false,
+            },
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// The temporary directories a dracut build stages its image root in.
+const STAGING_TMP_DIRS: &[&str] = &["/var/tmp/", "/tmp/", "/dev/shm/"];
 
 /// Exact `comm` values (15 bytes at most: `unattended-upgr` is the kernel's own truncation of
 /// `unattended-upgrade`, a script run by an interpreter, so it never passes the image check and
