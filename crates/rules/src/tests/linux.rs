@@ -624,6 +624,54 @@ fn a_job_file_written_in_the_at_queue_is_t1053_002() {
 }
 
 #[test]
+fn a_job_file_written_in_rhels_at_queue_is_t1053_002() {
+    // Rocky 9.7 (lab, 2026-12-04): an ordinary user's `at` opens `/var/spool/at/a<job><time>`
+    // with flags 705 and `.SEQ` twice.
+    let alert = check_persistence_write(&file_open_event(
+        "/var/spool/at/a0000101c8d7ed",
+        O_WRONLY | O_CREAT,
+    ))
+    .expect("an at job was scheduled");
+    assert_eq!(alert.technique, "T1053.002");
+    assert!(
+        alert.message.contains("/var/spool/at/") && alert.message.contains("a0000101c8d7ed"),
+        "{}",
+        alert.message
+    );
+}
+
+#[test]
+fn rhels_at_queue_bookkeeping_and_output_directory_are_not_a_schedule() {
+    for path in [
+        "/var/spool/at/.SEQ",
+        "/var/spool/at/.lockfile",
+        "/var/spool/at/spool/a0000101c8d7ed",
+        "/var/spool/at/spool",
+        "/var/spool/at/",
+    ] {
+        assert!(
+            check_persistence_write(&file_open_event(path, O_WRONLY | O_CREAT)).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn reading_rhels_at_queue_does_not_alert() {
+    // `atd` reads a job when its time comes, `atq` and `atrm` list and open the directory.
+    for path in [
+        "/var/spool/at/a0000101c8d7ed",
+        "/var/spool/at/.",
+        "/var/spool/at",
+    ] {
+        assert!(
+            check_persistence_write(&file_open_event(path, O_RDONLY)).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn the_at_queues_own_files_and_the_jobs_output_are_not_a_schedule() {
     // `.SEQ` is the counter every `at` rewrites; atspool is where atd writes a job's output.
     for path in [
