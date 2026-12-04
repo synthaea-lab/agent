@@ -256,6 +256,67 @@ fn systemd_unit_flag_matches() {
     assert_eq!(alert.technique, "T1543.002");
 }
 
+// Regression (debian12, 2026-12-04): a timer scheduled by `systemd-run --on-active`, by
+// `--on-calendar`, by `systemd-run --user` or from a unit file pair was reported as T1543.002.
+
+#[test]
+fn a_new_timer_unit_starting_is_a_scheduled_job() {
+    for unit in [
+        "synthaea-t1053-1148-a.timer",
+        "run-r3c5a1e0.timer",
+        "backup.timer",
+    ] {
+        let alert = check_systemd_service_persistence(&file_open_event_systemd_unit(unit))
+            .expect("must alert on flagged event");
+        assert_eq!(alert.technique, "T1053.006", "{unit}");
+    }
+}
+
+#[test]
+fn a_service_a_socket_or_a_path_unit_stays_t1543_002() {
+    for unit in [
+        "backdoor.service",
+        "evil.socket",
+        "watch.path",
+        "timer.service",
+    ] {
+        let alert = check_systemd_service_persistence(&file_open_event_systemd_unit(unit))
+            .expect("must alert on flagged event");
+        assert_eq!(alert.technique, "T1543.002", "{unit}");
+    }
+}
+
+#[test]
+fn a_timer_unit_file_written_or_overridden_is_a_scheduled_job() {
+    for path in [
+        "/etc/systemd/system/evil.timer",
+        "/usr/lib/systemd/system/evil.timer",
+        "/etc/systemd/system/apt-daily.timer.d/override.conf",
+        "/root/.config/systemd/user/evil.timer",
+    ] {
+        let alert = check_persistence_write(&file_open_event(path, O_CREAT | O_WRONLY))
+            .expect("must alert");
+        assert_eq!(alert.technique, "T1053.006", "{path}");
+    }
+    let alert = check_persistence_write(&file_open_event(
+        "/etc/systemd/system/evil.service",
+        O_CREAT | O_WRONLY,
+    ))
+    .expect("must alert");
+    assert_eq!(alert.technique, "T1543.002");
+}
+
+#[test]
+fn a_timer_unit_file_renamed_into_place_is_a_scheduled_job() {
+    let rename = schema::FileRenameEvent {
+        old_path: "/tmp/evil.timer".to_string(),
+        new_path: "/etc/systemd/system/evil.timer".to_string(),
+        ..schema::fixtures::file_rename()
+    };
+    let alert = check_persistence_rename(&rename).expect("mv into the unit directory");
+    assert_eq!(alert.technique, "T1053.006");
+}
+
 #[test]
 fn systemd_unit_alert_carries_unit_name() {
     let event = file_open_event_systemd_unit("backdoor.service");

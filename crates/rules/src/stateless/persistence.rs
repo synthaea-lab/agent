@@ -16,6 +16,10 @@ use crate::{Alert, has_write_intent};
 const UNIX_SHELL_CONFIG_MODIFICATION: &str = "T1546.004";
 const CRON: &str = "T1053.003";
 const SYSTEMD_SERVICE: &str = "T1543.002";
+/// A systemd timer schedules a unit to run later or on a calendar: a scheduled job, not a
+/// service. Every timer the lab scheduled (a unit file pair, `systemd-run --on-active` and
+/// `--on-calendar`, as root and as a user) was reported as T1543.002 (debian12, 2026-12-04).
+const SYSTEMD_TIMER: &str = "T1053.006";
 const SSH_AUTHORIZED_KEYS: &str = "T1098.004";
 /// The paths added with the macOS sensor (#32) keep the original tag until their
 /// mapping is confirmed on that side (#495).
@@ -181,7 +185,30 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
         .iter()
         .find(|(_, pattern)| path.contains(*pattern))
         .copied()
+        .map(|(technique, pattern)| {
+            if technique == SYSTEMD_SERVICE && is_timer_unit_file(path) {
+                (SYSTEMD_TIMER, pattern)
+            } else {
+                (technique, pattern)
+            }
+        })
         .or_else(|| system_binary_location(path))
+}
+
+/// Whether a file of a systemd unit directory defines or overrides a timer: `<name>.timer`, or
+/// a drop-in under `<name>.timer.d/`.
+fn is_timer_unit_file(path: &str) -> bool {
+    path.ends_with(".timer") || path.contains(".timer.d/")
+}
+
+/// The technique of a systemd unit by its name: a timer schedules a job (T1053.006), any other
+/// unit is a service the host now runs (T1543.002).
+fn systemd_unit_technique(unit: &str) -> &'static str {
+    if unit.ends_with(".timer") {
+        SYSTEMD_TIMER
+    } else {
+        SYSTEMD_SERVICE
+    }
 }
 
 /// The alert for a write-intent open of a persistence location.
@@ -522,7 +549,9 @@ pub(crate) fn check_account_creation_persistence(event: &FileOpenEvent) -> Optio
 /// the Linux sibling of `check_service_install_persistence`'s Windows T1543.003.
 /// Flows through `FileOpenEvent` with `FLAG_PERSISTENCE_SYSTEMD_ARTIFACT`
 /// (distinct bit, so this never cross-fires with the three Windows persistence
-/// techniques off a single event).
+/// techniques off a single event). A `.timer` unit is T1053.006 instead: it schedules a job
+/// (`systemd-run --on-active`/`--on-calendar` starts one with no unit file anywhere a write
+/// rule watches).
 ///
 /// Unlike the Windows signal, this is an approximation, not a deterministic
 /// "just installed" fact: journald's `JOB_TYPE=start`/`JOB_RESULT=done` fires on
@@ -540,7 +569,7 @@ pub(crate) fn check_systemd_service_persistence(event: &FileOpenEvent) -> Option
         return None;
     }
     Some(Alert {
-        technique: "T1543.002",
+        technique: systemd_unit_technique(&event.path),
         severity: Severity::Medium,
         message: format!(
             "unit={} pid={}: systemd unit new on this host started — unit: {}",

@@ -36,6 +36,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1053.002 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1053.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1053.005 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_scheduled_task_system.yml` |
+| T1053.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/systemd_run_timer.yml` |
 | T1098.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1136.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1543.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
@@ -171,7 +172,6 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1040 | 3 | `sigma:rules/sigma/linux/network_sniffing.yml` |
 | T1046 | 3 | `rules:crates/rules/src/network_state.rs` |
 | T1048 | 3 | `rules:crates/rules/src/network_state.rs` |
-| T1053.006 | 3 | `sigma:rules/sigma/linux/systemd_run_timer.yml` |
 | T1055.008 | 3 | `rules:crates/rules/src/ptrace_state.rs` |
 | T1055.009 | 3 | `rules:crates/rules/src/proc_mem_state.rs` |
 | T1056.001 | 3 | `rules:crates/rules/src/input_capture.rs` |
