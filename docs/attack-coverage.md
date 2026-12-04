@@ -36,6 +36,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1053.002 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1053.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1053.005 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_scheduled_task_system.yml` |
+| T1053.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1098.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1136.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1543.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |

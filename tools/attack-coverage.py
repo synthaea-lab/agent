@@ -162,6 +162,7 @@ TECHNIQUE_TACTIC = {
     "T1053.002": "Persistence",
     "T1053.003": "Persistence",
     "T1053.005": "Persistence",
+    "T1053.006": "Persistence",
     "T1055": "Defense Evasion",
     "T1056.002": "Credential Access",
     "T1059": "Execution",

@@ -800,7 +800,7 @@ fn every_added_persistence_location_alerts_with_its_own_technique() {
         ("/lib/x86_64-linux-gnu/security/pam_evil.so", "T1556.003"),
         ("/usr/lib64/security/pam_evil.so", "T1556.003"),
         ("/usr/lib/systemd/system/evil.service", "T1543.002"),
-        ("/lib/systemd/system/evil.timer", "T1543.002"),
+        ("/lib/systemd/system/evil.timer", "T1053.006"),
         ("/etc/systemd/user/evil.service", "T1543.002"),
         ("/root/.config/systemd/user/evil.service", "T1543.002"),
         (
