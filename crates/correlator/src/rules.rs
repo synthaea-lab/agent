@@ -87,9 +87,17 @@ fn is_payload_file(path: &str) -> bool {
 
 /// Write of a payload file: write intent AND payload path/extension.
 /// The write-bit test lives in [`is_file_write`] — a single place.
-fn writes_payload_file(event: &Event) -> bool {
+///
+/// `browser` is true when the pid runs a browser image `policy::is_trusted_browser_image`
+/// vouches for: its own temporary files (`policy::is_browser_scratch_file`) are then not a
+/// payload. Nothing else is excused, so a write elsewhere in `/tmp` still counts.
+fn writes_payload_file(event: &Event, browser: bool) -> bool {
     match event {
-        Event::FileOpen(f) => is_file_write(event) && is_payload_file(&f.path),
+        Event::FileOpen(f) => {
+            is_file_write(event)
+                && is_payload_file(&f.path)
+                && !(browser && policy::is_browser_scratch_file(&f.path))
+        }
         _ => false,
     }
 }
@@ -103,11 +111,12 @@ pub(crate) fn rule_connect_filewrite(
     pid: u32,
     generation: Option<u64>,
     bus: &EventBus,
+    browser: bool,
 ) -> Option<CorrelationAlert> {
     let events: Vec<&Event> = bus.events_for_pid(pid, generation).collect();
 
     let has_connect = events.iter().any(|e| reaches_network_peer(e));
-    let has_filewrite = events.iter().any(|e| writes_payload_file(e));
+    let has_filewrite = events.iter().any(|e| writes_payload_file(e, browser));
 
     if has_connect && has_filewrite {
         Some(CorrelationAlert {
@@ -130,12 +139,13 @@ pub(crate) fn rule_spawn_connect_filewrite(
     pid: u32,
     generation: Option<u64>,
     bus: &EventBus,
+    browser: bool,
 ) -> Option<CorrelationAlert> {
     let events: Vec<&Event> = bus.events_for_pid(pid, generation).collect();
 
     let has_exec = events.iter().any(|e| matches!(e, Event::Exec(_)));
     let has_connect = events.iter().any(|e| reaches_network_peer(e));
-    let has_filewrite = events.iter().any(|e| writes_payload_file(e));
+    let has_filewrite = events.iter().any(|e| writes_payload_file(e, browser));
 
     if has_exec && has_connect && has_filewrite {
         Some(CorrelationAlert {

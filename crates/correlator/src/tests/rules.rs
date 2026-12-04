@@ -692,3 +692,122 @@ fn an_assembly_load_plus_the_sshd_probe_does_not_alert() {
     let alerts = engine.on_event(probe_connect(4262, 0, "", 2_000_000_000));
     assert!(alerts.is_empty(), "{alerts:?}");
 }
+
+// ── A browser's own scratch files are not a payload ─────────────────────────────────────
+//
+// Headless Chromium on Rocky 9.7 (2026-12-04): every start opens a few
+// `/tmp/.org.chromium.Chromium.XXXXXX` files, and a start that also resolves a name (a DNS
+// datagram, plus the port-0 connects of glibc's address selection) satisfied both the staging
+// and the dropper-chain rules, 4 runs in 15. Only that name, only for the captured image.
+
+const BROWSER_IMAGE: &str = "/usr/lib64/chromium-browser/chromium-browser";
+const BROWSER_LAUNCHER: &str = "/usr/bin/chromium-browser";
+const SCRATCH: &str = "/tmp/.org.chromium.Chromium.txt6uD";
+
+fn write_to(pid: u32, ts_ns: u64, path: &str) -> Event {
+    // O_RDWR | O_CREAT | O_EXCL, the flags mkstemp opens with (194 in the capture).
+    Event::FileOpen(FileOpenEvent {
+        meta: meta(pid, ts_ns),
+        path: path.to_string(),
+        flags: 0o2 | 0o100 | 0o200,
+    })
+}
+
+/// Drives a process through: exec of each image in `execs` (the launcher, then the browser),
+/// a DNS datagram, and one write per path in `writes`. Returns every alert raised.
+fn browser_alerts(execs: &[&str], writes: &[&str]) -> Vec<CorrelationAlert> {
+    let mut engine = CorrelationEngine::new();
+    let mut alerts = Vec::new();
+    let mut ts = 1_000_000_000;
+    for image in execs {
+        alerts.extend(engine.on_event(exec_with_meta(meta(77, ts), image)));
+        ts += 1_000_000;
+    }
+    alerts.extend(engine.on_event(udp_send_to(77, ts, 53)));
+    for path in writes {
+        ts += 1_000_000;
+        alerts.extend(engine.on_event(write_to(77, ts, path)));
+    }
+    alerts
+}
+
+#[test]
+fn a_browser_resolving_a_name_and_opening_its_scratch_files_raises_no_dropper_finding() {
+    // The launcher script execs the browser in place (same pid): the second exec is the image
+    // that writes the scratch files.
+    let alerts = browser_alerts(
+        &[BROWSER_LAUNCHER, BROWSER_IMAGE],
+        &[
+            SCRATCH,
+            "/tmp/.org.chromium.Chromium.JDwRkn",
+            "/tmp/.org.chromium.Chromium.dqquDH",
+        ],
+    );
+    assert!(
+        !has_dropper_finding(&alerts),
+        "the browser's own scratch files must not read as a payload: {alerts:?}"
+    );
+}
+
+#[test]
+fn the_same_scratch_name_written_by_another_image_still_raises_both_findings() {
+    // The name proves nothing: only the image does.
+    for image in ["/usr/bin/curl", "/tmp/chromium-browser", BROWSER_LAUNCHER] {
+        let alerts = browser_alerts(&[image], &[SCRATCH]);
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
+            "{image}: full chain: {alerts:?}"
+        );
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105"),
+            "{image}: staging: {alerts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_browser_pid_writing_anything_else_in_tmp_still_raises_both_findings() {
+    // The exemption is the file name, not the pid: a payload dropped by the browser process
+    // (a compromised renderer's helper, an extension) is still seen.
+    for payload in [
+        "/tmp/payload",
+        "/tmp/update.sh",
+        "/tmp/.org.chromium.Chromium.x.sh",
+        "/tmp/.org.chromium.Chromium.toolong1",
+        "/var/tmp/.org.chromium.Chromium.txt6uD",
+        "/dev/shm/.org.chromium.Chromium.txt6uD",
+    ] {
+        let alerts = browser_alerts(&[BROWSER_LAUNCHER, BROWSER_IMAGE], &[SCRATCH, payload]);
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
+            "{payload}: full chain: {alerts:?}"
+        );
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105"),
+            "{payload}: staging: {alerts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_browser_that_execs_into_another_image_loses_the_exemption() {
+    // Re-exec clearing, as for the package manager: a shell the browser process execs into is
+    // a different image, and the scratch name it then writes counts again.
+    let alerts = browser_alerts(&[BROWSER_IMAGE, "/bin/sh"], &[SCRATCH]);
+    assert!(
+        alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
+        "{alerts:?}"
+    );
+}
+
+#[test]
+fn a_copy_of_the_browser_outside_its_install_path_is_not_trusted() {
+    for image in [
+        "/tmp/usr/lib64/chromium-browser/chromium-browser",
+        "/home/alice/chromium-browser",
+        "/usr/lib64/chromium-browser/chromium-browser.bak",
+    ] {
+        let alerts = browser_alerts(&[image], &[SCRATCH]);
+        assert!(has_dropper_finding(&alerts), "{image}: {alerts:?}");
+    }
+}
