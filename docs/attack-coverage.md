@@ -66,6 +66,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1027 | 3 | `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
 | T1036 | 3 | `sigma:rules/sigma/linux/interactive_bash_child.yml`, `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml` |
 | T1036.005 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
+| T1036.006 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1055 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/lsass.rs`, `rules:crates/rules/src/remote_thread.rs`, `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1070.001 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/windows/eventlog_cleared.yml` |
 | T1070.002 | 3 | `rules:crates/rules/src/stateless/indicator_removal.rs`, `sigma:rules/sigma/linux/syslog_cleared.yml` |
