@@ -157,6 +157,18 @@ alone:
   cleanly. The one exception is a **package manager**, which does download+spawn+write by
   nature: these two rules are gated off a package-manager image at a trusted path, the same
   provenance as its kill shield (see [Why a package manager is kill-shielded](#why-a-package-manager-is-kill-shielded)).
+- **A browser's own scratch files are not a payload.** Every Chromium start opens a few
+  `/tmp/.org.chromium.Chromium.XXXXXX` files, and a start that also resolves a name (a DNS
+  datagram, plus the port-0 connects of glibc's address selection) satisfied both rules in 4
+  runs of 15 of `benign-browser-headless` (Rocky 9.7, 2026-12-04). For a pid whose exec image is
+  [`policy::is_trusted_browser_image`](../crates/policy/src/lib.rs) (an exact path, symlink
+  resolved; one line per captured image), a write to
+  [`policy::is_browser_scratch_file`](../crates/policy/src/lib.rs) (directly under `/tmp`, that
+  prefix, exactly six `mkstemp` characters) is left out of the payload-write leg. Nothing else is
+  excused: any other write by the same pid counts, the same name written by another image counts,
+  and a re-exec into a different image clears the pid, as for a package manager. Not covered,
+  because no capture shows their image and file names: Debian's and Ubuntu's Chromium, the
+  Chromium Snap, Chrome, Edge, Brave. They keep the false positive until a capture adds a line.
 - **The scenarios keep their other detections.** `beacon`/`respawn-beacon` still raise
   `check_beacon` (`T1071/T1041`) and the listener drift (`T1571`); `bind-shell` keeps
   `T1571`; `dropper-chain`/`download-exec` keep their `T1105*` combination alerts;

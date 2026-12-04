@@ -181,6 +181,13 @@ pub struct CorrelationEngine {
     /// lifecycle and re-exec clearing as `service_mains`: an image that no longer qualifies
     /// drops the pid, so a shell or payload the installer execs into is not shielded.
     package_managers: BoundedMap<u32, Option<u64>>,
+    /// Pids whose `ExecEvent` showed a browser image from `policy::is_trusted_browser_image`
+    /// at its exact path. Read by the staging and dropper-chain rules to leave the browser's own
+    /// scratch files (`policy::is_browser_scratch_file`) out of their payload-write leg, and
+    /// nothing else: every other write of the same pid still counts. Provenance, not evidence,
+    /// same lifecycle and re-exec clearing as `package_managers`: a launcher script that execs
+    /// the browser in place sets it, a browser that execs into something else clears it.
+    trusted_browsers: BoundedMap<u32, Option<u64>>,
 }
 
 /// Why the kill gate must not terminate a process on a Bayesian crossing alone: what
@@ -259,6 +266,7 @@ impl CorrelationEngine {
             service_mains: BoundedMap::new(ENTITY_CAP),
             login_sessions: BoundedMap::new(ENTITY_CAP),
             package_managers: BoundedMap::new(ENTITY_CAP),
+            trusted_browsers: BoundedMap::new(ENTITY_CAP),
         }
     }
 
@@ -406,6 +414,15 @@ impl CorrelationEngine {
             self.package_managers.insert(pid, generation);
         } else {
             self.package_managers.remove(&pid);
+        }
+
+        // A browser at its captured path (`policy::is_trusted_browser_image`), judged on the
+        // resolved image like the package manager above. Re-exec clearing: the launcher script
+        // `/usr/bin/chromium-browser` is not one, the binary it execs in place is.
+        if policy::is_trusted_browser_image(exec.resolved_image_path()) {
+            self.trusted_browsers.insert(pid, generation);
+        } else {
+            self.trusted_browsers.remove(&pid);
         }
     }
 
@@ -681,6 +698,15 @@ impl CorrelationEngine {
     /// image and is not one.
     fn is_package_manager(&self, pid: u32, generation: Option<u64>) -> bool {
         self.package_managers
+            .peek(&pid)
+            .is_some_and(|&recorded| same_generation(recorded, generation))
+    }
+
+    /// Whether `pid` runs a browser image `policy::is_trusted_browser_image` vouches for, for
+    /// the incarnation asked about. Gates only the browser's own scratch files out of the
+    /// staging and dropper-chain rules' payload-write leg.
+    fn is_trusted_browser(&self, pid: u32, generation: Option<u64>) -> bool {
+        self.trusted_browsers
             .peek(&pid)
             .is_some_and(|&recorded| same_generation(recorded, generation))
     }
@@ -961,12 +987,19 @@ impl CorrelationEngine {
         // manager, still firing for a shell or unknown image (a real dropper, and a payload
         // the installer execs into). A noise gate on a surfaced finding, not the kill
         // decision — that is the shield, enforced separately in the sink.
+        //
+        // A browser's own scratch files in /tmp (`policy::is_browser_scratch_file`) are not a
+        // payload: with a DNS lookup in the same window they made a headless Chromium start
+        // read as a dropper in 4 runs of 15 (Rocky 9.7, 2026-12-04). Only that file name, only
+        // for a pid running the captured browser image; any other write by the same pid, and
+        // the same name written by any other image, still counts.
+        let browser = self.is_trusted_browser(pid, generation);
         if !self.is_package_manager(pid, generation) {
-            if let Some(alert) = rule_spawn_connect_filewrite(pid, generation, &self.bus) {
+            if let Some(alert) = rule_spawn_connect_filewrite(pid, generation, &self.bus, browser) {
                 push_once(&mut self.fired, "spawn_connect_filewrite", alert);
             }
 
-            if let Some(alert) = rule_connect_filewrite(pid, generation, &self.bus) {
+            if let Some(alert) = rule_connect_filewrite(pid, generation, &self.bus, browser) {
                 push_once(&mut self.fired, "connect_filewrite", alert);
             }
         }

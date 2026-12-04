@@ -478,6 +478,51 @@ pub fn is_portless_connect(dport: u16) -> bool {
     dport == 0
 }
 
+/// Main executables of the browsers whose own scratch files [`is_browser_scratch_file`]
+/// recognises, compared exactly (Linux paths are case-sensitive). One line per image, added
+/// once a lab capture shows both the image and the scratch name it writes.
+///
+/// Captured: Chromium 156 from the EPEL/RHEL package on Rocky Linux 9.7, 2026-12-04, from the
+/// `exec` events of a headless render: the launcher script `/usr/bin/chromium-browser`
+/// re-execs this binary in place (same pid), so the image that writes the scratch file is this
+/// one. Not captured, hence not here: Debian's and Ubuntu's `/usr/lib/chromium/chromium`, the
+/// Chromium Snap, Chrome, Edge, Brave (each may name its scratch files differently).
+const BROWSER_SCRATCH_IMAGES: &[&str] = &["/usr/lib64/chromium-browser/chromium-browser"];
+
+/// The directory and name prefix of the temporary files Chromium opens itself
+/// (`mkstemp(".org.chromium.Chromium.XXXXXX")`), captured with the image above.
+const BROWSER_SCRATCH_PREFIX: &str = "/tmp/.org.chromium.Chromium.";
+
+/// Characters `mkstemp` fills `XXXXXX` with.
+const BROWSER_SCRATCH_SUFFIX_LEN: usize = 6;
+
+/// Whether `image` is a browser build one of [`BROWSER_SCRATCH_IMAGES`] lists, at the exact
+/// path (the symlink-resolved image where the sensor has it). Provenance, not evidence: a copy
+/// of the browser under `/tmp` or `$HOME`, or a binary named like it, is not one.
+#[must_use]
+pub fn is_trusted_browser_image(image: &str) -> bool {
+    BROWSER_SCRATCH_IMAGES.contains(&image)
+}
+
+/// Whether `path` is one of the temporary files a browser opens for its own use: directly under
+/// `/tmp`, named `.org.chromium.Chromium.` followed by exactly six ASCII letters or digits.
+/// A hidden file in `/tmp` with a script or executable extension, or in a subdirectory, does
+/// not match. Only meaningful for a process [`is_trusted_browser_image`] vouches for: the
+/// name alone proves nothing, anyone can create a file that name.
+///
+/// Why it exists: every Chromium start creates a few of these, and a start that also resolves
+/// a name (a DNS datagram) satisfies the correlator's staging and dropper-chain rules (payload
+/// write in a temporary directory plus a network leg), 4 runs in 15 of the headless-browser
+/// scenario on Rocky 9.7. The files are never executed.
+#[must_use]
+pub fn is_browser_scratch_file(path: &str) -> bool {
+    path.strip_prefix(BROWSER_SCRATCH_PREFIX)
+        .is_some_and(|suffix| {
+            suffix.len() == BROWSER_SCRATCH_SUFFIX_LEN
+                && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// Expected parent processes for commonly-impersonated Windows system processes.
 ///
 /// Returns the allowed parent `comm` values (basename, case-insensitive) for a
@@ -1076,6 +1121,66 @@ mod exclusion_tests {
                 *shielded,
                 "{path}: {why}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod browser_scratch_tests {
+    use super::{is_browser_scratch_file, is_trusted_browser_image};
+
+    #[test]
+    fn the_captured_chromium_image_is_trusted_at_its_exact_path_only() {
+        assert!(is_trusted_browser_image(
+            "/usr/lib64/chromium-browser/chromium-browser"
+        ));
+        for image in [
+            "/usr/bin/chromium-browser",
+            "/tmp/chromium-browser",
+            "/home/alice/chromium-browser",
+            "/tmp/usr/lib64/chromium-browser/chromium-browser",
+            "/usr/lib64/chromium-browser/chromium-browser2",
+            "/usr/lib64/chromium-browser/chrome_crashpad_handler",
+            "/usr/bin/python3",
+            "",
+        ] {
+            assert!(!is_trusted_browser_image(image), "{image}");
+        }
+    }
+
+    #[test]
+    fn the_browsers_own_mkstemp_names_are_scratch_files() {
+        // Names read from the events of a headless render, Rocky 9.7, 2026-12-04.
+        for path in [
+            "/tmp/.org.chromium.Chromium.txt6uD",
+            "/tmp/.org.chromium.Chromium.JDwRkn",
+            "/tmp/.org.chromium.Chromium.WZHgG0",
+        ] {
+            assert!(is_browser_scratch_file(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn anything_else_under_tmp_is_not_a_scratch_file() {
+        for path in [
+            // The suffix is exactly the six characters mkstemp fills in.
+            "/tmp/.org.chromium.Chromium.",
+            "/tmp/.org.chromium.Chromium.abc",
+            "/tmp/.org.chromium.Chromium.abcdefg",
+            "/tmp/.org.chromium.Chromium.abc.sh",
+            "/tmp/.org.chromium.Chromium.ab/cd",
+            "/tmp/.org.chromium.Chromium.ab.exe",
+            // Directly under /tmp, hidden, that exact prefix.
+            "/tmp/sub/.org.chromium.Chromium.txt6uD",
+            "/var/tmp/.org.chromium.Chromium.txt6uD",
+            "/dev/shm/.org.chromium.Chromium.txt6uD",
+            "/tmp/org.chromium.Chromium.txt6uD",
+            "/tmp/.org.chromium.chromium.txt6uD",
+            "/tmp/.com.google.Chrome.txt6uD",
+            "/tmp/payload",
+            "",
+        ] {
+            assert!(!is_browser_scratch_file(path), "{path}");
         }
     }
 }
