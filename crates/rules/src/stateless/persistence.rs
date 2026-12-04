@@ -27,7 +27,8 @@ const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
 /// vendor unit, `/etc/skel/.bashrc`), so `RuleState` reports a write only when the writer's
 /// lineage holds no package manager (`RuleState::check_persistence_write`). A malicious
 /// package installs through that same path: that is T1546.016, not watched here. Windows
-/// persistence arrives with registry telemetry (M3).
+/// persistence arrives with registry telemetry (M3). The system binary directories (T1554) are
+/// matched by segments after this list ([`SYSTEM_BINARY_DIRECTORIES`]).
 const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (UNIX_SHELL_CONFIG_MODIFICATION, ".bashrc"),
     // zsh config is the same technique as bash's, and zsh runs on Linux as much as
@@ -137,6 +138,39 @@ fn at_job_location(path: &str) -> Option<Option<(&'static str, &'static str)>> {
     )
 }
 
+const COMPROMISE_HOST_SOFTWARE_BINARY: &str = "T1554";
+
+/// The directories of the programs the distribution ships, as path segments, with the form an
+/// alert shows. An intruder with root trojans a binary every user or service runs (`sshd`,
+/// `sudo`, `ls`) by writing over it, or swaps it atomically by renaming a staged copy over it;
+/// dpkg and rpm write here on every upgrade, which the package-manager lineage gate covers.
+/// `/bin` and `/sbin` are the same directories on a merged-`/usr` system, but not on an older
+/// one, and the sensor reports the path as the writer spelled it.
+///
+/// Only a file directly in the directory: the open cannot tell a new file from an existing one,
+/// so a program an administrator installs there by hand (`install`, `make install` with
+/// `PREFIX=/usr`) is reported too. `/usr/local/bin`, which is the administrator's, and the
+/// libraries under `/usr/lib` are not watched: how often legitimate software writes there
+/// outside a package manager is not measured.
+const SYSTEM_BINARY_DIRECTORIES: &[(&[&str], &str)] = &[
+    (&["usr", "bin"], "/usr/bin/"),
+    (&["usr", "sbin"], "/usr/sbin/"),
+    (&["bin"], "/bin/"),
+    (&["sbin"], "/sbin/"),
+];
+
+/// The system binary directory `path` names a file of, read lexically
+/// ([`crate::lexical_path::absolute_segments`]) so that `/usr/bin/./sshd`, `/usr//bin/sshd` or
+/// `/proc/self/root/usr/bin/sshd` is that file too. A relative path is not judged.
+fn system_binary_location(path: &str) -> Option<(&'static str, &'static str)> {
+    let segments = crate::lexical_path::absolute_segments(path)?;
+    let (_, directory) = segments.split_last()?;
+    SYSTEM_BINARY_DIRECTORIES
+        .iter()
+        .find(|(segments, _)| *segments == directory)
+        .map(|(_, shown)| (COMPROMISE_HOST_SOFTWARE_BINARY, *shown))
+}
+
 /// The first persistence location `path` holds, with its technique.
 fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
     // Before the list: the at spool is under the cron spool, which the cron entry matches.
@@ -147,6 +181,7 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
         .iter()
         .find(|(_, pattern)| path.contains(*pattern))
         .copied()
+        .or_else(|| system_binary_location(path))
 }
 
 /// The alert for a write-intent open of a persistence location.

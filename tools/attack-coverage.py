@@ -200,6 +200,7 @@ TECHNIQUE_TACTIC = {
     "T1552.001": "Credential Access",
     "T1552.004": "Credential Access",
     "T1553.005": "Defense Evasion",
+    "T1554": "Persistence",
     "T1555.001": "Credential Access",
     "T1556.003": "Credential Access",
     "T1555.003": "Credential Access",
