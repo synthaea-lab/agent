@@ -527,6 +527,26 @@ pub(crate) fn reader_image<'a>(
         .or_else(|| PidFact::current(pid_image_path, meta.ppid, meta.parent_process_generation))
 }
 
+/// Whether `event` is a read of a shadow file by a process whose own exec has not reached the
+/// rules yet, so that the exclusions of [`CredentialReads::check`], all read from the reader's
+/// image, cannot be applied. Such a read waits for the exec
+/// (`RuleState::take_due_shadow_reads`): `dpkg-preconfigure` read `/etc/shadow` 19 events
+/// before its exec arrived during an `apt-get install` and raised T1003.008, judged by its
+/// parent's image (benign-apt-install, debian12, 2026-12-04).
+pub(crate) fn shadow_read_waits_for_exec(
+    event: &FileOpenEvent,
+    pid_image_path: &BoundedMap<u32, PidFact>,
+) -> bool {
+    can_read(event.flags)
+        && classify(&event.path) == Some(CredFile::Shadow)
+        && PidFact::current(
+            pid_image_path,
+            event.meta.pid,
+            event.meta.process_generation,
+        )
+        .is_none()
+}
+
 /// Whether `pid`'s own name, or its parent's, is a web or database service: a daemon with
 /// no business in a user's credential files, and the process a webshell runs under. The
 /// name comes from the exec table, not from the event's `comm`, which is the thread's
