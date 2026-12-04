@@ -4,27 +4,17 @@ Synthaea is security software. A vulnerability here is not an inconvenience — 
 every endpoint running the agent, at the highest privilege level on the machine. We treat reports
 accordingly.
 
-> [!IMPORTANT]
-> **Placeholders to fill before the repository goes public.** The contact address and PGP key
-> below are not yet provisioned. A security policy that points nowhere is worse than none, because
-> it convinces a reporter they've disclosed responsibly when nobody received it.
->
-> - [ ] Provision `security@<domain>` and route it to a monitored, access-controlled inbox
-> - [ ] Publish a PGP key and record its fingerprint here
-> - [ ] Enable GitHub Private Vulnerability Reporting on the repository
-> - [ ] Register for CVE assignment (GitHub is a CNA and can issue CVEs for this repo)
-
 ---
 
 ## Reporting a vulnerability
 
 **Do not open a public issue.**
 
-Preferred: **GitHub Private Vulnerability Reporting** — the *Security* tab → *Report a
-vulnerability*. It's private, threaded, and gives us a path to a CVE.
+Use **GitHub Private Vulnerability Reporting**: the *Security* tab, then
+[*Report a vulnerability*](https://github.com/synthaea-lab/agent/security/advisories/new). It's
+private, threaded, and gives us a path to a CVE, requested from GitHub on the advisory.
 
-Alternative: email **security@\<domain\>**, encrypted with our PGP key (fingerprint: *TBD*) if the
-report contains exploit detail.
+There is no security e-mail address or PGP key yet: this is the only private channel.
 
 Please include, to whatever extent you have it:
 
