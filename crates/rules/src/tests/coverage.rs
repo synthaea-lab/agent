@@ -570,3 +570,61 @@ fn sourceless_local_failures_burst_under_their_own_key() {
     assert_eq!(alerts.len(), 1);
     assert!(alerts[0].message.contains("local"));
 }
+
+// --- T1036.006 space after filename ----------------------------------------
+
+fn space_after_filename_alerts(image_path: &str) -> Vec<crate::Alert> {
+    evaluate_exec(&exec_with_path(image_path, "irrelevant"))
+        .into_iter()
+        .filter(|alert| alert.technique == "T1036.006")
+        .collect()
+}
+
+#[test]
+fn a_program_named_like_a_document_with_a_trailing_space_alerts() {
+    for path in [
+        "/home/app/Downloads/report.txt ",
+        "/tmp/x/invoice.pdf\u{a0}",
+        "/tmp/x/photo.jpg\t",
+        "/tmp/x/notes\u{2009}",
+        "relative/report.txt ",
+    ] {
+        let alerts = space_after_filename_alerts(path);
+        assert_eq!(alerts.len(), 1, "{path:?}: {alerts:?}");
+    }
+}
+
+#[test]
+fn the_alert_names_the_hidden_character_and_shows_the_path_quoted() {
+    let alerts = space_after_filename_alerts("/tmp/x/report.txt ");
+    assert!(
+        alerts[0].message.contains("\u{20}"),
+        "{}",
+        alerts[0].message
+    );
+    assert!(
+        alerts[0].message.contains("\"/tmp/x/report.txt \""),
+        "{}",
+        alerts[0].message
+    );
+}
+
+#[test]
+fn ordinary_program_names_do_not_alert() {
+    for path in [
+        "/usr/bin/ls",
+        "/opt/My App/bin/app",
+        "/tmp/x/report.txt.sh",
+        "/home/app/bin/ tool",
+        "/tmp/x/",
+        "",
+    ] {
+        assert!(space_after_filename_alerts(path).is_empty(), "{path:?}");
+    }
+}
+
+#[test]
+fn a_name_of_only_whitespace_is_left_to_other_rules() {
+    // A path that ends in a separator then spaces has no visible name to disguise.
+    assert!(space_after_filename_alerts("/tmp/x/   ").is_empty());
+}

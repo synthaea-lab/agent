@@ -18,7 +18,8 @@ pub(crate) use command_and_control::{check_doh_dot_connection, check_service_unu
 pub(crate) use credential_access::check_kerberos_from_non_lsass;
 pub use credential_access::evaluate_kerberos_delegation_failure;
 pub(crate) use defense_evasion::{
-    check_alternate_data_stream_write, check_masquerading, check_truncated_cmdline,
+    check_alternate_data_stream_write, check_masquerading, check_space_after_filename,
+    check_truncated_cmdline,
 };
 pub use defense_evasion::{evaluate_process_vm_write, evaluate_raw_volume_open};
 pub(crate) use execution::{
@@ -61,6 +62,7 @@ pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
     check_encoded_powershell(event)
         .into_iter()
         .chain(check_masquerading(event))
+        .chain(check_space_after_filename(event))
         .chain(check_recovery_inhibit(event))
         .chain(check_log_clear_exec(event))
         .chain(check_event_logging_disable_exec(event))

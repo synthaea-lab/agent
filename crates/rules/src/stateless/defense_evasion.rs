@@ -339,6 +339,35 @@ pub(crate) fn check_masquerading(event: &ExecEvent) -> Option<Alert> {
     })
 }
 
+/// T1036.006 — Masquerading: Space after Filename. An executable whose file name ends in a
+/// whitespace character (`report.txt `, `invoice.pdf\u{a0}`): a file manager or a listing
+/// shows the name as a document, while the kernel runs it as the program it is. No
+/// distribution or toolchain ships a program named that way, so the name alone is the signal.
+///
+/// Whitespace is Unicode's (`char::is_whitespace`): the no-break and typographic spaces hide
+/// as well as an ASCII space. A zero-width character (U+200B, U+FEFF) is not whitespace and is
+/// not caught here. Windows strips trailing spaces from Win32 paths, so this is a Unix-side
+/// signal in practice.
+#[must_use]
+pub(crate) fn check_space_after_filename(event: &ExecEvent) -> Option<Alert> {
+    let path = &event.image_path;
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let last = name.chars().next_back()?;
+    if !last.is_whitespace() || name.trim().is_empty() {
+        return None;
+    }
+    Some(Alert {
+        technique: "T1036.006",
+        severity: Severity::High,
+        message: format!(
+            "pid={} comm={}: program whose file name ends in whitespace ({}): {path:?}",
+            event.meta.pid,
+            event.meta.comm,
+            last.escape_unicode(),
+        ),
+    })
+}
+
 /// T1055 — Process Injection: `process_vm_writev(2)` into another process. One call copies
 /// a whole buffer into the target's address space, with no attach and no stop, so the
 /// ptrace rule ([`crate::RuleState::on_ptrace`]) never sees it: it is the write half of
