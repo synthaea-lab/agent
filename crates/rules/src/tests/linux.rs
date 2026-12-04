@@ -1014,6 +1014,105 @@ fn dpkg_renaming_its_dpkg_new_file_in_place_is_not_reported() {
     );
 }
 
+// ── system binaries (T1554, lab 2026-12-04: nothing raised before) ──────────
+
+#[test]
+fn a_write_over_a_system_binary_is_t1554() {
+    for (path, shown) in [
+        ("/usr/bin/ls", "/usr/bin/"),
+        ("/usr/sbin/sshd", "/usr/sbin/"),
+        ("/bin/su", "/bin/"),
+        ("/sbin/init", "/sbin/"),
+    ] {
+        let alerts = all_file_open_alerts(&write_by(4242, path));
+        assert_eq!(alerts.len(), 1, "{path}: {alerts:?}");
+        assert_eq!(alerts[0].technique, "T1554", "{path}");
+        assert!(alerts[0].message.contains(shown), "{}", alerts[0].message);
+    }
+}
+
+#[test]
+fn a_system_binary_spelled_another_way_is_still_t1554() {
+    for path in [
+        "/usr/bin/./sshd",
+        "/usr//sbin/sshd",
+        "/usr/lib/../bin/sudo",
+        "/proc/self/root/usr/sbin/sshd",
+    ] {
+        let alerts = all_file_open_alerts(&write_by(4242, path));
+        assert!(raised(&alerts, "T1554"), "{path}: {alerts:?}");
+    }
+}
+
+#[test]
+fn a_write_beside_or_below_the_system_binary_directories_is_not_t1554() {
+    for path in [
+        "/usr/local/bin/tool",
+        "/home/app/bin/tool",
+        "/home/app/.local/bin/tool",
+        "/usr/lib/x86_64-linux-gnu/libz.so.1",
+        "/usr/bin/subdir/tool",
+        "/usr/bin/../../tmp/x/sh",
+        "usr/bin/ls",
+    ] {
+        let alerts = all_file_open_alerts(&write_by(4242, path));
+        assert!(!raised(&alerts, "T1554"), "{path}: {alerts:?}");
+    }
+}
+
+#[test]
+fn running_or_reading_a_system_binary_does_not_alert() {
+    assert!(all_file_open_alerts(&file_open_event("/usr/sbin/sshd", O_RDONLY)).is_empty());
+}
+
+#[test]
+fn dpkg_unpacking_a_system_binary_is_silent() {
+    // dpkg writes `<binary>.dpkg-new` itself, then renames it over the binary.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --unpack openssh-server.deb",
+    ));
+    let alerts = state.on_file_open(&write_by(100, "/usr/sbin/sshd.dpkg-new"));
+    assert!(!raised(&alerts, "T1554"), "{alerts:?}");
+    assert!(
+        check_persistence_rename(&rename_event("/usr/sbin/sshd.dpkg-new", "/usr/sbin/sshd"))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_shell_writing_over_a_system_binary_alerts_through_the_state() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        400,
+        1,
+        "cp",
+        "/usr/bin/cp",
+        "cp x /usr/sbin/sshd",
+    ));
+    let alerts = state.on_file_open(&write_by(400, "/usr/sbin/sshd"));
+    assert!(raised(&alerts, "T1554"), "{alerts:?}");
+}
+
+#[test]
+fn a_binary_staged_elsewhere_and_renamed_over_a_system_binary_is_t1554() {
+    let alert = check_persistence_rename(&rename_event("/var/tmp/sshd", "/usr/sbin/sshd"))
+        .expect("mv swaps the binary atomically");
+    assert_eq!(alert.technique, "T1554");
+    assert!(alert.message.contains("/var/tmp/sshd -> /usr/sbin/sshd"));
+}
+
+#[test]
+fn a_binary_moved_from_one_system_binary_directory_to_another_is_t1554() {
+    let alert = check_persistence_rename(&rename_event("/usr/bin/evil", "/usr/sbin/sshd"))
+        .expect("a new directory");
+    assert_eq!(alert.technique, "T1554");
+}
+
 // ── T1190 mysqld/mariadbd write outside datadir (issue #478) ───────────────
 // Driven through `RuleState`: the rule resolves the process name from the pid
 // (#498 review), so a stateless call with a hand-written `comm` is exactly the
