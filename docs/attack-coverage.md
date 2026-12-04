@@ -45,6 +45,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1546.017 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1547.013 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1547.015 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1554 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 
 ## Privilege Escalation
 
