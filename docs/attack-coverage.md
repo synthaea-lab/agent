@@ -36,7 +36,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1053.002 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1053.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1053.005 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_scheduled_task_system.yml` |
-| T1053.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1053.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/systemd_run_timer.yml` |
 | T1098.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1136.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1543.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
@@ -194,6 +194,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1486 | 3 | `rules:crates/rules/src/impact_state.rs` |
 | T1496 | 3 | `sigma:rules/sigma/linux/crypto_miner_arguments.yml` |
 | T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
+| T1531 | 3 | `sigma:rules/sigma/linux/account_locked.yml` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1552.003 | 3 | `sigma:rules/sigma/linux/shell_history_read.yml` |
 | T1557 | 3 | `rules:crates/rules/src/ntlm.rs` |
@@ -205,6 +206,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1562 | 3 | `rules:crates/rules/src/drift_state.rs` |
 | T1562.002 | 3 | `rules:crates/rules/src/stateless/impair_defenses.rs` |
 | T1564 | 3 | `sigma:rules/sigma/linux/proc_mounted_hidepid.yml` |
+| T1564.001 | 3 | `sigma:rules/sigma/linux/hidden_temp_exec.yml` |
 | T1564.004 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1572 | 3 | `sigma:rules/sigma/linux/ssh_tunnel_no_shell.yml`, `sigma:rules/sigma/linux/tunnel_tool.yml` |
 | T1588.002 | 3 | `sigma:rules/sigma/linux/offensive_tool_executed.yml` |
