@@ -195,6 +195,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1496 | 3 | `sigma:rules/sigma/linux/crypto_miner_arguments.yml` |
 | T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
 | T1531 | 3 | `sigma:rules/sigma/linux/account_locked.yml` |
+| T1539 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1552.003 | 3 | `sigma:rules/sigma/linux/shell_history_read.yml` |
 | T1557 | 3 | `rules:crates/rules/src/ntlm.rs` |

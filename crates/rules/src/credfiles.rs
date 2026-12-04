@@ -28,8 +28,10 @@ pub(crate) enum CredFile {
     HomeCredentials,
     /// A macOS keychain database: T1555.001.
     Keychain,
-    /// A macOS browser's saved logins, cookies or autofill store: T1555.003.
-    BrowserStore,
+    /// A browser's saved logins, the key that decrypts them, or its autofill store: T1555.003.
+    BrowserLogins,
+    /// A browser's cookie store, which holds its live web sessions: T1539.
+    BrowserCookies,
 }
 
 /// Named constants, not literals inside a `match`: `tools/attack-coverage.py` reads a
@@ -38,7 +40,8 @@ const SHADOW_TECHNIQUE: &str = "T1003.008";
 const PRIVATE_KEY_TECHNIQUE: &str = "T1552.004";
 const HOME_CREDENTIALS_TECHNIQUE: &str = "T1552.001";
 const KEYCHAIN_TECHNIQUE: &str = "T1555.001";
-const BROWSER_STORE_TECHNIQUE: &str = "T1555.003";
+const BROWSER_LOGINS_TECHNIQUE: &str = "T1555.003";
+const BROWSER_COOKIES_TECHNIQUE: &str = "T1539";
 
 impl CredFile {
     pub(crate) fn technique(self) -> &'static str {
@@ -47,7 +50,8 @@ impl CredFile {
             Self::PrivateKey => PRIVATE_KEY_TECHNIQUE,
             Self::HomeCredentials => HOME_CREDENTIALS_TECHNIQUE,
             Self::Keychain => KEYCHAIN_TECHNIQUE,
-            Self::BrowserStore => BROWSER_STORE_TECHNIQUE,
+            Self::BrowserLogins => BROWSER_LOGINS_TECHNIQUE,
+            Self::BrowserCookies => BROWSER_COOKIES_TECHNIQUE,
         }
     }
 }
@@ -85,131 +89,63 @@ const MACOS_KEYCHAIN_FILES: &[&[&str]] = &[
     &["Library", "Keychains", "*", "keychain-2.db"],
 ];
 
-/// A macOS browser's store of saved logins, cookies and autofill data, below `/Users/<user>`
-/// (`*` is any one segment: the profile). The Chromium family shares the file names; Firefox
-/// keeps the logins and the key that decrypts them apart.
-const MACOS_BROWSER_STORES: &[&[&str]] = &[
-    &[
-        "Library",
-        "Application Support",
-        "Google",
-        "Chrome",
-        "*",
-        "Login Data",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Google",
-        "Chrome",
-        "*",
-        "Login Data For Account",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Google",
-        "Chrome",
-        "*",
-        "Cookies",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Google",
-        "Chrome",
-        "*",
-        "Network",
-        "Cookies",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Google",
-        "Chrome",
-        "*",
-        "Web Data",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Microsoft Edge",
-        "*",
-        "Login Data",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Microsoft Edge",
-        "*",
-        "Cookies",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Microsoft Edge",
-        "*",
-        "Network",
-        "Cookies",
-    ],
+/// Where a Chromium-family browser keeps its profiles, below a home directory, as segments: on
+/// macOS under `~/Library/Application Support`, on Linux under `~/.config`. Each profile
+/// (`Default`, `Profile 2`) is one directory below its root, and the family shares the file names.
+const CHROMIUM_PROFILE_ROOTS: &[&[&str]] = &[
+    &["Library", "Application Support", "Google", "Chrome"],
+    &["Library", "Application Support", "Microsoft Edge"],
     &[
         "Library",
         "Application Support",
         "BraveSoftware",
         "Brave-Browser",
-        "*",
-        "Login Data",
     ],
-    &[
-        "Library",
-        "Application Support",
-        "BraveSoftware",
-        "Brave-Browser",
-        "*",
-        "Cookies",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "BraveSoftware",
-        "Brave-Browser",
-        "*",
-        "Network",
-        "Cookies",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Chromium",
-        "*",
-        "Login Data",
-    ],
-    &["Library", "Application Support", "Chromium", "*", "Cookies"],
-    &[
-        "Library",
-        "Application Support",
-        "Firefox",
-        "Profiles",
-        "*",
-        "logins.json",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Firefox",
-        "Profiles",
-        "*",
-        "key4.db",
-    ],
-    &[
-        "Library",
-        "Application Support",
-        "Firefox",
-        "Profiles",
-        "*",
-        "cookies.sqlite",
-    ],
+    &["Library", "Application Support", "Chromium"],
+    &[".config", "google-chrome"],
+    &[".config", "chromium"],
+    &[".config", "microsoft-edge"],
+    &[".config", "BraveSoftware", "Brave-Browser"],
 ];
+
+/// Where Firefox keeps its profiles, below a home directory (each profile, `ab12.default`, is
+/// one directory below).
+const FIREFOX_PROFILE_ROOTS: &[&[&str]] = &[
+    &["Library", "Application Support", "Firefox", "Profiles"],
+    &[".mozilla", "firefox"],
+];
+
+/// A Chromium profile's saved logins and autofill data. Cookies moved from the profile into
+/// `Network/` in Chrome 96; both places are listed.
+const CHROMIUM_LOGIN_FILES: &[&[&str]] =
+    &[&["Login Data"], &["Login Data For Account"], &["Web Data"]];
+const CHROMIUM_COOKIE_FILES: &[&[&str]] = &[&["Cookies"], &["Network", "Cookies"]];
+
+/// A Firefox profile's saved logins and the key that decrypts them, kept apart.
+const FIREFOX_LOGIN_FILES: &[&[&str]] = &[&["logins.json"], &["key4.db"]];
+const FIREFOX_COOKIE_FILES: &[&[&str]] = &[&["cookies.sqlite"]];
+
+/// Whether `rest` is one of `files` in a profile directory directly below one of `roots`.
+fn in_a_browser_profile(roots: &[&[&str]], files: &[&[&str]], rest: &[&str]) -> bool {
+    roots.iter().any(|root| {
+        rest.strip_prefix(*root).is_some_and(|below_root| {
+            matches!(below_root.split_first(),
+                Some((profile, file)) if !profile.is_empty() && files.contains(&file))
+        })
+    })
+}
+
+/// The browser store `rest` (below a home directory) names, when it names one.
+fn classify_browser_store(rest: &[&str]) -> Option<CredFile> {
+    if in_a_browser_profile(CHROMIUM_PROFILE_ROOTS, CHROMIUM_LOGIN_FILES, rest)
+        || in_a_browser_profile(FIREFOX_PROFILE_ROOTS, FIREFOX_LOGIN_FILES, rest)
+    {
+        return Some(CredFile::BrowserLogins);
+    }
+    (in_a_browser_profile(CHROMIUM_PROFILE_ROOTS, CHROMIUM_COOKIE_FILES, rest)
+        || in_a_browser_profile(FIREFOX_PROFILE_ROOTS, FIREFOX_COOKIE_FILES, rest))
+    .then_some(CredFile::BrowserCookies)
+}
 
 /// Whether `rest` is one of `patterns`, where a `*` pattern segment matches any one segment.
 fn matches_any(patterns: &[&[&str]], rest: &[&str]) -> bool {
@@ -243,8 +179,8 @@ fn classify_in_home(rest: &[&str]) -> Option<CredFile> {
     if matches_any(MACOS_KEYCHAIN_FILES, rest) {
         return Some(CredFile::Keychain);
     }
-    if matches_any(MACOS_BROWSER_STORES, rest) {
-        return Some(CredFile::BrowserStore);
+    if let Some(store) = classify_browser_store(rest) {
+        return Some(store);
     }
     HOME_CREDENTIAL_FILES
         .contains(&rest)
@@ -437,9 +373,9 @@ impl CredentialReads {
 
     /// CREDENTIAL-READ (#377), on the file opens of a Unix host: T1003.008 for the shadow files,
     /// T1552.004 for an SSH private key, T1552.001 for the other credential files of a home
-    /// directory, and on macOS T1555.001 for a keychain database and T1555.003 for a browser's
-    /// saved-login and cookie stores (see this module for the paths and what the sensor cannot
-    /// see).
+    /// directory, T1555.003 for a browser's saved logins and T1539 for its cookies (Chromium family
+    /// and Firefox, on Linux and macOS), and on macOS T1555.001 for a keychain database (see this
+    /// module for the paths and what the sensor cannot see).
     ///
     /// Only a read counts: a write-only open (`ssh-keygen` writing a key, `passwd` rewriting
     /// the file) is not one. Who may read differs by file, because who legitimately does
@@ -488,7 +424,8 @@ impl CredentialReads {
             CredFile::PrivateKey
             | CredFile::HomeCredentials
             | CredFile::Keychain
-            | CredFile::BrowserStore => {
+            | CredFile::BrowserLogins
+            | CredFile::BrowserCookies => {
                 if reader_under_service(pid_comm, &event.meta) {
                     "a web or database service or its child"
                 } else if image_outside_system_dirs(image) {
@@ -639,13 +576,56 @@ mod tests {
         }
         for path in [
             "/Users/bob/Library/Application Support/Google/Chrome/Default/Login Data",
-            "/Users/bob/Library/Application Support/Google/Chrome/Profile 2/Network/Cookies",
             "/Users/bob/Library/Application Support/Microsoft Edge/Default/Login Data",
-            "/Users/bob/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
             "/Users/bob/Library/Application Support/Firefox/Profiles/ab12.default/key4.db",
             "/Users/bob/Library/Application Support/Firefox/Profiles/ab12.default/logins.json",
         ] {
-            assert_eq!(classify(path), Some(CredFile::BrowserStore), "{path}");
+            assert_eq!(classify(path), Some(CredFile::BrowserLogins), "{path}");
+        }
+        for path in [
+            "/Users/bob/Library/Application Support/Google/Chrome/Profile 2/Network/Cookies",
+            "/Users/bob/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
+            "/Users/bob/Library/Application Support/Firefox/Profiles/ab12.default/cookies.sqlite",
+        ] {
+            assert_eq!(classify(path), Some(CredFile::BrowserCookies), "{path}");
+        }
+    }
+
+    #[test]
+    fn linux_browser_logins_and_cookies_classify_by_kind() {
+        for path in [
+            "/home/alice/.config/google-chrome/Default/Login Data",
+            "/home/alice/.config/chromium/Profile 1/Web Data",
+            "/home/alice/.config/microsoft-edge/Default/Login Data For Account",
+            "/root/.config/BraveSoftware/Brave-Browser/Default/Login Data",
+            "/home/alice/.mozilla/firefox/ab12.default-release/logins.json",
+            "/home/alice/.mozilla/firefox/ab12.default-release/key4.db",
+        ] {
+            assert_eq!(classify(path), Some(CredFile::BrowserLogins), "{path}");
+        }
+        for path in [
+            "/home/alice/.config/google-chrome/Default/Cookies",
+            "/home/alice/.config/google-chrome/Default/Network/Cookies",
+            "/home/alice/.config/chromium/Default/Network/Cookies",
+            "/home/alice/.mozilla/firefox/ab12.default-release/cookies.sqlite",
+        ] {
+            assert_eq!(classify(path), Some(CredFile::BrowserCookies), "{path}");
+        }
+    }
+
+    #[test]
+    fn linux_neighbours_of_the_browser_stores_do_not_classify() {
+        for path in [
+            "/home/alice/.config/google-chrome/Default/History",
+            "/home/alice/.config/google-chrome/Cookies",
+            "/home/alice/.config/google-chrome/Local State",
+            "/home/alice/.mozilla/firefox/cookies.sqlite",
+            "/home/alice/.mozilla/firefox/ab12.default-release/places.sqlite",
+            "/home/alice/.mozilla/firefox/ab12.default-release/cookies.sqlite-wal",
+            "/home/alice/snap/firefox/x/cookies.sqlite",
+            "/var/lib/app/.mozilla/firefox/ab12.default/cookies.sqlite",
+        ] {
+            assert_eq!(classify(path), None, "{path}");
         }
     }
 

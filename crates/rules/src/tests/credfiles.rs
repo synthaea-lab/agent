@@ -1,5 +1,5 @@
 //! CREDENTIAL-READ (#377): T1003.008 for the shadow files, T1552.004 / T1552.001 for the
-//! credential files of a home directory.
+//! credential files of a home directory, T1555 / T1539 for keychains and browser stores.
 
 use super::*;
 
@@ -598,6 +598,50 @@ fn opening_a_keychain_write_only_is_not_a_read() {
     let mut state = state_with(&[(200, 1, "dump", "/private/tmp/dump")]);
     let path = "/Users/bob/Library/Keychains/login.keychain-db";
     assert!(open(&mut state, 200, 1, "dump", path, O_WRONLY, 0).is_empty());
+}
+
+// ── Linux browser stores (T1555.003, T1539) ───────────────────────────────
+
+#[test]
+fn a_binary_run_from_tmp_reading_linux_browser_stores_alerts_by_kind() {
+    let mut state = state_with(&[(200, 1, "stealer", "/tmp/.x/stealer")]);
+    assert_eq!(
+        techniques(&read(
+            &mut state,
+            200,
+            "stealer",
+            "/home/alice/.mozilla/firefox/ab12.default-release/cookies.sqlite"
+        )),
+        ["T1539"]
+    );
+    assert_eq!(
+        techniques(&read(
+            &mut state,
+            200,
+            "stealer",
+            "/home/alice/.config/google-chrome/Default/Login Data"
+        )),
+        ["T1555.003"]
+    );
+}
+
+#[test]
+fn the_browser_reading_its_own_linux_stores_does_not_alert() {
+    for (comm, image, path) in [
+        (
+            "firefox-esr",
+            "/usr/lib/firefox-esr/firefox-esr",
+            "/home/alice/.mozilla/firefox/ab12.default-esr/cookies.sqlite",
+        ),
+        (
+            "chrome",
+            "/opt/google/chrome/chrome",
+            "/home/alice/.config/google-chrome/Default/Network/Cookies",
+        ),
+    ] {
+        let mut state = state_with(&[(200, 1, comm, image)]);
+        assert!(read(&mut state, 200, comm, path).is_empty(), "{comm}");
+    }
 }
 
 // ── bounded state ──────────────────────────────────────────────────────────
