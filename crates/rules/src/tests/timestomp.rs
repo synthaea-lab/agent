@@ -504,6 +504,52 @@ fn mkinitramfs_copying_modules_with_cp_p_does_not_alert() {
 }
 
 #[test]
+fn dracut_install_and_its_children_setting_times_do_not_alert() {
+    // Rocky 9.7 (lab, 2026-12-04): 208 requests from `dracut-install`, `cp` and `touch` under
+    // `/bin/dracut`, and from helpers under /usr/lib/dracut.
+    for parent in [
+        "/bin/dracut",
+        "/usr/bin/dracut",
+        "/usr/lib/dracut/dracut-install",
+        "/usr/lib/dracut/modules.d/99base/module-setup.sh",
+    ] {
+        let mut state = crate::RuleState::new();
+        state.on_exec(&exec_under(
+            18_500,
+            18_452,
+            "/usr/lib/dracut/dracut-install",
+            Some(parent),
+        ));
+        assert!(
+            state
+                .on_file_set_time_settled(&set_time_by(18_500, "dracut-install"))
+                .is_empty(),
+            "{parent}"
+        );
+    }
+}
+
+#[test]
+fn a_dracut_build_does_not_cover_a_stranger_that_names_itself_dracut() {
+    for parent in [
+        "/tmp/dracut",
+        "/etc/dracut.conf.d/evil",
+        "/usr/lib/dracut/../../../tmp/x",
+        "/home/user/dracut",
+    ] {
+        let mut state = crate::RuleState::new();
+        state.on_exec(&exec_under(500, 499, "/usr/bin/cp", Some(parent)));
+        assert_eq!(
+            state
+                .on_file_set_time_settled(&set_time_by(500, "cp"))
+                .len(),
+            1,
+            "{parent}"
+        );
+    }
+}
+
+#[test]
 fn a_cp_under_a_local_or_fake_initramfs_builder_still_alerts() {
     for parent in [
         // A hook an administrator (or an intruder with root) drops: not shipped by the package.

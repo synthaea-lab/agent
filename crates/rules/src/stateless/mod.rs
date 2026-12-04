@@ -30,7 +30,8 @@ pub(crate) use impair_defenses::{
     check_security_process_signal, check_signal_events_lost,
 };
 pub(crate) use indicator_removal::{
-    check_log_clear_exec, check_log_file_delete, is_initramfs_builder, is_package_manager_comm,
+    check_log_clear_exec, check_log_file_delete, is_initramfs_builder, is_initramfs_staging_path,
+    is_package_manager_comm,
 };
 pub use indicator_removal::{evaluate_file_set_time, evaluate_log_cleared};
 pub(crate) use initial_access::check_service_write_outside_datadir;
@@ -49,13 +50,14 @@ use schema::{ConnectEvent, ExecEvent, FileOpenEvent};
 
 use crate::Alert;
 
-/// Evaluates all stateless rules applicable to an `ExecEvent`. Three exec rules are not
+/// Evaluates all stateless rules applicable to an `ExecEvent`. Four exec rules are not
 /// among them because they need correlation state and run from
 /// [`crate::RuleState::on_exec`] instead: T1620 memfd-exec
 /// (`MemfdState::check_memfd_exec`, #497), T1059.004 base64-decode, which gates on the
-/// process's package-manager lineage (`RuleState::check_base64_decode`), and T1134.004
+/// process's package-manager lineage (`RuleState::check_base64_decode`), T1134.004
 /// parent-PID spoofing, which gates on the true creator's image to exclude legitimate
-/// reparenting (`RuleState::check_parent_pid_spoof`, #91).
+/// reparenting (`RuleState::check_parent_pid_spoof`, #91), and T1027.010, a command line not
+/// captured whole, which spares an initramfs build's own execs (`RuleState::check_truncated_cmdline`).
 #[must_use]
 pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
     check_encoded_powershell(event)
@@ -67,7 +69,6 @@ pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
         .chain(crate::osascript::check_osascript_password_prompt(event))
         .chain(crate::securitytool::check_security_tool_stop(event))
         .chain(crate::securitytool::check_security_tool_throttle(event))
-        .chain(check_truncated_cmdline(event))
         .collect()
 }
 
