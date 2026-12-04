@@ -127,6 +127,9 @@ pub struct RuleState {
     initramfs_tree: BoundedMap<u32, Option<u64>>,
     /// Linux T1070.006 requests waiting for their writer's exec: see [`crate::settime`].
     set_times: crate::settime::SetTimeQueue,
+    /// Shadow-file reads waiting for their reader's exec: see
+    /// [`crate::credfiles::shadow_read_waits_for_exec`].
+    shadow_reads: crate::settime::ExecWaitQueue<FileOpenEvent>,
     /// SETUID-ROOT-REQUEST's queued requests, stream clock and exec history: see
     /// [`IdentityRequests`].
     identity: IdentityRequests,
@@ -241,6 +244,7 @@ impl RuleState {
             package_managers: BoundedMap::new(PID_COMM_CAP),
             initramfs_tree: BoundedMap::new(PID_COMM_CAP),
             set_times: crate::settime::SetTimeQueue::default(),
+            shadow_reads: crate::settime::ExecWaitQueue::default(),
             identity: IdentityRequests::new(),
             downloads: DownloadState::new(),
             self_spawn: BoundedMap::new(COUNTER_CAP),
@@ -1057,6 +1061,7 @@ impl RuleState {
         self.record_initramfs_tree(event);
         self.identity.record_exec(event);
         self.set_times.advance_clock(event.meta.timestamp_ns);
+        self.shadow_reads.advance_clock(event.meta.timestamp_ns);
         alerts
     }
 
@@ -1326,10 +1331,15 @@ impl RuleState {
             event,
             |pid, generation| self.resolve_comm(pid, generation),
         ));
-        alerts.extend(
-            self.credential_reads
-                .check(event, &self.pid_comm, &self.pid_image_path),
-        );
+        if crate::credfiles::shadow_read_waits_for_exec(event, &self.pid_image_path) {
+            self.shadow_reads.push(event.clone());
+        } else {
+            self.shadow_reads.advance_clock(event.meta.timestamp_ns);
+            alerts.extend(
+                self.credential_reads
+                    .check(event, &self.pid_comm, &self.pid_image_path),
+            );
+        }
         alerts.extend(self.input_device_reads.check(event, &self.pid_image_path));
         alerts.extend(self.impact.record_create(event, &self.pid_image_path));
         self.downloads.record_downloader_write(event);
@@ -1439,6 +1449,39 @@ impl RuleState {
             }
         }
         judged
+    }
+
+    /// The shadow-file reads whose reader's exec had time to arrive, judged by CREDENTIAL-READ as
+    /// if they had just been read, each with its own event (see
+    /// [`crate::credfiles::shadow_read_waits_for_exec`]). `now_ns` moves the clock like
+    /// [`Self::take_due_set_times`]'s. A reader whose exec still has not arrived is judged as
+    /// before the wait, by its parent's image or its `comm`: the wait delays an alert, it never
+    /// drops one.
+    pub fn take_due_shadow_reads(&mut self, now_ns: u64) -> Vec<(FileOpenEvent, Alert)> {
+        self.shadow_reads.advance_clock(now_ns);
+        let mut judged = Vec::new();
+        for event in self.shadow_reads.take_due() {
+            if let Some(alert) =
+                self.credential_reads
+                    .check(&event, &self.pid_comm, &self.pid_image_path)
+            {
+                judged.push((event, alert));
+            }
+        }
+        judged
+    }
+
+    /// [`Self::on_file_open`], then every waiting shadow-file read judged as if its wait were
+    /// over: what the sink sees once the clock has moved on.
+    #[cfg(test)]
+    pub(crate) fn on_file_open_settled(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
+        let mut alerts = self.on_file_open(event);
+        alerts.extend(
+            self.take_due_shadow_reads(u64::MAX)
+                .into_iter()
+                .map(|(_, alert)| alert),
+        );
+        alerts
     }
 
     /// A Unix time request's `alerts`, unless the system set the time, deduplicated per process.

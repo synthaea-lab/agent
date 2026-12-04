@@ -29,7 +29,7 @@ fn open(
 ) -> Vec<crate::Alert> {
     let mut event = file_open_event_full(pid, comm, path, flags, at_s * SECOND_NS);
     event.meta.ppid = ppid;
-    state.on_file_open(&event)
+    state.on_file_open_settled(&event)
 }
 
 fn read(state: &mut RuleState, pid: u32, comm: &str, path: &str) -> Vec<crate::Alert> {
@@ -100,7 +100,7 @@ fn a_seeded_auth_stack_pid_is_not_inherited_by_a_reused_pid_that_reads_etc_shado
         let mut event = file_open_event_full(200, comm, "/etc/shadow", O_RDONLY, 0);
         event.meta.ppid = 1;
         event.meta.process_generation = generation;
-        state.on_file_open(&event)
+        state.on_file_open_settled(&event)
     };
     assert_eq!(
         techniques(&read_as(&mut state, "python3", Some(9))),
@@ -190,6 +190,82 @@ fn a_package_configuration_tool_reading_etc_shadow_does_not_alert() {
     // system location, so the read is excluded — the benign false positive silenced.
     let mut state = state_with(&[(200, 1, "dpkg-preconfigur", "/usr/sbin/dpkg-preconfigure")]);
     assert!(read(&mut state, 200, "dpkg-preconfigur", "/etc/shadow").is_empty());
+}
+
+// ── a shadow read that reaches the rules before its reader's exec ──────────
+//
+// benign-apt-install (debian12, 2026-12-04): dpkg-preconfigure's /etc/shadow read arrived 19
+// events before its exec, was judged by its parent's image, and raised T1003.008.
+
+/// A shadow read by pid 200 (child of 100) at `at_s`, through the live entry point.
+fn shadow_read_at(state: &mut RuleState, comm: &str, at_s: u64) -> Vec<crate::Alert> {
+    let mut event = file_open_event_full(200, comm, "/etc/shadow", O_RDONLY, at_s * SECOND_NS);
+    event.meta.ppid = 100;
+    state.on_file_open(&event)
+}
+
+fn exec_at(state: &mut RuleState, pid: u32, ppid: u32, comm: &str, image: &str, at_s: u64) {
+    let mut event = ExecEvent {
+        image_path: image.to_string(),
+        ..exec_event_full(pid, ppid, comm, "", 0)
+    };
+    event.meta.timestamp_ns = at_s * SECOND_NS;
+    state.on_exec(&event);
+}
+
+#[test]
+fn a_package_tools_shadow_read_before_its_exec_does_not_alert() {
+    let mut state = state_with(&[(100, 1, "apt-get", "/usr/bin/apt-get")]);
+    assert!(shadow_read_at(&mut state, "dpkg-preconfigu", 10).is_empty());
+    exec_at(
+        &mut state,
+        200,
+        100,
+        "dpkg-preconfigu",
+        "/usr/sbin/dpkg-preconfigure",
+        10,
+    );
+    let judged = state.take_due_shadow_reads(20 * SECOND_NS);
+    assert!(judged.is_empty(), "{judged:?}");
+}
+
+#[test]
+fn a_shadow_read_whose_exec_never_arrives_still_alerts_after_the_wait() {
+    let mut state = state_with(&[(100, 1, "bash", "/usr/bin/bash")]);
+    assert!(shadow_read_at(&mut state, "cat", 10).is_empty());
+    assert!(
+        state.take_due_shadow_reads(12 * SECOND_NS).is_empty(),
+        "judged only once the wait is over"
+    );
+    let judged = state.take_due_shadow_reads(16 * SECOND_NS);
+    assert_eq!(judged.len(), 1, "{judged:?}");
+    assert_eq!(judged[0].1.technique, "T1003.008");
+    assert_eq!(judged[0].0.meta.pid, 200, "attributed to its own event");
+}
+
+#[test]
+fn a_shadow_read_by_a_process_with_its_exec_on_record_is_judged_at_once() {
+    let mut state = state_with(&[(200, 1, "cat", "/usr/bin/cat")]);
+    assert_eq!(
+        techniques(&shadow_read_at(&mut state, "cat", 10)),
+        ["T1003.008"]
+    );
+}
+
+#[test]
+fn a_late_exec_outside_the_system_directories_does_not_excuse_the_read() {
+    let mut state = state_with(&[(100, 1, "apt-get", "/usr/bin/apt-get")]);
+    assert!(shadow_read_at(&mut state, "dpkg-preconfigu", 10).is_empty());
+    exec_at(
+        &mut state,
+        200,
+        100,
+        "dpkg-preconfigu",
+        "/tmp/dpkg-preconfigure",
+        10,
+    );
+    let judged = state.take_due_shadow_reads(20 * SECOND_NS);
+    assert_eq!(judged.len(), 1, "{judged:?}");
 }
 
 #[test]
@@ -533,7 +609,7 @@ fn the_alert_history_is_bounded_and_an_evicted_pid_alerts_again() {
         let mut e = file_open_event_full(10_000 + pid, "cat", "/etc/shadow", O_RDONLY, 0);
         e.meta.ppid = 1;
         // No known image, comm outside the stack: every pid alerts once.
-        assert_eq!(state.on_file_open(&e).len(), 1);
+        assert_eq!(state.on_file_open_settled(&e).len(), 1);
     }
     // The oldest entries were shed, never the whole history: the newest pid stays quiet,
     // the first alerts again.
@@ -545,8 +621,8 @@ fn the_alert_history_is_bounded_and_an_evicted_pid_alerts_again() {
         SECOND_NS,
     );
     newest.meta.ppid = 1;
-    assert!(state.on_file_open(&newest).is_empty());
+    assert!(state.on_file_open_settled(&newest).is_empty());
     let mut oldest = file_open_event_full(10_000, "cat", "/etc/shadow", O_RDONLY, SECOND_NS);
     oldest.meta.ppid = 1;
-    assert_eq!(state.on_file_open(&oldest).len(), 1);
+    assert_eq!(state.on_file_open_settled(&oldest).len(), 1);
 }

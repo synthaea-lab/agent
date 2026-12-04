@@ -651,6 +651,18 @@ impl DetectionSink {
         }
     }
 
+    /// Shadow-file reads (T1003.008) that waited for their reader's exec, each attributed to its
+    /// own event.
+    fn record_due_shadow_reads(&self, now_ns: u64) {
+        let due = self
+            .rule_state
+            .lock_recovering()
+            .take_due_shadow_reads(now_ns);
+        for (event, alert) in due {
+            self.record_rule_alerts(&Event::FileOpen(event), [alert]);
+        }
+    }
+
     /// Security-unit stops whose wait is over (UNEXPLAINED-UNIT-STOP, #1085), each attributed to
     /// its own journal event.
     fn record_due_unit_stops(&self) {
@@ -934,8 +946,10 @@ impl EventSink for DetectionSink {
             // consumes them, logging below is the whole treatment.
             _ => {}
         }
-        // Every event moves the stream clock the waiting time requests are judged by.
+        // Every event moves the stream clock the waiting time requests and shadow-file reads
+        // are judged by.
         self.record_due_set_times(event.meta().timestamp_ns);
+        self.record_due_shadow_reads(event.meta().timestamp_ns);
         // Enrichment + the high-volume raw-event write happen off this thread, and
         // with them the findings that wait for the image's signature (#441).
         let gated = match &event {
