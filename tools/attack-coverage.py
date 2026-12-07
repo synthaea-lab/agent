@@ -196,6 +196,7 @@ TECHNIQUE_TACTIC = {
     "T1546.004": "Persistence",
     "T1546.005": "Persistence",
     "T1546.017": "Persistence",
+    "T1547.001": "Persistence",
     "T1547.013": "Persistence",
     "T1547.015": "Persistence",
     "T1548": "Privilege Escalation",

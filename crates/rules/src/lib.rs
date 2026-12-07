@@ -39,6 +39,7 @@ mod ransomware_join;
 mod rdp;
 mod recon;
 mod remote_thread;
+mod run_key;
 mod securitytool;
 mod servicestop;
 mod session;

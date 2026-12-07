@@ -34,6 +34,7 @@ use crate::{
     proc_mem_state::ProcMemState,
     ptrace_state::PtraceState,
     remote_thread::{self, REMOTE_THREAD_ALERT_WINDOW_NS},
+    run_key::{self, RUN_KEY_ALERT_WINDOW_NS},
     signature_gate::SignatureGatedAlert,
     sliding::{SlidingCounter, SlidingDistinct},
     staging::StagingState,
@@ -193,6 +194,10 @@ pub struct RuleState {
     /// (creator pid, process generation, owner pid) → the last alert, for REMOTE-THREAD (T1055):
     /// one alert per creator and owner per window. LRU-bounded like every other counter.
     remote_threads: BoundedMap<(u32, Option<u64>, u32), SlidingCounter>,
+    /// (writer pid, process generation, key and value) → the last alert, for RUN-KEY
+    /// (T1547.001): one alert per value a writer sets per window. LRU-bounded like every other
+    /// counter.
+    run_key_writes: BoundedMap<(u32, Option<u64>, String), SlidingCounter>,
     /// Distinct LDAP searches per process for the enumeration-sweep rule
     /// (T1087.002, #364).
     ldap_burst: crate::ldap::LdapBurst,
@@ -268,6 +273,7 @@ impl RuleState {
             lsass_access: BoundedMap::new(COUNTER_CAP),
             lsass_threads: BoundedMap::new(COUNTER_CAP),
             remote_threads: BoundedMap::new(COUNTER_CAP),
+            run_key_writes: BoundedMap::new(COUNTER_CAP),
             task_registrations: TaskRegistrations::new(),
             own_pid: None,
             ld_trust_extra: Vec::new(),
@@ -1310,6 +1316,27 @@ impl RuleState {
             SlidingCounter::default,
         );
         alert_once(counter, at, REMOTE_THREAD_ALERT_WINDOW_NS, alert)
+    }
+
+    /// To be called for every `RegistrySetEvent`. Reports RUN-KEY (T1547.001), a value set
+    /// under a registry `Run` or `RunOnce` key: see [`crate::run_key`].
+    pub fn on_registry_set(&mut self, event: &schema::RegistrySetEvent) -> Vec<Alert> {
+        let Some(value) = run_key::autostart_value(event) else {
+            return Vec::new();
+        };
+        let writer = (event.meta.pid, event.meta.process_generation);
+        let writer_image = PidFact::current(&self.pid_image_path, writer.0, writer.1)
+            .filter(|path| !path.is_empty());
+        let alert = run_key::run_key_alert(event, writer_image);
+        let counter = self
+            .run_key_writes
+            .get_or_insert_with((writer.0, writer.1, value), SlidingCounter::default);
+        alert_once(
+            counter,
+            event.meta.timestamp_ns,
+            RUN_KEY_ALERT_WINDOW_NS,
+            alert,
+        )
     }
 
     /// To be called for every `UnitStopEvent` (the journal's report of a security unit stopping,
