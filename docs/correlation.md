@@ -164,7 +164,10 @@ alone:
   [`policy::is_trusted_browser_image`](../crates/policy/src/lib.rs) (an exact path, symlink
   resolved; one line per captured image), a write to
   [`policy::is_browser_scratch_file`](../crates/policy/src/lib.rs) (directly under `/tmp`, that
-  prefix, exactly six `mkstemp` characters) is left out of the payload-write leg. Nothing else is
+  prefix, exactly six `mkstemp` characters; or the one file of the URL fetcher's staging
+  directory, `/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.<six characters>/<sha256
+  in lowercase hex>`, which a run in 9 of the same scenario wrote on 2026-12-07 after the first
+  name resolution) is left out of the payload-write leg. Nothing else is
   excused: any other write by the same pid counts, the same name written by another image counts,
   and a re-exec into a different image clears the pid, as for a package manager. Not covered,
   because no capture shows their image and file names: Debian's and Ubuntu's Chromium, the
