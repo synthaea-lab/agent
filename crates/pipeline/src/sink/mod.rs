@@ -942,6 +942,9 @@ impl EventSink for DetectionSink {
             Event::RemoteThread(e) => {
                 self.rule_alerts(&event, |state| state.on_remote_thread(e));
             }
+            Event::RegistrySet(e) => {
+                self.rule_alerts(&event, |state| state.on_registry_set(e));
+            }
             // New telemetry categories reach the engines as they land; until a rule
             // consumes them, logging below is the whole treatment.
             _ => {}

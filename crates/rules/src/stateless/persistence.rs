@@ -30,9 +30,9 @@ const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
 /// write many of these on every upgrade of the package that owns the file (a PAM module, a
 /// vendor unit, `/etc/skel/.bashrc`), so `RuleState` reports a write only when the writer's
 /// lineage holds no package manager (`RuleState::check_persistence_write`). A malicious
-/// package installs through that same path: that is T1546.016, not watched here. Windows
-/// persistence arrives with registry telemetry (M3). The system binary directories (T1554) are
-/// matched by segments after this list ([`SYSTEM_BINARY_DIRECTORIES`]).
+/// package installs through that same path: that is T1546.016, not watched here. Windows Run
+/// keys are registry writes, read by [`crate::run_key`]. The system binary directories (T1554)
+/// are matched by segments after this list ([`SYSTEM_BINARY_DIRECTORIES`]).
 const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (UNIX_SHELL_CONFIG_MODIFICATION, ".bashrc"),
     // zsh config is the same technique as bash's, and zsh runs on Linux as much as
