@@ -167,6 +167,25 @@ fn the_measured_setuid_root_programs_stay_silent() {
 }
 
 #[test]
+fn sshd_before_openssh_9_8_is_its_own_privilege_separated_child() {
+    // Debian 12 (OpenSSH 9.2), 2026-12-07: no sshd-session or sshd-auth; every ssh login raised
+    // SETUID-ROOT-REQUEST on /usr/sbin/sshd, as the `sshd` user (uid 101) before authentication
+    // and as the logged-in user (uid 1000) after it, both with setuid(0).
+    for (pid, uid) in [(30, 101), (31, 1000)] {
+        let mut state = RuleState::new();
+        exec(&mut state, pid, Some(7), "/usr/sbin/sshd", 10);
+        let event = set_uid(pid, uid, "sshd", 0, 11);
+        assert!(call(&mut state, &event).is_empty(), "uid {uid}");
+    }
+    // The name alone is not evidence: an `sshd` outside a system path still alerts.
+    let mut state = RuleState::new();
+    exec(&mut state, 32, Some(7), "/tmp/sshd", 10);
+    let alerts = call(&mut state, &set_uid(32, 1000, "sshd", 0, 11));
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].message.contains("/tmp/sshd"));
+}
+
+#[test]
 fn root_and_privilege_drops_stay_silent() {
     let mut state = RuleState::new();
     exec(&mut state, 20, Some(7), "/usr/bin/python3", 10);
