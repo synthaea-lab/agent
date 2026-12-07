@@ -55,8 +55,9 @@ The per-source details and their limits are in the sensor guides for
 
 ## Getting started
 
-No binary release has been published yet. The agent builds from source on Linux, Windows
-and macOS.
+[v0.0.1](https://github.com/synthaea-lab/agent/releases/tag/v0.0.1) is an unsigned alpha
+pre-release, for lab machines you can rebuild. The agent also builds from source on Linux,
+Windows and macOS.
 
 ### Requirements
 
