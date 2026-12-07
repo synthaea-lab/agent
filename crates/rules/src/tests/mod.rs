@@ -430,6 +430,7 @@ mod raw_volume;
 mod rdp;
 mod recon;
 mod remote_thread;
+mod run_key;
 mod scan_spread;
 mod scan_vertical;
 mod security_discovery;
