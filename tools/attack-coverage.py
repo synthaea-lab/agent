@@ -219,6 +219,7 @@ TECHNIQUE_TACTIC = {
     "T1567.003": "Exfiltration",
     "T1571": "Command and Control",
     "T1574.006": "Defense Evasion",
+    "T1610": "Execution",
     "T1611": "Privilege Escalation",
     "T1620": "Defense Evasion",
     "T1021.002": "Lateral Movement",
