@@ -85,6 +85,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1222.002 | 3 | `sigma:rules/sigma/linux/chattr_immutable_removed.yml`, `sigma:rules/sigma/linux/chmod_sensitive_dirs.yml` |
 | T1553.005 | 3 | `rules:crates/rules/src/download_state.rs` |
 | T1562.001 | 3 | `rules:crates/rules/src/amsi.rs`, `rules:crates/rules/src/defender.rs`, `rules:crates/rules/src/securitytool.rs`, `rules:crates/rules/src/stateless/impair_defenses.rs`, `rules:crates/rules/src/unitstop.rs`, `sigma:rules/sigma/linux/audit_collection_disabled.yml`, `sigma:rules/sigma/linux/audit_rules_deleted.yml`, `sigma:rules/sigma/linux/audit_service_masked_now.yml`, `sigma:rules/sigma/linux/kaspersky_stopped.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/windows/defender_realtime_disable.yml`, `sigma:rules/sigma/windows/security_service_start_disabled.yml` |
+| T1562.003 | 3 | `sigma:rules/sigma/linux/history_logging_disabled.yml` |
 | T1562.004 | 3 | `sigma:rules/sigma/linux/firewall_flush.yml`, `sigma:rules/sigma/linux/security_tools_disabled.yml`, `sigma:rules/sigma/linux/ufw_disabled.yml`, `sigma:rules/sigma/windows/firewall_allprofiles_disabled.yml` |
 | T1562.010 | 3 | `sigma:rules/sigma/windows/powershell_v2_downgrade.yml` |
 | T1574.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `rules:crates/rules/src/stateless/privilege_escalation.rs` |
