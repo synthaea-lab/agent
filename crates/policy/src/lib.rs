@@ -496,6 +496,15 @@ const BROWSER_SCRATCH_PREFIX: &str = "/tmp/.org.chromium.Chromium.";
 /// Characters `mkstemp` fills `XXXXXX` with.
 const BROWSER_SCRATCH_SUFFIX_LEN: usize = 6;
 
+/// The directory Chromium's URL fetcher makes (`mkdtemp`) for a download it stages itself,
+/// captured on the same Rocky 9.7 headless render: a few seconds after the first name
+/// resolution it writes one file in it, named by the sha256 of its content (64 lowercase hex
+/// characters). Seen in 1 run of 9 of `benign-browser-headless`, 2026-12-07.
+const BROWSER_FETCHER_DIR_PREFIX: &str = "/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.";
+
+/// Length of a sha256 digest in hex, the fetcher's file name.
+const BROWSER_FETCHER_FILE_LEN: usize = 64;
+
 /// Whether `image` is a browser build one of [`BROWSER_SCRATCH_IMAGES`] lists, at the exact
 /// path (the symlink-resolved image where the sensor has it). Provenance, not evidence: a copy
 /// of the browser under `/tmp` or `$HOME`, or a binary named like it, is not one.
@@ -504,11 +513,19 @@ pub fn is_trusted_browser_image(image: &str) -> bool {
     BROWSER_SCRATCH_IMAGES.contains(&image)
 }
 
-/// Whether `path` is one of the temporary files a browser opens for its own use: directly under
-/// `/tmp`, named `.org.chromium.Chromium.` followed by exactly six ASCII letters or digits.
-/// A hidden file in `/tmp` with a script or executable extension, or in a subdirectory, does
-/// not match. Only meaningful for a process [`is_trusted_browser_image`] vouches for: the
-/// name alone proves nothing, anyone can create a file that name.
+/// Whether `path` is one of the temporary files a browser opens for its own use. Two shapes,
+/// both read from a capture:
+///
+/// - directly under `/tmp`, named `.org.chromium.Chromium.` followed by exactly six ASCII
+///   letters or digits (the `mkstemp` names);
+/// - the one file of the URL fetcher's staging directory,
+///   `/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.<six letters or digits>/<64
+///   lowercase hex characters>`.
+///
+/// A hidden file in `/tmp` with a script or executable extension, a deeper path, or a file
+/// name that is not a sha256 digest does not match. Only meaningful for a process
+/// [`is_trusted_browser_image`] vouches for: the name alone proves nothing, anyone can create
+/// a file that name.
 ///
 /// Why it exists: every Chromium start creates a few of these, and a start that also resolves
 /// a name (a DNS datagram) satisfies the correlator's staging and dropper-chain rules (payload
@@ -516,10 +533,28 @@ pub fn is_trusted_browser_image(image: &str) -> bool {
 /// scenario on Rocky 9.7. The files are never executed.
 #[must_use]
 pub fn is_browser_scratch_file(path: &str) -> bool {
+    is_mkstemp_scratch_file(path) || is_url_fetcher_file(path)
+}
+
+/// `/tmp/.org.chromium.Chromium.XXXXXX`, six `mkstemp` characters and nothing after them.
+fn is_mkstemp_scratch_file(path: &str) -> bool {
     path.strip_prefix(BROWSER_SCRATCH_PREFIX)
         .is_some_and(|suffix| {
             suffix.len() == BROWSER_SCRATCH_SUFFIX_LEN
                 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// The URL fetcher's staging directory (six `mkdtemp` characters) holding one file named by a
+/// sha256 digest, and no further path component.
+fn is_url_fetcher_file(path: &str) -> bool {
+    path.strip_prefix(BROWSER_FETCHER_DIR_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(dir, file)| {
+            dir.len() == BROWSER_SCRATCH_SUFFIX_LEN
+                && dir.bytes().all(|b| b.is_ascii_alphanumeric())
+                && file.len() == BROWSER_FETCHER_FILE_LEN
+                && file.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
 }
 
@@ -1157,6 +1192,47 @@ mod browser_scratch_tests {
             "/tmp/.org.chromium.Chromium.WZHgG0",
         ] {
             assert!(is_browser_scratch_file(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_url_fetchers_staged_file_is_a_scratch_file() {
+        // Read from the events of a headless render, Rocky 9.7, 2026-12-07.
+        assert!(is_browser_scratch_file(
+            "/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.OOgjf1/\
+             8fb065ab808a77986239e3fd1fe01b7d86ffc5bc225b37b494a8a386f97f99de"
+        ));
+    }
+
+    #[test]
+    fn near_misses_of_the_url_fetchers_file_are_not_scratch_files() {
+        const DIGEST: &str = "8fb065ab808a77986239e3fd1fe01b7d86ffc5bc225b37b494a8a386f97f99de";
+        const DIR: &str = "org.chromium.Chromium.chromium_chrome_url_fetcher_";
+        for path in [
+            // The directory name is exactly six characters.
+            format!("/tmp/{DIR}./{DIGEST}"),
+            format!("/tmp/{DIR}.OOgjf/{DIGEST}"),
+            format!("/tmp/{DIR}.OOgjf12/{DIGEST}"),
+            format!("/tmp/{DIR}.OO/jf1/{DIGEST}"),
+            // The file is a sha256 digest in lowercase hex: nothing shorter, longer, or named.
+            format!("/tmp/{DIR}.OOgjf1/{}", &DIGEST[1..]),
+            format!("/tmp/{DIR}.OOgjf1/{DIGEST}0"),
+            format!("/tmp/{DIR}.OOgjf1/{}", DIGEST.to_uppercase()),
+            format!("/tmp/{DIR}.OOgjf1/{}g", &DIGEST[1..]),
+            format!("/tmp/{DIR}.OOgjf1/payload.sh"),
+            format!("/tmp/{DIR}.OOgjf1/"),
+            // Nothing deeper than the one file.
+            format!("/tmp/{DIR}.OOgjf1/{DIGEST}/x"),
+            format!("/tmp/{DIR}.OOgjf1/sub/{DIGEST}"),
+            // Exactly that place, that name.
+            format!("/var/tmp/{DIR}.OOgjf1/{DIGEST}"),
+            format!("/dev/shm/{DIR}.OOgjf1/{DIGEST}"),
+            format!("/tmp/sub/{DIR}.OOgjf1/{DIGEST}"),
+            format!("/tmp/.{DIR}.OOgjf1/{DIGEST}"),
+            format!("/tmp/org.chromium.chromium.chromium_chrome_url_fetcher_.OOgjf1/{DIGEST}"),
+            format!("/tmp/{DIR}_x.OOgjf1/{DIGEST}"),
+        ] {
+            assert!(!is_browser_scratch_file(&path), "{path}");
         }
     }
 
