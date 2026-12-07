@@ -67,6 +67,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | --- | --- | --- |
 | T1006 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1027 | 3 | `sigma:rules/sigma/linux/base64_pipe_shell.yml`, `sigma:rules/sigma/linux/python_base64_one_liner.yml`, `sigma:rules/sigma/windows/powershell_encoded.yml` |
+| T1027.002 | 1 | `yara:rules/yara/packer/upx_packed_elf.yar` |
 | T1027.004 | 3 | `sigma:rules/sigma/linux/compile_dropped_source.yml` |
 | T1036 | 3 | `sigma:rules/sigma/linux/interactive_bash_child.yml`, `sigma:rules/sigma/linux/susp_tmp_exec.yml`, `sigma:rules/sigma/windows/susp_appdata_exec.yml` |
 | T1036.004 | 3 | `sigma:rules/sigma/linux/kernel_thread_name_exec.yml` |

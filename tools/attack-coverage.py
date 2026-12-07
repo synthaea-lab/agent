@@ -152,6 +152,7 @@ TECHNIQUE_TACTIC = {
     "T1190": "Initial Access",
     "T1006": "Defense Evasion",
     "T1027": "Defense Evasion",
+    "T1027.002": "Defense Evasion",
     "T1027.004": "Defense Evasion",
     "T1036": "Defense Evasion",
     "T1036.004": "Defense Evasion",

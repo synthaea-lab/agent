@@ -61,10 +61,14 @@ fn every_shipped_rule_fires_on_its_sample() {
         b"<%\nRuntime.get",
         b"Runtime().exec(request.getParameter(\"x\"));\n",
     ]);
+    // An ELF whose UPX header magic sits at byte 236, where UPX 4.2.4 puts it on an x86_64
+    // binary (measured on debian12, 2026-12-07).
+    let upx_packed = concat_bytes(&[b"\x7fELF", &[0u8; 232], b"UPX!", &[0u8; 64]]);
 
     // One (rule identifier, matching bytes) pair per shipped rule.
     let samples: &[(&str, &[u8])] = &[
         ("synthaea_lab_payload", lab_payload),
+        ("upx_packed_elf", &upx_packed),
         ("webshell_php_superglobal_exec", &php_webshell),
         ("webshell_jsp_runtime_exec", &jsp_webshell),
     ];
@@ -97,11 +101,20 @@ fn every_shipped_rule_ignores_its_negative_sample() {
     // local variable first — the one-line change a webshell author would
     // make to evade this exact rule — produces bytes with the tag and the
     // sink call present, just not contiguous, and must not fire.
+    // The UPX negative is the UPX tool's own shape: an ELF carrying the magic and the packer's
+    // info string far inside its data, past the first KiB the rule looks at.
+    let upx_tool = concat_bytes(&[
+        b"\x7fELF",
+        &[0u8; 4096],
+        b"UPX!",
+        b"$Info: This file is packed with the UPX executable packer $",
+    ]);
     let samples: &[(&str, &[u8])] = &[
         (
             "synthaea_lab_payload",
             b"#!/bin/sh\n# synthaea-lab-payload (lowercase, not the exact marker)\necho hi\n",
         ),
+        ("upx_packed_elf", &upx_tool),
         (
             "webshell_php_superglobal_exec",
             b"<?php\n$input = $_POST['cmd'];\neval($input);\n",
