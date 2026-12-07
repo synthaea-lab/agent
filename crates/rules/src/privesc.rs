@@ -11,7 +11,10 @@
 //! **What the lab measured (Fedora 43, 2026-10-29).** Over a
 //! quiet host plus ssh logins, `sudo`, `su`, `crontab` and a root cron job, the callers that
 //! request uid 0 from a non-root real uid are `sudo`, `su`, `crontab`, `sshd-session` and
-//! `sshd-auth` ([`SETUID_ROOT_PROGRAMS`]). A copy of `python3` renamed `sudo` and placed in
+//! `sshd-auth` ([`SETUID_ROOT_PROGRAMS`]). Before OpenSSH 9.8 there is no `sshd-session` or
+//! `sshd-auth`: `sshd` itself is the privilege-separated child (Debian 12's OpenSSH 9.2, measured
+//! 2026-12-07: every ssh login raised this alert on `/usr/sbin/sshd`, uid 101 for the `sshd`
+//! user's pre-auth child and the logged-in user's uid after it), so `sshd` is listed too. A copy of `python3` renamed `sudo` and placed in
 //! `/tmp` made the same request with `comm = sudo`, so the **process name is not evidence**: the
 //! rule goes by the image the pid was exec'd from, and the image must be under a system path
 //! and be named like a measured program (`policy::name_exclusion_applies`).
@@ -71,9 +74,10 @@ const UNCHANGED: u32 = u32::MAX;
 
 /// Setuid-root programs measured requesting uid 0 from a non-root real uid, by file name; the
 /// image must also be under a system path. Lab-measured on Fedora 43 (OpenSSH 10 with the split
-/// `sshd-session`/`sshd-auth`), not a survey of every distribution.
+/// `sshd-session`/`sshd-auth`) and Debian 12 (OpenSSH 9.2, where `sshd` is its own
+/// privilege-separated child), not a survey of every distribution.
 pub(crate) const SETUID_ROOT_PROGRAMS: &[&str] =
-    &["sudo", "su", "crontab", "sshd-session", "sshd-auth"];
+    &["sudo", "su", "crontab", "sshd-session", "sshd-auth", "sshd"];
 
 /// The caller's real uid when it is a non-root Unix user.
 fn non_root_uid(event: &IdentityChangeEvent) -> Option<u32> {
