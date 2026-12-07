@@ -703,6 +703,10 @@ fn an_assembly_load_plus_the_sshd_probe_does_not_alert() {
 const BROWSER_IMAGE: &str = "/usr/lib64/chromium-browser/chromium-browser";
 const BROWSER_LAUNCHER: &str = "/usr/bin/chromium-browser";
 const SCRATCH: &str = "/tmp/.org.chromium.Chromium.txt6uD";
+// The URL fetcher's staged file, from the same capture family (Rocky 9.7, 2026-12-07): the
+// run that failed after the fix above wrote this, after its DNS datagram.
+const FETCHER_FILE: &str = "/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.OOgjf1/\
+     8fb065ab808a77986239e3fd1fe01b7d86ffc5bc225b37b494a8a386f97f99de";
 
 fn write_to(pid: u32, ts_ns: u64, path: &str) -> Event {
     // O_RDWR | O_CREAT | O_EXCL, the flags mkstemp opens with (194 in the capture).
@@ -747,6 +751,59 @@ fn a_browser_resolving_a_name_and_opening_its_scratch_files_raises_no_dropper_fi
         !has_dropper_finding(&alerts),
         "the browser's own scratch files must not read as a payload: {alerts:?}"
     );
+}
+
+#[test]
+fn a_browser_staging_a_download_in_its_url_fetcher_directory_raises_no_dropper_finding() {
+    // The staged file sits in a `chromium_chrome_url_fetcher_` directory under /tmp, named by a
+    // sha256 digest: not the `mkstemp` name, and the run that wrote it failed the scenario.
+    let alerts = browser_alerts(
+        &[BROWSER_LAUNCHER, BROWSER_IMAGE],
+        &[SCRATCH, FETCHER_FILE, "/tmp/.org.chromium.Chromium.JDwRkn"],
+    );
+    assert!(
+        !has_dropper_finding(&alerts),
+        "the URL fetcher's staged file must not read as a payload: {alerts:?}"
+    );
+}
+
+#[test]
+fn the_url_fetchers_file_written_by_another_image_still_raises_both_findings() {
+    for image in ["/usr/bin/curl", "/tmp/chromium-browser", BROWSER_LAUNCHER] {
+        let alerts = browser_alerts(&[image], &[FETCHER_FILE]);
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
+            "{image}: full chain: {alerts:?}"
+        );
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105"),
+            "{image}: staging: {alerts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_browser_pid_writing_near_misses_of_the_url_fetchers_file_still_raises_both_findings() {
+    for payload in [
+        // A script in the fetcher's directory, a name that is not a digest, a deeper path.
+        "/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.OOgjf1/payload.sh",
+        "/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.OOgjf1/8fb065ab808a7798",
+        "/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.OOgjf1/x/\
+         8fb065ab808a77986239e3fd1fe01b7d86ffc5bc225b37b494a8a386f97f99de",
+        // The same directory name in another temporary location.
+        "/var/tmp/org.chromium.Chromium.chromium_chrome_url_fetcher_.OOgjf1/\
+         8fb065ab808a77986239e3fd1fe01b7d86ffc5bc225b37b494a8a386f97f99de",
+    ] {
+        let alerts = browser_alerts(&[BROWSER_LAUNCHER, BROWSER_IMAGE], &[FETCHER_FILE, payload]);
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105/T1059/T1071"),
+            "{payload}: full chain: {alerts:?}"
+        );
+        assert!(
+            alerts.iter().any(|a| a.technique == "T1105"),
+            "{payload}: staging: {alerts:?}"
+        );
+    }
 }
 
 #[test]
