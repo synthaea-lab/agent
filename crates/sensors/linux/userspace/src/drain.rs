@@ -134,14 +134,14 @@ pub(crate) fn read_wire<T: WireRecord>(record: &[u8]) -> Option<T> {
 /// is dropped, never read past its end.
 static EXEC_RECORDS_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The exec event and its argv windows (the argv-window design: the record's size is not fixed), or
-/// `None`,
-/// counted in [`EXEC_RECORDS_REFUSED`], for a record that does not parse.
+/// The exec event with its argv and environment windows (the record's size is not fixed), or
+/// `None`, counted in [`EXEC_RECORDS_REFUSED`], for a record that does not parse.
 pub(crate) fn exec_record(
     record: &[u8],
 ) -> Option<(
     sensor_linux_wire::ExecEvent,
     sensor_linux_wire::ExecArgv<'_>,
+    sensor_linux_wire::ExecEnv<'_>,
 )> {
     match sensor_linux_wire::parse_exec_record(record) {
         Ok(parsed) => Some(parsed),

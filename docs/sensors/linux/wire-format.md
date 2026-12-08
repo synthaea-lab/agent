@@ -44,6 +44,8 @@ the struct definitions say.
 | `MAX_PATH_LEN` | 256 | paths, image, mount source | Fits the per-CPU scratch pattern |
 | `ARGV_WINDOW_BYTES` | 4096 | exec argv | Whole block when it fits, else head + tail |
 | `ARGV_HEAD_BYTES` / `ARGV_TAIL_BYTES` | 3072 / 1024 | exec argv over the window | Tail defeats front padding |
+| `ENV_SECURITY_NAMES` / `ENV_SLOT_COUNT` | 5 names | exec environment | The only variables the probe keeps (wire v32) |
+| `ENV_SLOT_BYTES` | 256 | one captured environment entry (`NAME=value`) | NUL included; a longer entry is cut and marked |
 | `MAX_XATTR_NAME_LEN` | 255 | xattr name | Kernel's `XATTR_NAME_MAX`, so no truncation case exists |
 | `MAX_FS_TYPE_LEN` | 32 | mount fs type | fs type names are short |
 | `MAX_MODULE_NAME_LEN` | 64 | `delete_module` name | Kernel `MODULE_NAME_LEN` is 56 |
@@ -76,9 +78,11 @@ The generation fields are explained in [process context](process-context.md#proc
 
 The exec record is the only variable-length record. The probe builds an
 [`ExecRecord`](../../../crates/sensors/linux/wire/src/lib.rs) (the fixed `ExecEvent` followed by a
-4096-byte `argv` area) in per-CPU scratch and emits only
-`size_of::<ExecEvent>() + argv_head_len + argv_tail_len` bytes. A compile-time assertion pins
-`offset_of!(ExecRecord, argv) == size_of::<ExecEvent>()`, which both the probe's slice and the
+`windows` area of `ARGV_WINDOW_BYTES + ENV_SLOT_COUNT * ENV_SLOT_BYTES` = 5376 bytes) in per-CPU
+scratch and emits only
+`size_of::<ExecEvent>() + argv_head_len + argv_tail_len + env_count * ENV_SLOT_BYTES` bytes: the argv
+bytes first, the environment entries right after them. A compile-time assertion pins
+`offset_of!(ExecRecord, windows) == size_of::<ExecEvent>()`, which both the probe's slice and the
 parser rely on.
 
 A fixed argv area in every record would have cut the ring's capacity many times over for a
@@ -89,10 +93,83 @@ long ones cost more, and a burst of 4 KiB command lines fills the ring after abo
 where 1 KiB ones took about 370.
 
 ```text
-| ExecEvent (fixed) ................................ | head bytes ......... | tail bytes ... |
-  meta, image, pcomm, grandparent_*, parent_execd,     argv[..head]          argv[head..head+tail]
-  argv_total, argv_head_len, argv_tail_len
+| ExecEvent (fixed) ........ | argv head | argv tail | env entry 0 | env entry 1 | ...
+  meta, image, pcomm, ...,     argv[..h]   argv[h..]   256 bytes     256 bytes     (env_count of them)
+  argv_total/head_len/tail_len,
+  env_count/flags/trunc/ids
 ```
+
+### Environment scan (wire v32)
+
+`env_security` used to be read from `/proc/<pid>/environ` at drain time, which a process that has
+already exited does not allow: `LD_PRELOAD=… sleep 0.3` was gone by then, so T1574.006 never fired
+on Rocky 9 (agent#465). The probe now walks the environment block `mm.env_start..mm.env_end` at
+`sched_process_exec`, the same moment as argv, and keeps only the variables in `ENV_SECURITY_NAMES`
+(`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG_OUTPUT`, `GLIBC_TUNABLES`).
+
+How: the block is `NAME=value\0` entries. The probe reads each entry with one bounded string copy
+(`bpf_probe_read_user_str`, 1 KiB) into a per-CPU scratch and compares its first 16 bytes with each
+`NAME=` as two 64-bit words. On a match the whole entry (`NAME=value`) is copied from user memory
+into the next 256-byte slot of the record; userspace drops the `NAME=` prefix, so the probe needs
+no per-name length. No byte loop, no `memset`/`memcpy` call (the Debian 6.1 verifier refuses those
+on a map value), and nothing else of the environment is copied out of the entry scratch. An entry
+longer than 1 KiB is read in pieces, of which only the first can name a variable. The first
+occurrence of a name is kept, as the dynamic linker reads it.
+
+The event says what the scan could vouch for:
+
+| Field | Meaning |
+| --- | --- |
+| `env_count`, `env_ids[k]`, slot `k` | Entry `k` is that of `ENV_SECURITY_NAMES[env_ids[k]]` |
+| `env_trunc` bit `k` | Entry `k` filled its 256-byte slot and was cut |
+| `env_flags & ENV_FLAG_SCANNED` | The probe located and walked the block. Unset: no BTF offsets or the block could not be read, so userspace reads `/proc/<pid>/environ` as before |
+| `env_flags & ENV_FLAG_INCOMPLETE` | The walk stopped before the end of the block (a read failed, or more than 256 entries): a variable may have been missed, so userspace also reads `/proc/<pid>/environ` and adds what it finds |
+
+The gate is separate from argv's (`EXEC_ENV_ENABLED`, with its own BTF offsets), so a kernel whose
+BTF lacks the `mm_struct` env members keeps argv.
+
+Verifier constraints that shaped the code (kernels 5.14 and 6.1 both load it; 6.1 is the stricter):
+
+- The loop is bounded (256 entries): there is no `bpf_loop` before 5.17.
+- The verifier tracks a scalar's exact value, so a counter or bitmask that differs per path keeps
+  every path of the loop alive as its own state. The scan's progress (`env_count`, the found-names
+  mask, the argv offset) lives in map memory and is read back with volatile loads, which makes it an
+  unknown scalar and lets the paths merge. A first version with that state in registers hit the
+  1 000 000-instruction limit on 5.14 ("BPF program is too large").
+- Name matching is one chain of comparisons with one result, and the copy of the entry is one
+  call site, not one per name: five inlined copies cost about 8 500 verified instructions per entry
+  on 6.1 and exceeded the limit.
+- The slot's address is derived from the record pointer at each use. Carried across the loop it was
+  spilled to the stack and 6.1 lost its pointer type ("R1 type=scalar expected=fp, pkt, ...").
+
+Limits, stated plainly:
+
+- More than 256 entries (the loop bound the verifier needs) makes the scan incomplete. The `/proc`
+  read that follows is the old one, and is late for a process that has already exited. A process
+  that pads its environment past 256 entries and puts `LD_PRELOAD` after them is therefore missed
+  when it exits at once. The event is flagged `ENV_FLAG_INCOMPLETE`, but no rule or alert uses the
+  flag yet.
+- A value over `255 - len("NAME=")` bytes is cut. The cut entry is still kept (a path in an untrusted
+  directory is judged on its first bytes), and `env_trunc` records it; no rule uses that either.
+- A record with at least one of the five names is `env_count * 256` bytes larger. Most execs have
+  none of them and cost nothing more than before.
+
+Measured (Rocky 9, kernel 5.14; Debian 13.8, kernel 6.1; `env -i` with `/usr/bin/true`, so the
+process is gone before userspace drains the event; 100 iterations per case with a 7 KiB environment
+padded around `LD_PRELOAD`):
+
+| Position of `LD_PRELOAD` | Rocky 9: events that reached the file / carried it | Debian 13: same |
+| --- | --- | --- |
+| head | 37 / 37 | 73 / 73 |
+| tail | 36 / 36 | 72 / 72 |
+| middle | 36 / 36 | 71 / 71 |
+
+Every event that reached the event file carried the variable, wherever it sat. (The first number is
+below 100 because of drops in the burst, not because of the scan; the earlier design that copied a
+4 KiB window of the block captured the middle case on 3 events of 76 on Rocky.) Exec burst, 20 000
+`/bin/true` from 4 workers, 3 rounds per arm, Rocky 9, no event file: exec ring drops 17 100 to
+18 645 without the scan, 12 017 to 18 625 with it, with or without 3 KiB of extra environment. No
+extra drops: the five names are rare, so most records are unchanged in size.
 
 ### Parsing it
 

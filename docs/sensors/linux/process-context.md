@@ -107,11 +107,16 @@ stops one byte past it so the cut is detectable without copying a 2 MiB padded a
 
 ### Environment
 
-[`read_proc_environ_security`](../../../crates/sensors/linux/userspace/src/proc.rs) reads
-`/proc/<pid>/environ` at drain time and keeps only `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`,
-`LD_DEBUG_OUTPUT` and `GLIBC_TUNABLES` when present. The whole environment is never captured: it
-carries secrets. This read has the drain-time race the argv read used to have; a process that is
-gone yields nothing.
+The probe walks the environment block at `sched_process_exec` and keeps the values of
+`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG_OUTPUT` and `GLIBC_TUNABLES` when present (see
+[wire-format.md](wire-format.md#environment-scan-wire-v32)); nothing else of the environment leaves
+the probe. [`exec_env_security`](../../../crates/sensors/linux/userspace/src/proc.rs) turns them
+into `env_security`. Before wire v32 this was a `/proc/<pid>/environ` read at drain time, which a
+process that had already exited could not satisfy
+([`read_proc_environ_security`](../../../crates/sensors/linux/userspace/src/proc.rs) is now only the
+fallback, for a kernel without the BTF offsets, and the complement for a scan the probe could not
+finish). Only an environment of more than 256 entries, in a process that exits at once, can still
+miss a variable.
 
 ### Parent image and command line
 

@@ -298,6 +298,14 @@ pub const fn syscall_nr_from_i32(syscall_nr: i32) -> Option<u32> {
 ///   The lab showed ordinary programs over 1 KiB (`collect2` and `ld` on every link), each
 ///   raising the "command line not captured whole" alert; no command line in the samples the
 ///   windows were sized on exceeded 4 KiB. No field changed, only the bounds of the lengths.
+/// - v32: the exec probe scans the environment at exec (<https://github.com/synthaea-lab/agent/issues/465>,
+///   #363): `ExecEvent` gains `env_count`, `env_flags`, `env_trunc` and `env_ids`, and the record
+///   carries the allowlisted variables ([`ENV_SECURITY_NAMES`]) as `NAME=value` entries right after
+///   the argv bytes, one [`ENV_SLOT_BYTES`] slot each. Before this, the security-relevant variables were read
+///   from `/proc/<pid>/environ` when the event was drained, so a short-lived process
+///   (`LD_PRELOAD=... /bin/true`) had already exited and its `LD_PRELOAD` was never seen. The probe
+///   walks the whole block entry by entry and keeps only the allowlisted pairs: nothing else of the
+///   environment crosses the ring, and a long environment hides nothing from the scan.
 /// - v30: `FileOpenEvent` gains `dfd` and an explicit `reserved`, as v21 did for renames: the
 ///   directory fd the path is relative to (`openat`'s first argument, `AT_FDCWD` for `open`).
 ///   A write to `cron.d/x` after `cd /etc && cd cron.d` reached the rules as the bare `x`, and
@@ -312,7 +320,7 @@ pub const fn syscall_nr_from_i32(syscall_nr: i32) -> Option<u32> {
 ///   runs of 10 on Debian 12, 0 of 5 on Rocky 9.7). The size is unchanged: the ring that holds
 ///   the events was sized on it, and a relative path is almost always short. When `cwd` is zero
 ///   nothing changed and v30's rule applies.
-pub const WIRE_VERSION: u32 = 31;
+pub const WIRE_VERSION: u32 = 32;
 
 /// Size of a kernel `comm` buffer (`TASK_COMM_LEN`): 15 bytes of process name plus the NUL.
 pub const TASK_COMM_LEN: usize = 16;
@@ -535,6 +543,38 @@ pub const ARGV_WINDOW_BYTES: usize = 4096;
 pub const ARGV_TAIL_BYTES: usize = 1024;
 /// The head window of a block over [`ARGV_WINDOW_BYTES`].
 pub const ARGV_HEAD_BYTES: usize = ARGV_WINDOW_BYTES - ARGV_TAIL_BYTES;
+/// Environment variables the exec probe keeps (`ExecEvent::env_security`, issue #363): the
+/// dynamic-linker-hijack family. `LD_PRELOAD`/`LD_LIBRARY_PATH` force a chosen shared object or
+/// search path onto every dynamically linked exec, `LD_AUDIT` is the quieter rt-audit-interface
+/// sibling of `LD_PRELOAD`, `LD_DEBUG_OUTPUT` can write attacker-controlled content to an arbitrary
+/// path through the linker's own debug tracing, and `GLIBC_TUNABLES` is the CVE-2023-4911
+/// ("Looney Tunables") vector. An allowlist, never the whole environment: environments carry
+/// secrets and multi-KB noise. The probe and userspace both read this table, so an
+/// [`ExecEvent::env_ids`] entry is an index into it. Each `NAME=` must fit in 16 bytes (two
+/// 64-bit words, which is how the probe compares it).
+pub const ENV_SECURITY_NAMES: [&str; 5] = [
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DEBUG_OUTPUT",
+    "GLIBC_TUNABLES",
+];
+/// Number of [`ENV_SECURITY_NAMES`]: the most values one record carries (the first occurrence of
+/// each name is kept).
+pub const ENV_SLOT_COUNT: usize = ENV_SECURITY_NAMES.len();
+/// Bytes one captured entry takes in the record: `NAME=value` and its NUL, so the value has
+/// `ENV_SLOT_BYTES - 1 - (NAME.len() + 1)` bytes at most (at least 239). A longer one is cut and
+/// marked in [`ExecEvent::env_trunc`]; real values (a library path or a short list of them) are
+/// far shorter.
+pub const ENV_SLOT_BYTES: usize = 256;
+/// [`ExecEvent::env_flags`]: the probe scanned the environment block. Unset, nothing was read
+/// (no BTF offsets, or the block could not be located) and userspace falls back to
+/// `/proc/<pid>/environ`.
+pub const ENV_FLAG_SCANNED: u8 = 1;
+/// [`ExecEvent::env_flags`]: the scan stopped before the end of the block (a read failed, or the
+/// block is longer than the probe's loop bound), so a variable may have been missed. Userspace
+/// adds the `/proc/<pid>/environ` read, which can still be late for a short-lived process.
+pub const ENV_FLAG_INCOMPLETE: u8 = 2;
 /// Maximum captured length of an xattr name (issue #262 Phase 3): the kernel's own
 /// `XATTR_NAME_MAX`. Real names (`security.capability`, `security.selinux`,
 /// `user.some_marker`, `trusted.overlay.origin`) are far shorter, but capturing the
@@ -663,23 +703,37 @@ pub struct ExecEvent {
     /// Bytes of the tail window that follow the head: [`ARGV_TAIL_BYTES`] for a block over
     /// [`ARGV_WINDOW_BYTES`] whose tail read succeeded, else `0`.
     pub argv_tail_len: u16,
+    /// Number of environment entries that follow the argv bytes in the record, one
+    /// [`ENV_SLOT_BYTES`] slot each: at most [`ENV_SLOT_COUNT`].
+    pub env_count: u8,
+    /// [`ENV_FLAG_SCANNED`] and [`ENV_FLAG_INCOMPLETE`].
+    pub env_flags: u8,
+    /// Bit `k` is set when entry `k` filled its slot and was cut.
+    pub env_trunc: u8,
+    /// Entry `k` is the one of `ENV_SECURITY_NAMES[env_ids[k]]`, for `k < env_count`.
+    pub env_ids: [u8; ENV_SLOT_COUNT],
 }
 
-/// The exec probe's per-CPU scratch: the fixed [`ExecEvent`] and room for both argv windows. Only
-/// `size_of::<ExecEvent>() + argv_head_len + argv_tail_len` bytes of it are emitted, so a short
-/// command line costs the ring only its own bytes ("Wire and ring").
+/// The exec probe's per-CPU scratch: the fixed [`ExecEvent`], room for the argv windows and, right
+/// after the argv bytes, the environment values. Only
+/// `size_of::<ExecEvent>() + argv_head_len + argv_tail_len + env_count * ENV_SLOT_BYTES` bytes of it
+/// are emitted, so a short command line with no allowlisted variable costs the ring only its own
+/// bytes ("Wire and ring").
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ExecRecord {
     /// The fixed part: sent first, `size_of::<ExecEvent>()` bytes.
     pub event: ExecEvent,
-    /// The head window, then the tail window, packed: `argv[..head]` then `argv[head..head + tail]`.
-    pub argv: [u8; ARGV_WINDOW_BYTES],
+    /// `argv[..head]` then `argv[head..head + tail]` (the head window, then the tail window), and
+    /// right after them the environment values, packed: the probe writes value `k` at
+    /// `argv_len + k * ENV_SLOT_BYTES`.
+    pub windows: [u8; ARGV_WINDOW_BYTES + ENV_SLOT_COUNT * ENV_SLOT_BYTES],
 }
 
 // The probe emits `size_of::<ExecEvent>() + n` bytes of an `ExecRecord` and the parser reads the
-// argv right after the fixed part: both rely on `argv` starting where `event` ends.
-const _: () = assert!(core::mem::offset_of!(ExecRecord, argv) == core::mem::size_of::<ExecEvent>());
+// windows right after the fixed part: both rely on `windows` starting where `event` ends.
+const _: () =
+    assert!(core::mem::offset_of!(ExecRecord, windows) == core::mem::size_of::<ExecEvent>());
 
 /// The argument bytes an exec record carried, as [`parse_exec_record`] validated them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,6 +744,52 @@ pub struct ExecArgv<'a> {
     pub head: &'a [u8],
     /// The tail window, the last bytes of the block; empty when the block fit or the read failed.
     pub tail: &'a [u8],
+}
+
+/// The environment values an exec record carried, as [`parse_exec_record`] validated them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecEnv<'a> {
+    /// `ExecEvent::env_flags`.
+    pub flags: u8,
+    count: usize,
+    trunc: u8,
+    ids: [u8; ENV_SLOT_COUNT],
+    /// `count` slots of [`ENV_SLOT_BYTES`] bytes, each a NUL-terminated `NAME=value`.
+    slots: &'a [u8],
+}
+
+impl<'a> ExecEnv<'a> {
+    /// Whether the probe scanned the environment ([`ENV_FLAG_SCANNED`]). When it did not, nothing
+    /// is known about the environment and the caller reads `/proc/<pid>/environ`.
+    #[must_use]
+    pub fn scanned(&self) -> bool {
+        self.flags & ENV_FLAG_SCANNED != 0
+    }
+
+    /// Whether the scan may have missed a variable ([`ENV_FLAG_INCOMPLETE`]).
+    #[must_use]
+    pub fn incomplete(&self) -> bool {
+        self.flags & ENV_FLAG_INCOMPLETE != 0
+    }
+
+    /// The captured variables in the order the probe found them: the name, the value up to its
+    /// NUL, and whether the entry was cut at [`ENV_SLOT_BYTES`].
+    pub fn values(&self) -> impl Iterator<Item = (&'static str, &'a [u8], bool)> + '_ {
+        (0..self.count).filter_map(move |k| {
+            let name = ENV_SECURITY_NAMES.get(usize::from(self.ids[k]))?;
+            let slot = self
+                .slots
+                .get(k * ENV_SLOT_BYTES..(k + 1) * ENV_SLOT_BYTES)?;
+            let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
+            // The slot holds the whole `NAME=value` entry the probe copied; the name is known from
+            // the id, so the prefix is dropped. An entry that does not start with it is not one the
+            // probe writes: it is skipped.
+            let value = slot[..end]
+                .strip_prefix(name.as_bytes())?
+                .strip_prefix(b"=")?;
+            Some((*name, value, self.trunc & (1 << k) != 0))
+        })
+    }
 }
 
 /// Why an exec record was refused. The record comes from the kernel, but its lengths describe
@@ -705,18 +805,24 @@ pub enum ExecRecordError {
     Truncated,
 }
 
-/// Reads one exec record from the ring: the fixed [`ExecEvent`] and the argv windows after it.
+/// Reads one exec record from the ring: the fixed [`ExecEvent`], the argv windows, then the
+/// environment values.
 ///
 /// Accepts exactly the shapes the probe writes, so a record whose lengths disagree is refused,
-/// never read past its end:
+/// never read past its end. The argv block has three shapes:
 /// - nothing read: `head == 0` and `tail == 0`, any `total` (the `/proc` fallback);
 /// - a block that fits: `head == total <= ARGV_WINDOW_BYTES`, `tail == 0`;
 /// - a block over the window: `head == ARGV_HEAD_BYTES`, `tail` either `ARGV_TAIL_BYTES` or `0`
 ///   (the tail read failed).
 ///
+/// The environment is `env_count <= ENV_SLOT_COUNT` values, each named by an `env_ids` entry that
+/// indexes [`ENV_SECURITY_NAMES`], at most once.
+///
 /// # Errors
 /// [`ExecRecordError`] when the record is short or its lengths are not one of those shapes.
-pub fn parse_exec_record(item: &[u8]) -> Result<(ExecEvent, ExecArgv<'_>), ExecRecordError> {
+pub fn parse_exec_record(
+    item: &[u8],
+) -> Result<(ExecEvent, ExecArgv<'_>, ExecEnv<'_>), ExecRecordError> {
     let fixed = core::mem::size_of::<ExecEvent>();
     if item.len() < fixed {
         return Err(ExecRecordError::Short);
@@ -736,19 +842,35 @@ pub fn parse_exec_record(item: &[u8]) -> Result<(ExecEvent, ExecArgv<'_>), ExecR
         (ARGV_HEAD_BYTES, 0 | ARGV_TAIL_BYTES) => total > ARGV_WINDOW_BYTES,
         _ => false,
     };
-    if !shape_ok {
+    let count = usize::from(event.env_count);
+    let ids = event.env_ids;
+    let env_ok = count <= ENV_SLOT_COUNT
+        && ids[..count.min(ENV_SLOT_COUNT)]
+            .iter()
+            .enumerate()
+            .all(|(k, &id)| usize::from(id) < ENV_SLOT_COUNT && !ids[..k].contains(&id));
+    if !shape_ok || !env_ok {
         return Err(ExecRecordError::BadLengths);
     }
+    let argv_len = head + tail;
     let bytes = item
-        .get(fixed..fixed + head + tail)
+        .get(fixed..fixed + argv_len + count * ENV_SLOT_BYTES)
         .ok_or(ExecRecordError::Truncated)?;
-    let (head, tail) = bytes.split_at(head);
+    let (argv, slots) = bytes.split_at(argv_len);
+    let (head, tail) = argv.split_at(head);
     Ok((
         event,
         ExecArgv {
             total: event.argv_total,
             head,
             tail,
+        },
+        ExecEnv {
+            flags: event.env_flags,
+            count,
+            trunc: event.env_trunc,
+            ids,
+            slots,
         },
     ))
 }

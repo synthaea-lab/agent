@@ -235,10 +235,35 @@ pub(crate) struct ExecArgvOffsets {
     pub(crate) mm_arg_end: u32,
 }
 
+/// Byte offsets the exec probe needs to copy the environment block at `sched_process_exec`
+/// (#465, #363): `task_struct.mm` and the bounds of the environment strings in `mm_struct`. Its own
+/// gate, separate from [`ExecArgvOffsets`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ExecEnvOffsets {
+    pub(crate) task_mm: u32,
+    pub(crate) mm_env_start: u32,
+    pub(crate) mm_env_end: u32,
+}
+
 /// Reads `/sys/kernel/btf/vmlinux` for the exec probe's argv fields.
 pub(crate) fn read_exec_argv_offsets()
 -> Result<ExecArgvOffsets, Box<dyn std::error::Error + Send + Sync>> {
     read_kernel_btf(parse_exec_argv_offsets)
+}
+
+/// Reads `/sys/kernel/btf/vmlinux` for the exec probe's environment fields.
+pub(crate) fn read_exec_env_offsets()
+-> Result<ExecEnvOffsets, Box<dyn std::error::Error + Send + Sync>> {
+    read_kernel_btf(parse_exec_env_offsets)
+}
+
+fn parse_exec_env_offsets(data: &[u8]) -> Result<ExecEnvOffsets, BtfError> {
+    let table = TypeTable::parse(data)?;
+    Ok(ExecEnvOffsets {
+        task_mm: table.required_member_offset("task_struct", "mm")?,
+        mm_env_start: table.required_member_offset("mm_struct", "env_start")?,
+        mm_env_end: table.required_member_offset("mm_struct", "env_end")?,
+    })
 }
 
 fn parse_exec_argv_offsets(data: &[u8]) -> Result<ExecArgvOffsets, BtfError> {
@@ -825,6 +850,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_running_kernel_exec_env_offsets_when_available() {
+        if Path::new("/sys/kernel/btf/vmlinux").exists() {
+            let offsets = read_exec_env_offsets().expect("running kernel BTF has them");
+            // `env_end` follows `env_start` (two `unsigned long`s side by side).
+            assert_eq!(offsets.mm_env_end, offsets.mm_env_start + 8);
+            assert!(offsets.task_mm < 8192);
+        }
+    }
+
+    #[test]
     fn parses_running_kernel_open_cwd_offsets_when_available() {
         if Path::new("/sys/kernel/btf/vmlinux").exists() {
             let offsets = read_open_cwd_offsets().expect("running kernel BTF has them");
@@ -838,10 +873,11 @@ mod tests {
         }
     }
 
-    /// `task_struct { struct { mm } (anonymous) }` and `mm_struct { struct { arg_start; arg_end }
-    /// (anonymous) }`, the shape the exec probe's lookup has to look through.
+    /// `task_struct { struct { mm } (anonymous) }` and `mm_struct { struct { arg_start; arg_end;
+    /// env_start; env_end } (anonymous) }`, the shape the exec probe's lookup has to look through.
     fn exec_argv_btf() -> Vec<u8> {
-        let strings = b"\0int\0task_struct\0mm\0mm_struct\0arg_start\0arg_end\0".to_vec();
+        let strings =
+            b"\0int\0task_struct\0mm\0mm_struct\0arg_start\0arg_end\0env_start\0env_end\0".to_vec();
         let offset = |needle: &[u8]| string_offset(&strings, needle);
         let mut types = Vec::new();
         let mut push_u32 = |value: u32| types.extend_from_slice(&value.to_le_bytes());
@@ -864,11 +900,16 @@ mod tests {
         push_u32(0);
         push_u32(2);
         push_u32(1000 * 8);
-        // 4: struct { int arg_start; int arg_end; } (anonymous)
+        // 4: struct { int arg_start; int arg_end; int env_start; int env_end; } (anonymous)
         push_u32(0);
-        push_u32((BTF_KIND_STRUCT << 24) | 2);
-        push_u32(16);
-        for (name, byte) in [(&b"arg_start"[..], 0), (&b"arg_end"[..], 8)] {
+        push_u32((BTF_KIND_STRUCT << 24) | 4);
+        push_u32(32);
+        for (name, byte) in [
+            (&b"arg_start"[..], 0),
+            (&b"arg_end"[..], 8),
+            (&b"env_start"[..], 16),
+            (&b"env_end"[..], 24),
+        ] {
             push_u32(offset(name));
             push_u32(1);
             push_u32(byte * 8);
@@ -924,6 +965,18 @@ mod tests {
     #[test]
     fn exec_argv_offsets_are_refused_when_a_struct_is_missing() {
         assert!(parse_exec_argv_offsets(&minimal_btf(true)).is_err());
+    }
+
+    #[test]
+    fn parses_exec_env_offsets_through_anonymous_structs() {
+        assert_eq!(
+            parse_exec_env_offsets(&exec_argv_btf()).unwrap(),
+            ExecEnvOffsets {
+                task_mm: 1008,
+                mm_env_start: 336,
+                mm_env_end: 344,
+            }
+        );
     }
 
     #[test]

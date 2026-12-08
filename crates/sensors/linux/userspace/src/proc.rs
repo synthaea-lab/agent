@@ -136,21 +136,12 @@ fn argv_from_windows(windows: &sensor_linux_wire::ExecArgv<'_>) -> ExecArgvCaptu
 }
 
 /// Environment variable names the sensor captures at exec time (`ExecEvent::env_security`,
-/// issue #363) — the dynamic-linker-hijack family: `LD_PRELOAD`/`LD_LIBRARY_PATH` force a
-/// chosen shared object or search path onto every dynamically linked exec, `LD_AUDIT` is
-/// the quieter rt-audit-interface sibling of `LD_PRELOAD`, `LD_DEBUG_OUTPUT` can be abused
-/// to write attacker-controlled content to an arbitrary path via the dynamic linker's own
-/// debug tracing, and `GLIBC_TUNABLES` is the CVE-2023-4911 ("Looney Tunables") vector.
-/// Deliberately an allowlist capture, never the whole environment — environments carry
-/// secrets and multi-KB noise; only names on this list are ever read out of
-/// `/proc/<pid>/environ`, and only when present.
-const SECURITY_ENV_NAMES: [&str; 5] = [
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DEBUG_OUTPUT",
-    "GLIBC_TUNABLES",
-];
+/// issue #363): the dynamic-linker-hijack family, defined once in the wire crate because the
+/// exec probe keys its captured values on the same table. Deliberately an allowlist capture,
+/// never the whole environment — environments carry secrets and multi-KB noise; only names on
+/// this list are ever kept, and only when present.
+const SECURITY_ENV_NAMES: [&str; sensor_linux_wire::ENV_SLOT_COUNT] =
+    sensor_linux_wire::ENV_SECURITY_NAMES;
 
 /// Splits a NUL-separated `/proc/<pid>/environ` blob into `(name, value)` pairs, keeping
 /// only names in [`SECURITY_ENV_NAMES`] — same present-only, allowlist-only discipline as
@@ -186,6 +177,41 @@ pub(crate) fn read_proc_environ_security(pid: u32) -> Vec<(String, String)> {
             Vec::new()
         }
     }
+}
+
+/// The security-relevant environment of an exec event (#465, #363): the values the probe kept
+/// while it scanned the environment at exec time, else `/proc/<pid>/environ`, the drain-time read
+/// that a short-lived process had already outlived.
+///
+/// A scan that reached the end of the block is the whole answer, and `/proc` is not read. A scan
+/// that stopped early (`incomplete`) is completed from `/proc`, which can still be late; an exec
+/// the probe did not scan at all (no BTF offsets) is `/proc` alone, as before.
+pub(crate) fn exec_env_security(
+    pid: u32,
+    env: &sensor_linux_wire::ExecEnv<'_>,
+) -> Vec<(String, String)> {
+    if !env.scanned() {
+        return read_proc_environ_security(pid);
+    }
+    let mut out: Vec<(String, String)> = env
+        .values()
+        .map(|(name, value, _cut)| {
+            (
+                name.to_string(),
+                String::from_utf8_lossy(value).into_owned(),
+            )
+        })
+        .collect();
+    if env.incomplete() {
+        for entry in read_proc_environ_security(pid) {
+            // The probe keeps the first occurrence of a name, as the dynamic linker reads it:
+            // a name it already has is not replaced by a later one.
+            if !out.iter().any(|(name, _)| *name == entry.0) {
+                out.push(entry);
+            }
+        }
+    }
+    out
 }
 
 /// The executed image of `pid` with its symlinks resolved, for [`ExecEvent::image_realpath`]
@@ -827,5 +853,83 @@ mod tests {
             read_exec_realpath(std::process::id(), link.to_str().expect("utf-8")).as_deref(),
             expected.to_str()
         );
+    }
+}
+
+#[cfg(test)]
+mod exec_env_tests {
+    use sensor_linux_wire::{
+        ENV_FLAG_INCOMPLETE, ENV_FLAG_SCANNED, ENV_SLOT_BYTES, ExecEvent, parse_exec_record,
+    };
+
+    use super::{SECURITY_ENV_NAMES, exec_env_security};
+
+    /// A pid that cannot exist: `/proc/<pid>/environ` is then unreadable, so only the kernel
+    /// bytes are in play.
+    const NO_SUCH_PID: u32 = u32::MAX;
+
+    /// The record the probe writes for `values` (name id, value) found by a scan with `flags`.
+    fn record(flags: u8, values: &[(u8, &[u8])]) -> Vec<u8> {
+        let fixed = std::mem::size_of::<ExecEvent>();
+        let mut bytes = vec![0u8; fixed];
+        bytes[std::mem::offset_of!(ExecEvent, env_count)] = values.len() as u8;
+        bytes[std::mem::offset_of!(ExecEvent, env_flags)] = flags;
+        for (k, (id, value)) in values.iter().enumerate() {
+            bytes[std::mem::offset_of!(ExecEvent, env_ids) + k] = *id;
+            // The slot holds the whole `NAME=value` entry the probe copied.
+            let mut entry = SECURITY_ENV_NAMES[usize::from(*id)].as_bytes().to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value);
+            let mut slot = vec![0u8; ENV_SLOT_BYTES];
+            slot[..entry.len()].copy_from_slice(&entry);
+            bytes.extend_from_slice(&slot);
+        }
+        bytes
+    }
+
+    fn security(flags: u8, values: &[(u8, &[u8])]) -> Vec<(String, String)> {
+        let rec = record(flags, values);
+        let (_, _, env) = parse_exec_record(&rec).unwrap();
+        exec_env_security(NO_SUCH_PID, &env)
+    }
+
+    #[test]
+    fn a_scan_gives_its_values_without_proc() {
+        assert_eq!(
+            security(ENV_FLAG_SCANNED, &[(0, b"/tmp/x.so"), (2, b"/tmp/a.so")]),
+            vec![
+                ("LD_PRELOAD".to_string(), "/tmp/x.so".to_string()),
+                ("LD_AUDIT".to_string(), "/tmp/a.so".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scan_that_found_nothing_is_an_empty_environment_not_a_fallback() {
+        // Scanned and clean: `/proc` is not consulted (the pid here cannot be read anyway, so this
+        // pins the empty answer; the missing read is the point of the probe).
+        assert!(security(ENV_FLAG_SCANNED, &[]).is_empty());
+    }
+
+    #[test]
+    fn no_scan_falls_back_to_proc() {
+        // A process that is gone gives nothing from `/proc` either: the fallback is empty, not an error.
+        assert!(security(0, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_incomplete_scan_keeps_what_it_found() {
+        let got = security(ENV_FLAG_SCANNED | ENV_FLAG_INCOMPLETE, &[(0, b"/tmp/x.so")]);
+        assert_eq!(
+            got,
+            vec![("LD_PRELOAD".to_string(), "/tmp/x.so".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_value_is_kept_lossily() {
+        let got = security(ENV_FLAG_SCANNED, &[(0, b"/tmp/\xff.so")]);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.starts_with("/tmp/") && got[0].1.ends_with(".so"));
     }
 }

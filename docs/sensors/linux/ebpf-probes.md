@@ -115,6 +115,7 @@ and writes the offsets into `#[no_mangle]` globals before load with `EbpfLoader:
 | --- | --- | --- | --- |
 | `TASK_PID_OFFSET`, `TASK_TGID_OFFSET`, `TASK_COMM_OFFSET`, `BINPRM_FILENAME_OFFSET`, `SYSCALL_ARG_OFFSETS`, `SYSCALL_NR_OFFSET` | `task_struct.{pid,tgid,comm}`, `linux_binprm.filename`, `pt_regs` argument registers and syscall number (`orig_ax` on x86, `syscallno` on arm64) | yes | Sensor start fails: "could not read required fields from kernel BTF" |
 | `EXEC_ARGV_ENABLED`, `TASK_MM_OFFSET`, `MM_ARG_START_OFFSET`, `MM_ARG_END_OFFSET` | `task_struct.mm`, `mm_struct.arg_start/arg_end` | no | Exec probe reads no argv; userspace falls back to `/proc` |
+| `EXEC_ENV_ENABLED`, `ENV_TASK_MM_OFFSET`, `MM_ENV_START_OFFSET`, `MM_ENV_END_OFFSET` | `task_struct.mm`, `mm_struct.env_start/env_end` | no | Exec probe scans no environment; userspace falls back to `/proc/<pid>/environ` |
 | `INODE_SETATTR_ENABLED`, `IATTR_*_OFFSET`, `DENTRY_PARENT_OFFSET`, `DENTRY_NAME_PTR_OFFSET` | `iattr`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | `inode_setattr` emits nothing |
 | `OPEN_CWD_ENABLED`, `OPEN_CWD_*_OFFSET` (seven) | `task_struct.fs`, `fs_struct.{pwd,root}`, `path.{mnt,dentry}`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | The probe stores no working directory; a relative open is resolved from `/proc` as in wire v30 |
 
@@ -148,7 +149,7 @@ Every event starts with an `EventMeta` ([wire format](wire-format.md#eventmeta))
 
 | Ring buffer | Size | Notes |
 | --- | --- | --- |
-| `EXEC_EVENTS` | 512 KiB | Variable-length records (fixed part + argv bytes) |
+| `EXEC_EVENTS` | 512 KiB | Variable-length records (fixed part + argv bytes + up to five 256-byte environment values) |
 | `FILE_OPEN_EVENTS` | 1 MiB | systemd's device enumeration opens files under `/sys` in bursts of a few thousand, with relative paths the read filter cannot drop (#334); 256 KiB lost 64% of 2,000- and 3,000-open bursts |
 | `FILE_SET_TIME_EVENTS` | 1 MiB | `tar x` / `cp -a` emit one ~400-byte event per file; 256 KiB lost most of a 3000-file unpack |
 | `SIGNAL_EVENTS` | 64 KiB | Filtered to tamper-relevant targets |

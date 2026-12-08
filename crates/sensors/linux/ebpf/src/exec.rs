@@ -8,13 +8,14 @@ use aya_ebpf::{
     Global,
     helpers::{
         bpf_get_current_comm, bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
-        bpf_probe_read_user_buf,
+        bpf_probe_read_user_buf, bpf_probe_read_user_str_bytes,
     },
     macros::map,
     maps::{PerCpuArray, RingBuf},
 };
 use sensor_linux_wire::{
-    ARGV_HEAD_BYTES, ARGV_TAIL_BYTES, ARGV_WINDOW_BYTES, ExecEvent, ExecRecord, TASK_COMM_LEN,
+    ARGV_HEAD_BYTES, ARGV_TAIL_BYTES, ARGV_WINDOW_BYTES, ENV_FLAG_INCOMPLETE, ENV_FLAG_SCANNED,
+    ENV_SECURITY_NAMES, ENV_SLOT_BYTES, ENV_SLOT_COUNT, ExecEvent, ExecRecord, TASK_COMM_LEN,
 };
 
 use crate::PROC_LINEAGE;
@@ -49,7 +50,19 @@ static MM_ARG_START_OFFSET: Global<u32> = Global::new(0);
 #[unsafe(no_mangle)]
 static MM_ARG_END_OFFSET: Global<u32> = Global::new(0);
 
-/// Reads the current task's argument block into `rec.argv`
+// The environment scan (#465, #363): its own gate and offsets, so a kernel whose BTF lacks them
+// keeps argv, and the other way round. `ENV_TASK_MM_OFFSET` is `task_struct.mm` again, read from
+// the same BTF member as `TASK_MM_OFFSET` but enabled separately.
+#[unsafe(no_mangle)]
+static EXEC_ENV_ENABLED: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static ENV_TASK_MM_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static MM_ENV_START_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static MM_ENV_END_OFFSET: Global<u32> = Global::new(0);
+
+/// Reads the current task's argument block into `rec.windows`
 /// (<https://github.com/synthaea-lab/agent/issues/48>): all of it when it
 /// fits in `ARGV_WINDOW_BYTES`, else the first `ARGV_HEAD_BYTES` and the last `ARGV_TAIL_BYTES`.
 /// At `sched_process_exec` the new `mm` is installed and `execve` has just copied the strings
@@ -86,7 +99,8 @@ unsafe fn read_exec_argv(rec: *mut ExecRecord) -> usize {
             return 0;
         }
         let total = end - start;
-        let argv = &mut (*rec).argv;
+        let windows = &mut (*rec).windows;
+        let argv = &mut windows[..ARGV_WINDOW_BYTES];
         // Lengths are clamped before each helper call so the verifier sees an upper bound,
         // and each window is one helper call, not a byte loop (same as the DNS/TLS payloads).
         let head = if total > ARGV_WINDOW_BYTES as u64 {
@@ -116,6 +130,270 @@ unsafe fn read_exec_argv(rec: *mut ExecRecord) -> usize {
         }
         (*rec).event.argv_tail_len = ARGV_TAIL_BYTES as u16;
         ARGV_WINDOW_BYTES
+    }
+}
+
+/// Bytes of one environment entry the scan reads at a time. A longer entry is read in several
+/// pieces and only its first piece is compared with the names.
+const ENTRY_BYTES: usize = 1024;
+
+/// Per-CPU scratch for the environment scan (see `scan_exec_env`): one entry, 8-aligned so its
+/// first two words can be compared with a name directly, and the names found so far.
+///
+/// The scan's progress lives in map memory (here and in the zeroed `ExecEvent`), not in registers
+/// or on the stack: the verifier tracks a scalar's exact value, so a bitmask and a counter that
+/// differ per path would keep every path of a 256-iteration loop alive as its own state, past its
+/// million-instruction budget. Read back from a map, they are unknown scalars and the paths merge.
+#[repr(C)]
+struct EnvEntry {
+    words: [u64; ENTRY_BYTES / 8],
+    /// Bit `id` is set once `ENV_SECURITY_NAMES[id]` has a value (the first occurrence is kept).
+    found: u32,
+    /// Argv bytes in the record: where the first value goes. Kept here and read back for each
+    /// match, so the slot's address is derived from `rec` each time, not carried (spilled to the
+    /// stack) across the loop, where a 6.1 verifier loses its pointer type.
+    at: u32,
+}
+
+#[map]
+static EXEC_ENV_ENTRY: PerCpuArray<EnvEntry> = PerCpuArray::with_max_entries(1, 0);
+
+/// Most entries (or pieces of a long entry) the scan walks. The verifier needs a bound, and 256
+/// covers environments of a couple of hundred variables; a block longer than that is reported as
+/// incomplete (`ENV_FLAG_INCOMPLETE`) and userspace falls back to `/proc/<pid>/environ`.
+const MAX_ENTRIES: usize = 256;
+
+/// A name and its `=`, as the two 64-bit words the probe compares: the bytes, and which of them
+/// count (a name shorter than 16 bytes leaves the rest of the second word out of the comparison).
+/// `len` is the bytes of `NAME=`, which the comparison needs to know the entry is that long.
+#[derive(Clone, Copy)]
+struct EnvPattern {
+    w0: u64,
+    m0: u64,
+    w1: u64,
+    m1: u64,
+    /// Bytes of `NAME=`.
+    len: usize,
+}
+
+const fn word(bytes: &[u8; 16], at: usize) -> u64 {
+    u64::from_ne_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+/// The patterns of `ENV_SECURITY_NAMES`, computed at compile time from the table userspace also
+/// reads, so the two cannot disagree on what an id means.
+const fn env_patterns() -> [EnvPattern; ENV_SLOT_COUNT] {
+    let mut out = [EnvPattern {
+        w0: 0,
+        m0: 0,
+        w1: 0,
+        m1: 0,
+        len: 0,
+    }; ENV_SLOT_COUNT];
+    let mut i = 0;
+    while i < ENV_SLOT_COUNT {
+        let name = ENV_SECURITY_NAMES[i].as_bytes();
+        let len = name.len() + 1;
+        assert!(len <= 16, "`NAME=` must fit two 64-bit words");
+        let mut bytes = [0u8; 16];
+        let mut mask = [0u8; 16];
+        let mut j = 0;
+        while j < len {
+            bytes[j] = if j < name.len() { name[j] } else { b'=' };
+            mask[j] = 0xff;
+            j += 1;
+        }
+        out[i] = EnvPattern {
+            w0: word(&bytes, 0),
+            m0: word(&mask, 0),
+            w1: word(&bytes, 8),
+            m1: word(&mask, 8),
+            len,
+        };
+        i += 1;
+    }
+    out
+}
+
+const ENV_PATTERNS: [EnvPattern; ENV_SLOT_COUNT] = env_patterns();
+
+/// Whether the entry in the scratch (`n` bytes, NUL excluded, first two words `w0` and `w1`)
+/// starts with `ENV_SECURITY_NAMES[ID]` and `=`.
+#[inline(always)]
+fn is_name<const ID: usize>(n: usize, w0: u64, w1: u64) -> bool {
+    let pat = ENV_PATTERNS[ID];
+    // `n >= pat.len`: every compared byte was written by this entry's read, not left over from
+    // an earlier one.
+    n >= pat.len && w0 & pat.m0 == pat.w0 && w1 & pat.m1 == pat.w1
+}
+
+/// The index in `ENV_SECURITY_NAMES` of the variable the entry sets, `ENV_SLOT_COUNT` when it is
+/// none of them. One chain of comparisons and one result, so the verifier sees a single join
+/// point after it, not one path per combination of names.
+#[inline(always)]
+fn env_name_id(n: usize, w0: u64, w1: u64) -> usize {
+    if is_name::<0>(n, w0, w1) {
+        0
+    } else if is_name::<1>(n, w0, w1) {
+        1
+    } else if is_name::<2>(n, w0, w1) {
+        2
+    } else if is_name::<3>(n, w0, w1) {
+        3
+    } else if is_name::<4>(n, w0, w1) {
+        4
+    } else {
+        ENV_SLOT_COUNT
+    }
+}
+
+/// Copies the whole entry at `p` (`NAME=value`) from user memory into the next slot after the argv
+/// bytes (`entry.at`) and records it as variable `id`: the first occurrence of a name is kept,
+/// as the dynamic linker reads it. The count, the cut marks and the flags are the event's own
+/// fields, read and written through memory (see [`EnvEntry`]). Userspace drops the `NAME=` prefix;
+/// the probe needs no per-name length.
+///
+/// # Safety
+/// `rec` and `entry` are the caller's valid scratch entries, `entry.at <= ARGV_WINDOW_BYTES` and
+/// `id < ENV_SLOT_COUNT`.
+#[inline(always)]
+unsafe fn keep_entry(entry: *mut EnvEntry, rec: *mut ExecRecord, p: u64, id: usize) {
+    // SAFETY: `rec` and `entry` are valid for the whole call; the slot bound is checked by
+    // `get_mut`; volatile accesses keep the progress in memory.
+    unsafe {
+        let found = core::ptr::read_volatile(&raw const (*entry).found);
+        let count = usize::from(core::ptr::read_volatile(&raw const (*rec).event.env_count));
+        if found & (1 << id) != 0 || count >= ENV_SLOT_COUNT {
+            return;
+        }
+        let at = core::ptr::read_volatile(&raw const (*entry).at) as usize;
+        if at > ARGV_WINDOW_BYTES {
+            return;
+        }
+        let off = at + count * ENV_SLOT_BYTES;
+        let windows = &mut (*rec).windows;
+        let Some(slot) = windows.get_mut(off..off + ENV_SLOT_BYTES) else {
+            fail_env_scan(rec);
+            return;
+        };
+        let Ok(entry_bytes) = bpf_probe_read_user_str_bytes(p as *const u8, slot) else {
+            fail_env_scan(rec);
+            return;
+        };
+        if entry_bytes.len() >= ENV_SLOT_BYTES - 1 {
+            let trunc = core::ptr::read_volatile(&raw const (*rec).event.env_trunc);
+            core::ptr::write_volatile(&raw mut (*rec).event.env_trunc, trunc | (1 << count));
+        }
+        core::ptr::write_volatile(&raw mut (*rec).event.env_ids[count], id as u8);
+        core::ptr::write_volatile(&raw mut (*entry).found, found | (1 << id));
+        core::ptr::write_volatile(&raw mut (*rec).event.env_count, (count + 1) as u8);
+    }
+}
+
+/// Marks the scan as unable to vouch for the whole block (`ENV_FLAG_INCOMPLETE`).
+///
+/// # Safety
+/// `rec` is the caller's valid scratch entry.
+#[inline(always)]
+unsafe fn fail_env_scan(rec: *mut ExecRecord) {
+    // SAFETY: `rec` is valid; see `match_name` on the volatile access.
+    unsafe {
+        let flags = core::ptr::read_volatile(&raw const (*rec).event.env_flags);
+        core::ptr::write_volatile(&raw mut (*rec).event.env_flags, flags | ENV_FLAG_INCOMPLETE);
+    }
+}
+
+/// Scans the current task's environment block at exec time (#465, #363) and writes the values of
+/// the variables in `ENV_SECURITY_NAMES` into `rec.windows`, one `ENV_SLOT_BYTES` slot each, right
+/// after the `at` argv bytes. Userspace used to read `/proc/<pid>/environ` when it drained the
+/// event, after a short-lived process (`LD_PRELOAD=... /bin/true`) had exited.
+///
+/// The block is `NAME=value\0` entries. Each is read with one bounded string copy into a scratch
+/// and its first 16 bytes compared with the names as two words; nothing else of the environment
+/// is copied out. A value is copied from user memory into its slot by a second string copy. An
+/// entry longer than `ENTRY_BYTES` is read in pieces, of which only the first can name a variable.
+/// If the loop bound or a failed read stops the scan, the event says so (`ENV_FLAG_INCOMPLETE`).
+/// Returns the number of value bytes written at `at`.
+///
+/// # Safety
+/// `rec` points at the per-CPU scratch entry, whose `event` the caller zeroed.
+unsafe fn scan_exec_env(rec: *mut ExecRecord, at: usize) -> usize {
+    if EXEC_ENV_ENABLED.load() == 0 || at > ARGV_WINDOW_BYTES {
+        return 0;
+    }
+    // SAFETY: as in `read_exec_argv`: kernel reads through `bpf_probe_read_kernel`, user reads
+    // through the bounded `bpf_probe_read_user_*` helpers, all failing instead of faulting.
+    unsafe {
+        let task = aya_ebpf::helpers::bpf_get_current_task() as *const u8;
+        let Ok(mm) = bpf_probe_read_kernel(
+            task.add(ENV_TASK_MM_OFFSET.load() as usize)
+                .cast::<*const u8>(),
+        ) else {
+            return 0;
+        };
+        if mm.is_null() {
+            return 0;
+        }
+        let (Ok(start), Ok(end)) = (
+            bpf_probe_read_kernel(mm.add(MM_ENV_START_OFFSET.load() as usize).cast::<u64>()),
+            bpf_probe_read_kernel(mm.add(MM_ENV_END_OFFSET.load() as usize).cast::<u64>()),
+        ) else {
+            return 0;
+        };
+        let Some(entry) = EXEC_ENV_ENTRY.get_ptr_mut(0) else {
+            return 0;
+        };
+        (*rec).event.env_flags = ENV_FLAG_SCANNED;
+        core::ptr::write_volatile(&raw mut (*entry).found, 0);
+        core::ptr::write_volatile(&raw mut (*entry).at, at as u32);
+        let buf = core::slice::from_raw_parts_mut(entry.cast::<u8>(), ENTRY_BYTES);
+        let mut p = start;
+        let mut at_start = true;
+        let mut done = false;
+        let mut i = 0usize;
+        while i < MAX_ENTRIES {
+            i += 1;
+            if p >= end {
+                done = true;
+                break;
+            }
+            let Ok(chunk) = bpf_probe_read_user_str_bytes(p as *const u8, buf) else {
+                break;
+            };
+            let n = chunk.len();
+            if at_start {
+                let words = entry.cast::<u64>();
+                let id = env_name_id(n, *words, *words.add(1));
+                if id < ENV_SLOT_COUNT {
+                    keep_entry(entry, rec, p, id);
+                }
+            }
+            if n >= ENTRY_BYTES - 1 {
+                // The piece filled the scratch: the entry goes on after it.
+                p += n as u64;
+                at_start = false;
+            } else {
+                p += n as u64 + 1;
+                at_start = true;
+            }
+        }
+        if !done {
+            fail_env_scan(rec);
+        }
+        let count = usize::from(core::ptr::read_volatile(&raw const (*rec).event.env_count));
+        if count > ENV_SLOT_COUNT {
+            return 0;
+        }
+        count * ENV_SLOT_BYTES
     }
 }
 
@@ -194,18 +472,23 @@ pub(crate) fn record_sched_process_exec(pid: u32, filename_ptr: *const u8) -> u3
         }
 
         let argv_len = read_exec_argv(rec);
-        // A variable-length record: the fixed event and the argv bytes read, no
-        // more. The bound is re-checked here so the verifier sees the emitted size is at most
-        // the scratch entry.
-        if argv_len > ARGV_WINDOW_BYTES {
+        let env_len = scan_exec_env(rec, argv_len);
+        // A variable-length record: the fixed event, the argv bytes read and the environment
+        // values kept, no more. The bounds are re-checked here so the verifier sees the emitted
+        // size is at most the scratch entry.
+        if argv_len > ARGV_WINDOW_BYTES
+            || env_len > ENV_SLOT_COUNT * ENV_SLOT_BYTES
+            || argv_len + env_len > ARGV_WINDOW_BYTES + ENV_SLOT_COUNT * ENV_SLOT_BYTES
+        {
             return 1;
         }
-        // SAFETY: `ExecRecord` is `repr(C)` with `event` first and `argv` right after it, so
-        // the first `size_of::<ExecEvent>() + argv_len` bytes (argv_len <= ARGV_WINDOW_BYTES,
-        // checked above) lie inside the scratch entry, and every one of them was written.
+        // SAFETY: `ExecRecord` is `repr(C)` with `event` first and `windows` right after it, so
+        // the first `size_of::<ExecEvent>() + argv_len + env_len` bytes (both bounded above) lie
+        // inside the scratch entry; the argv windows were written at `[0..argv_len)` and the
+        // environment values at `[argv_len..argv_len + env_len)`.
         let bytes = core::slice::from_raw_parts(
             rec.cast::<u8>(),
-            core::mem::size_of::<ExecEvent>() + argv_len,
+            core::mem::size_of::<ExecEvent>() + argv_len + env_len,
         );
         if EXEC_EVENTS.output::<[u8]>(bytes, 0).is_err() {
             crate::count_ring_drop(sensor_linux_wire::ring::EXEC);
