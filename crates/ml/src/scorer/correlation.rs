@@ -197,20 +197,36 @@ impl CorrelationScorer {
 
 // ── score → log-odds ─────────────────────────────────────────────────────────
 
-/// Upper bound on the log-odds a single T2 update may add. `+3.0` moves an entity
-/// from the ~1% prior to ~29% on its own — enough to matter next to the per-feature
-/// LLRs, not enough to alert without corroboration (`BAYES_THRESHOLD` is `+2.0` from
-/// a `-4.6` prior, so T2 alone stays well short).
-const LLR_MAX: f32 = 3.0;
+/// Upper bound on the log-odds a single T2 update may add. T2 is a corroborating term, so
+/// the cap is set from what it was measured to be worth (#465), not from what would look
+/// big next to the hand-calibrated terms.
+///
+/// On a labelled corpus (Rocky 9 and Debian 12 benign captures, 28 256 processes; 60 Rocky
+/// runs of the 20 lab scenarios, 1 203 processes) the model flagged 24 benign processes
+/// and no malicious one: the best estimate of its likelihood ratio below the threshold is 0
+/// and the 95% upper bound is about +1.0. The old `+3.0` was therefore not supported by the
+/// data, and it was not harmless: a package manager (`dnf`, `pip`, `npm`, a Chromium
+/// helper) reaches about +1.3 from the hand-calibrated terms alone, and a T2 term of
+/// +1.06 to +1.16 on its first connections took it over `BAYES_THRESHOLD` (+2.0): 15 `BAYES`
+/// alerts when three rounds of nine benign Rocky scenarios were replayed offline, none
+/// without the model. `+0.5` keeps those at about 1.8: it can still tip a belief other
+/// evidence has nearly raised, but not one that is merely busy.
+///
+/// The cap is a margin, not a guarantee: a benign process whose hand-calibrated evidence is
+/// already within 0.5 of the threshold can still be tipped. Raise it only with a measured
+/// separation between benign and malicious scores.
+const LLR_MAX: f32 = 0.5;
 /// Lower bound. A confidently-normal window should pull the belief down, but a
-/// behaviour model exonerates far more weakly than it accuses — hence the asymmetry.
-const LLR_MIN: f32 = -1.0;
-/// Slope of the linear map from `decision_function` to log-odds. **Provisional**:
-/// `decision_function ≈ -0.15` is "clearly anomalous" for this model, and `0.15 * GAIN
-/// ≈ LLR_MAX`. The real value comes from the pipeline's LLR calibration on a benign
-/// multi-event baseline (#44), the same step that regenerates
-/// `correlator::bayes::log_likelihood_ratio` — until then this is a placeholder that
-/// only ever contributes to a belief, never alerts alone.
+/// behaviour model exonerates far more weakly than it accuses — hence the asymmetry, kept
+/// at half the cap. The same corpus gives no support for more: the benign-heavy bin of
+/// scores above `+0.1` has an empirical ratio of about -0.04. The shipped model returns no
+/// score above its conformal threshold, so the floor only reaches a model without one.
+const LLR_MIN: f32 = -0.25;
+/// Slope of the linear map from `decision_function` to log-odds. With the cap at `+0.5`
+/// it only shapes the sliver between the conformal threshold (`-0.017` for the shipped
+/// model) and the cap, reached at `-0.025`. The measurement behind #465 found no
+/// score range where the model separates malicious from benign processes, so there is no
+/// slope to calibrate until a corpus that does is available.
 const GAIN: f32 = 20.0;
 
 /// Maps a [`CorrelationScorer::score`] value to the log-odds term the correlator adds
@@ -250,6 +266,21 @@ mod tests {
     fn llr_is_clamped_both_ways() {
         assert_eq!(score_to_llr(-10.0), LLR_MAX);
         assert_eq!(score_to_llr(10.0), LLR_MIN);
+    }
+
+    #[test]
+    fn cap_keeps_a_busy_package_manager_under_the_bayes_threshold() {
+        // #465: `dnf`, `pip`, `npm` reach ~1.3 log-odds from the hand-calibrated terms; the
+        // alert threshold is 2.0 (`correlator::bayes::BAYES_THRESHOLD`, not importable here).
+        const HAND_EVIDENCE_OF_A_PACKAGE_MANAGER: f32 = 1.3;
+        const BAYES_THRESHOLD: f32 = 2.0;
+        // Worst scores seen on those processes (-0.053/-0.058) and a far more anomalous one.
+        for score in [-0.058, -0.2, -10.0] {
+            assert!(
+                HAND_EVIDENCE_OF_A_PACKAGE_MANAGER + score_to_llr(score) < BAYES_THRESHOLD,
+                "score {score} must not tip a package manager over the alert threshold",
+            );
+        }
     }
 
     #[test]

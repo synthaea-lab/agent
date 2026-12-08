@@ -160,11 +160,24 @@ The correlator cannot call `ml` itself, because `ml` depends on `correlator` for
 the sink computes the score and hands it over.
 
 [`score_to_llr`](../../crates/ml/src/scorer/correlation.rs) maps the score linearly:
-`(-score × 20).clamp(-1.0, 3.0)`. The cap of +3.0 moves an entity from the roughly 1% prior to
-about 29% on its own: enough to matter next to the hand-calibrated likelihood ratios, never
-enough to cross the alert threshold without corroboration. The floor is lower in magnitude
-because a behaviour model clears a process much more weakly than it accuses one. The gain of
-20 is **provisional**, pending calibration on a benign multi-event baseline.
+`(-score × 20).clamp(-0.25, 0.5)`. The cap of +0.5 is a measured margin, not a guarantee. A package
+manager (`dnf`, `pip`, `npm`) or a Chromium helper reaches about +1.3 log-odds from the
+hand-calibrated terms alone, and the alert threshold is +2.0; the former cap of +3.0, with T2 terms of
++1.06 to +1.16 on those processes' first connections, tipped them over it. The floor is lower in
+magnitude because a behaviour model clears a process much more weakly than it accuses one.
+
+What the cap rests on (agent#465, `correlation-iforest-linux` 0.1.0, 2026-12-07):
+
+- On 28 256 benign processes (Rocky 9 and Debian 12 captures) and 1 203 processes from 60 runs of
+  the 20 lab scenarios (Rocky 9), the model flags 24 benign processes and no malicious one. Every
+  scenario's lowest score stays above the conformal threshold, so there is no score range where
+  malicious processes outnumber benign ones, and no likelihood ratio to calibrate. The 95% upper
+  bound of the ratio below the threshold is about +1.0.
+- The gain of 20 only shapes the sliver between the threshold (-0.017) and the cap (-0.025).
+  It stays as it was; it is not calibrated, because there is nothing to calibrate it against.
+- Raise the cap only with a corpus that shows a measured separation (real attacks, several
+  operating systems). The simulated scenarios are benign by construction and ran on one OS.
+- `agent replay --events <capture> --model-root <registry>` reproduces the effect offline.
 
 No T2 model is trained on real multi-event captures yet. The extractor and the scorer exist so
 that data can be scored as soon as it does.
