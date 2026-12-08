@@ -11,7 +11,7 @@ tested without a kernel is pure and compiles on every OS:
 | Pure module | What its tests pin |
 | --- | --- |
 | [`normalize/`](../../../crates/sensors/linux/userspace/src/normalize) | Every wire → schema mapping; open-flag masking; argv truth table; rename path resolution; FILETIME conversion |
-| [`proc.rs`](../../../crates/sensors/linux/userspace/src/proc.rs) | cmdline/environ/stat parsing, argv windows to tokens, comm with spaces and `)` |
+| [`proc.rs`](../../../crates/sensors/linux/userspace/src/proc.rs) | cmdline/environ/stat parsing, argv windows to tokens, `exec_env_security` (scanned, not scanned, incomplete), comm with spaces and `)` |
 | [`btf.rs`](../../../crates/sensors/linux/userspace/src/btf.rs) | Synthetic BTF blobs, refusal of truncated or incomplete BTF, the running kernel's BTF when present |
 | [`syscall.rs`](../../../crates/sensors/linux/userspace/src/syscall.rs) | Dispatch handler ids unique and in range |
 | [`parent_image.rs`](../../../crates/sensors/linux/userspace/src/parent_image.rs), [`sensor-linux-container`](../../../crates/sensors/linux/container/src/lib.rs), [`unit_procs.rs`](../../../crates/sensors/linux/userspace/src/unit_procs.rs) | Caches and scans over fake `/proc` and cgroup trees, injected liveness tests |
