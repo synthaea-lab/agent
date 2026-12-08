@@ -22,6 +22,9 @@ fn fixture(name: &str) -> PathBuf {
 /// Serves one TLS connection (`server.pem` for `localhost`) with `{"ok":true}`
 /// and returns the base URL. A client that rejects the certificate just
 /// makes the handshake fail on this side too, which the thread ignores.
+// rustls 0.23.48 deprecates the `ring` provider (no post-quantum support).
+// The test server stays on it because the agent links `ring` only.
+#[allow(deprecated)]
 fn serve_once() -> String {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(fixture("server.pem"))
         .unwrap()
