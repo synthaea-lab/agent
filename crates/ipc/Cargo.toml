@@ -23,7 +23,7 @@ tracing = { workspace = true }
 # would prevent a non-admin CLI from connecting AT ALL, including for the
 # unauthorized-peer-rejected test. Explicit check gives us both accept and
 # reject paths under the same code path.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
