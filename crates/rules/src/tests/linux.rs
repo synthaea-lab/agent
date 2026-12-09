@@ -508,6 +508,106 @@ fn ld_audit_outside_trust_set_alerts() {
     );
 }
 
+// The ways round the rule found after #465: each value loads an object from outside the trust
+// set and looked trusted to the first version of the check.
+
+#[test]
+fn ld_preload_relative_path_alerts() {
+    for value in ["./evil.so", "tmp/evil.so", "$ORIGIN/evil.so"] {
+        let event = exec_with_env(&[("LD_PRELOAD", value)]);
+        assert!(check_ld_preload_hijack(&event, &[]).is_some(), "{value}");
+    }
+}
+
+#[test]
+fn ld_preload_dot_dot_out_of_a_trusted_prefix_alerts() {
+    let event = exec_with_env(&[("LD_PRELOAD", "/usr/lib/../../tmp/evil.so")]);
+    assert!(check_ld_preload_hijack(&event, &[]).is_some());
+}
+
+#[test]
+fn ld_preload_space_separated_list_alerts() {
+    // The loader splits LD_PRELOAD on spaces as well as colons.
+    let event = exec_with_env(&[("LD_PRELOAD", "/usr/lib64/libm.so.6 /tmp/evil.so")]);
+    assert!(check_ld_preload_hijack(&event, &[]).is_some());
+}
+
+#[test]
+fn ld_preload_bare_name_alerts_when_the_library_path_leaves_the_trust_set() {
+    let event = exec_with_env(&[("LD_LIBRARY_PATH", "/tmp"), ("LD_PRELOAD", "evil.so")]);
+    let alert = check_ld_preload_hijack(&event, &[]).expect("must alert");
+    assert!(alert.message.contains("evil.so"));
+    // The same name with a trusted library path is the ordinary case.
+    let event = exec_with_env(&[
+        ("LD_LIBRARY_PATH", "/usr/lib64:/usr/local/lib"),
+        ("LD_PRELOAD", "libjemalloc.so.2"),
+    ]);
+    assert!(check_ld_preload_hijack(&event, &[]).is_none());
+}
+
+#[test]
+fn a_trusted_ld_preload_does_not_hide_an_untrusted_ld_audit() {
+    // Both are loaded; judging only the first pair found missed the second.
+    let event = exec_with_env(&[
+        ("LD_PRELOAD", "/usr/lib64/libm.so.6"),
+        ("LD_AUDIT", "/tmp/audit-evil.so"),
+    ]);
+    let alert = check_ld_preload_hijack(&event, &[]).expect("must alert");
+    assert!(alert.message.contains("LD_AUDIT=/tmp/audit-evil.so"));
+}
+
+#[test]
+fn a_trusted_pair_before_an_untrusted_one_of_the_same_name_does_not_hide_it() {
+    let event = exec_with_env(&[
+        ("LD_PRELOAD", "/usr/lib64/libm.so.6"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+    ]);
+    assert!(check_ld_preload_hijack(&event, &[]).is_some());
+}
+
+#[test]
+fn a_cut_ld_preload_alerts_even_when_what_was_captured_is_trusted() {
+    // The sensor keeps `schema::ENV_VALUE_CUT` after a value that outgrew its slot: the entries
+    // after the cut were never seen.
+    let cut = format!("/usr/lib64/libm.so.6:{}", schema::ENV_VALUE_CUT);
+    let event = exec_with_env(&[("LD_PRELOAD", &cut)]);
+    let alert = check_ld_preload_hijack(&event, &[]).expect("must alert");
+    assert!(alert.message.contains("longer than the capture slot"));
+    assert!(!alert.message.contains('\0'));
+}
+
+#[test]
+fn a_repeated_ld_preload_alerts_even_when_the_captured_value_is_trusted() {
+    // The sensor adds a `schema::ENV_VALUE_REPEATED` pair for a name set more than once: glibc
+    // loads the last value, musl the first, and the record has only the first.
+    let event = exec_with_env(&[
+        ("LD_PRELOAD", "/usr/lib64/libm.so.6"),
+        ("LD_PRELOAD", schema::ENV_VALUE_REPEATED),
+    ]);
+    let alert = check_ld_preload_hijack(&event, &[]).expect("must alert");
+    assert!(alert.message.contains("set more than once"));
+}
+
+#[test]
+fn a_repeated_name_that_is_not_a_preload_does_not_alert() {
+    let event = exec_with_env(&[
+        ("GLIBC_TUNABLES", "glibc.malloc.check=1"),
+        ("GLIBC_TUNABLES", schema::ENV_VALUE_REPEATED),
+    ]);
+    assert!(check_ld_preload_hijack(&event, &[]).is_none());
+}
+
+#[test]
+fn ld_preload_and_audit_with_trusted_values_still_do_not_alert() {
+    // The hardened check must not turn ordinary use into an alert.
+    let event = exec_with_env(&[
+        ("LD_PRELOAD", "/usr/lib64/libjemalloc.so.2 libtcmalloc.so"),
+        ("LD_AUDIT", "/usr/lib/x86_64-linux-gnu/../libaudit.so"),
+        ("LD_LIBRARY_PATH", "/usr/lib64:/lib64"),
+    ]);
+    assert!(check_ld_preload_hijack(&event, &[]).is_none());
+}
+
 #[test]
 fn plain_exec_with_no_captured_env_does_not_alert() {
     assert!(check_ld_preload_hijack(&exec_event("ls -la"), &[]).is_none());

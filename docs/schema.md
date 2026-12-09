@@ -167,7 +167,11 @@ carries several fields with specific rules:
   signature verdict apply only to the file that actually ran.
 - `env_security` lists only the loader-hijack variables that are present
   (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG_OUTPUT`,
-  `GLIBC_TUNABLES`). It is a fixed allowlist, never the whole environment.
+  `GLIBC_TUNABLES`). It is a fixed allowlist, never the whole environment. On Linux the sensor
+  takes it at exec time (wire v32), so a process that exits at once is covered; only an environment
+  of more than 128 entries can still miss a variable in such a process. A value longer than the
+  capture slot ends with `ENV_VALUE_CUT`, and a name set more than once gets an extra pair whose
+  value is `ENV_VALUE_REPEATED` (both are NUL-prefixed strings in the schema crate).
 
 ### `FileOpenEvent::flags` and synthetic flags
 

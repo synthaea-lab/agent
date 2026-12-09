@@ -113,7 +113,7 @@ The runtime is multi-threaded, but all ring buffers are drained by the one task 
 | Read | For | Blocking cost |
 | --- | --- | --- |
 | `/proc/<pid>/cmdline` | exec argv, only when the probe read none | one small read |
-| `/proc/<pid>/environ` | exec `env_security` allowlist | one read |
+| `/proc/<pid>/environ` | exec `env_security` allowlist, only when the probe did not scan the environment or did not finish | one read |
 | cgroupfs walk by inode | container id, cached per cgroup id | walk on first sight of a cgroup |
 | `/proc/<pid>/cwd`, `/proc/<pid>/fd/<n>` | resolve relative rename paths | one `readlink` per relative path |
 | `/proc/<pid>/exe` | rename `executable_path` | one `readlink` per rename |

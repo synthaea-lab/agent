@@ -63,24 +63,57 @@ pub(crate) fn check_proc_root_escape(event: &FileOpenEvent) -> Option<Alert> {
 /// Evidence-gated on [`ExecEvent::env_security`] actually carrying the variable
 /// (#363): capture is a fixed allowlist, so this never scans the full environment for
 /// names it doesn't already have — it only ever judges what the sensor chose to keep.
+///
+/// What it judges is every pair of both names, not the first one found: the process sets
+/// the pairs it likes, and a trusted value placed before an untrusted one must not hide it.
+/// Each value is read the way the loader reads it ([`crate::ld_trust::all_paths_trusted`]:
+/// `:` and space separators, `..` resolved, a relative path never trusted, a bare filename
+/// trusted only while `LD_LIBRARY_PATH` names nothing outside the trust set). Two things the
+/// sensor could not capture whole count as evidence in their own right, because the
+/// attacker chose to make them so and no ordinary process does: a value longer than the
+/// capture slot ([`schema::ENV_VALUE_CUT`]), where the entries after the cut were never
+/// seen, and a name set twice ([`schema::ENV_VALUE_REPEATED`]), where the loaders disagree
+/// on which value loads.
 #[must_use]
 pub(crate) fn check_ld_preload_hijack(event: &ExecEvent, extra_trust: &[String]) -> Option<Alert> {
-    let (name, value) = event
+    let bare_names_trusted = event
         .env_security
         .iter()
-        .find(|(name, _)| name.as_str() == "LD_PRELOAD" || name.as_str() == "LD_AUDIT")?;
-    if crate::ld_trust::all_paths_trusted(value, extra_trust) {
-        return None;
-    }
-    Some(Alert {
-        technique: "T1574.006",
-        severity: Severity::High,
-        message: format!(
-            "pid={} comm={}: {name}={value} loads a shared object outside the dynamic \
-             linker's trusted search path",
-            event.meta.pid, event.meta.comm,
-        ),
-    })
+        .filter(|(name, _)| name.as_str() == "LD_LIBRARY_PATH")
+        .all(|(_, value)| {
+            !value.contains(schema::ENV_VALUE_CUT)
+                && value != schema::ENV_VALUE_REPEATED
+                && crate::ld_trust::library_path_trusted(value, extra_trust)
+        });
+    event
+        .env_security
+        .iter()
+        .filter(|(name, _)| name.as_str() == "LD_PRELOAD" || name.as_str() == "LD_AUDIT")
+        .find_map(|(name, value)| {
+            let why = if value == schema::ENV_VALUE_REPEATED {
+                format!(
+                    "{name} is set more than once, and the loaders disagree on which value \
+                     loads"
+                )
+            } else if let Some(seen) = value.strip_suffix(schema::ENV_VALUE_CUT) {
+                format!(
+                    "{name}={seen} is longer than the capture slot, so the entries after it \
+                     were not inspected"
+                )
+            } else if crate::ld_trust::all_paths_trusted(value, extra_trust, bare_names_trusted) {
+                return None;
+            } else {
+                format!(
+                    "{name}={value} loads a shared object outside the dynamic linker's \
+                     trusted search path"
+                )
+            };
+            Some(Alert {
+                technique: "T1574.006",
+                severity: Severity::High,
+                message: format!("pid={} comm={}: {why}", event.meta.pid, event.meta.comm),
+            })
+        })
 }
 
 /// T1134.004 — Access Token Manipulation: Parent PID Spoofing. A process created

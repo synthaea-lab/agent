@@ -17,6 +17,7 @@ map maps DNS_SCRATCH
 map maps DNS_UDP_EVENTS
 map maps DNS_UDP_FDS
 map maps DNS_UDP_SCRATCH
+map maps EXEC_ENV_ENTRY
 map maps EXEC_EVENTS
 map maps EXEC_SCRATCH
 map maps FILE_CHMOD_EVENTS

@@ -41,16 +41,69 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 /// The system `ld.so.conf` root.
 pub(crate) const LD_SO_CONF: &str = "/etc/ld.so.conf";
 
-/// Whether every `:`-separated entry in an `LD_PRELOAD`/`LD_AUDIT` value is trusted:
-/// either a bare filename (no `/`, resolved through the trusted search path itself), or
-/// an absolute path under [`LD_TRUST_PREFIXES`] or one of `extra` (directories
-/// normalized by [`collect_ld_dirs`], trailing `/` included).
-pub(crate) fn all_paths_trusted(value: &str, extra: &[String]) -> bool {
-    value.split(':').filter(|p| !p.is_empty()).all(|p| {
-        !p.starts_with('/')
-            || LD_TRUST_PREFIXES.iter().any(|prefix| p.starts_with(prefix))
-            || extra.iter().any(|dir| p.starts_with(dir.as_str()))
-    })
+/// Resolves `.`, `..` and repeated `/` in an absolute path without touching the filesystem.
+/// `..` at the root stays at the root, as the kernel resolves it. A symlink is not followed:
+/// that needs the filesystem, at a moment that is not the exec.
+fn normalize_absolute(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// Whether an absolute path, once normalized, lies under a trusted directory. `dir_form` is
+/// true for a directory (a `LD_LIBRARY_PATH` entry), which has no trailing `/` to match the
+/// prefixes against.
+fn absolute_trusted(path: &str, extra: &[String], dir_form: bool) -> bool {
+    let mut path = normalize_absolute(path);
+    if dir_form && !path.ends_with('/') {
+        path.push('/');
+    }
+    LD_TRUST_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        || extra.iter().any(|dir| path.starts_with(dir.as_str()))
+}
+
+/// Whether every entry of an `LD_PRELOAD`/`LD_AUDIT` value is trusted. The loader splits the
+/// list on `:` and on spaces, so this does too. An entry is trusted when it is:
+/// - an absolute path that, normalized (`/usr/lib/../../tmp/x` is `/tmp/x`), lies under
+///   [`LD_TRUST_PREFIXES`] or one of `extra` (directories normalized by [`collect_ld_dirs`],
+///   trailing `/` included);
+/// - a bare filename (no `/`), which the loader looks up in `LD_LIBRARY_PATH` first and then in
+///   its own search path: trusted only when `bare_names_trusted`, i.e. `LD_LIBRARY_PATH` names
+///   no directory outside the trust set.
+///
+/// A path with a `/` that is not absolute (`./evil.so`, `tmp/evil.so`, `$ORIGIN/evil.so`) is
+/// resolved against the working directory or the executable, so it is never trusted.
+pub(crate) fn all_paths_trusted(value: &str, extra: &[String], bare_names_trusted: bool) -> bool {
+    value
+        .split([':', ' ', '\t', '\n'])
+        .filter(|p| !p.is_empty())
+        .all(|p| {
+            if p.starts_with('/') {
+                absolute_trusted(p, extra, false)
+            } else {
+                !p.contains('/') && bare_names_trusted
+            }
+        })
+}
+
+/// Whether every directory of an `LD_LIBRARY_PATH` value is trusted. An empty entry (`:x`,
+/// `x:`, `x::y`) means the working directory, which is never trusted. An empty value names no
+/// directory.
+pub(crate) fn library_path_trusted(value: &str, extra: &[String]) -> bool {
+    value.is_empty()
+        || value
+            .split([':', ';'])
+            .all(|dir| dir.starts_with('/') && absolute_trusted(dir, extra, true))
 }
 
 /// One meaningful line of an `ld.so.conf` file.
@@ -340,14 +393,93 @@ mod tests {
     #[test]
     fn extra_dirs_extend_the_builtin_trust_set() {
         let extra = vec!["/opt/vendor/lib/".to_string()];
-        assert!(all_paths_trusted("/opt/vendor/lib/libv.so", &extra));
-        assert!(!all_paths_trusted("/opt/vendor/lib/libv.so", &[]));
+        assert!(all_paths_trusted("/opt/vendor/lib/libv.so", &extra, true));
+        assert!(!all_paths_trusted("/opt/vendor/lib/libv.so", &[], true));
         // A sibling directory sharing the name prefix is not inside the trusted one.
-        assert!(!all_paths_trusted("/opt/vendor/lib-evil/x.so", &extra));
+        assert!(!all_paths_trusted(
+            "/opt/vendor/lib-evil/x.so",
+            &extra,
+            true
+        ));
         assert!(all_paths_trusted(
             "/usr/lib/x86_64-linux-gnu/libc.so.6",
-            &[]
+            &[],
+            true
         ));
+    }
+
+    // Each of these is a way the loader loads an object from outside the trust set while the
+    // value looked trusted to a prefix test on the raw text (#465 follow-up).
+
+    #[test]
+    fn a_relative_path_is_never_trusted() {
+        for value in [
+            "./evil.so",
+            "tmp/evil.so",
+            "../tmp/evil.so",
+            "$ORIGIN/evil.so",
+        ] {
+            assert!(!all_paths_trusted(value, &[], true), "{value}");
+        }
+    }
+
+    #[test]
+    fn dot_dot_is_resolved_before_the_prefix_test() {
+        assert!(!all_paths_trusted("/usr/lib/../../tmp/evil.so", &[], true));
+        assert!(!all_paths_trusted(
+            "/usr//lib/./../../tmp/evil.so",
+            &[],
+            true
+        ));
+        assert!(!all_paths_trusted(
+            "/lib/../../../../tmp/evil.so",
+            &[],
+            true
+        ));
+        // A `..` that stays inside the trusted tree is still trusted.
+        assert!(all_paths_trusted(
+            "/usr/lib/x86_64-linux-gnu/../libc.so.6",
+            &[],
+            true
+        ));
+        assert!(all_paths_trusted("//usr/lib/libc.so.6", &[], true));
+    }
+
+    #[test]
+    fn a_space_separates_entries_like_a_colon() {
+        assert!(!all_paths_trusted(
+            "/usr/lib64/libm.so.6 /tmp/evil.so",
+            &[],
+            true
+        ));
+        assert!(!all_paths_trusted(
+            "/usr/lib64/libm.so.6\t/tmp/evil.so",
+            &[],
+            true
+        ));
+        assert!(all_paths_trusted(
+            "/usr/lib64/libm.so.6 /usr/lib64/libc.so.6",
+            &[],
+            true
+        ));
+    }
+
+    #[test]
+    fn a_bare_name_is_trusted_only_while_the_library_path_is() {
+        assert!(all_paths_trusted("libjemalloc.so.2", &[], true));
+        assert!(!all_paths_trusted("evil.so", &[], false));
+        assert!(library_path_trusted("/usr/lib64:/usr/lib", &[]));
+        assert!(library_path_trusted("/usr/lib/", &[]));
+        assert!(!library_path_trusted("/tmp", &[]));
+        assert!(!library_path_trusted("/usr/lib64:/tmp/x", &[]));
+        assert!(!library_path_trusted("/usr/lib/../../tmp", &[]));
+        assert!(!library_path_trusted("relative/dir", &[]));
+        // An empty entry is the working directory.
+        assert!(!library_path_trusted(":/usr/lib", &[]));
+        assert!(!library_path_trusted("/usr/lib:", &[]));
+        assert!(!library_path_trusted("/usr/lib::/usr/lib64", &[]));
+        assert!(!library_path_trusted("/usr/lib;/tmp", &[]));
+        assert!(library_path_trusted("", &[]));
     }
 
     /// Reads the real host's `/etc/ld.so.conf`. Ignored by default (depends on the

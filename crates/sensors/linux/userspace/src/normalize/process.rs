@@ -245,6 +245,10 @@ mod tests {
             argv_total: 0,
             argv_head_len: 0,
             argv_tail_len: 0,
+            env_count: 0,
+            env_flags: 0,
+            env_trunc: 0,
+            env_ids: [0; sensor_linux_wire::ENV_SLOT_COUNT],
         }
     }
 

@@ -155,6 +155,18 @@ const EXEC_ARGV: GatedPath<3> = GatedPath {
     offsets: ["TASK_MM_OFFSET", "MM_ARG_START_OFFSET", "MM_ARG_END_OFFSET"],
 };
 
+/// Environment read at exec (#465, #363): its own `task_struct.mm` offset global and the
+/// `mm_struct.env_{start,end}` offsets, enabled independently of [`EXEC_ARGV`].
+#[cfg(ebpf_embedded)]
+const EXEC_ENV: GatedPath<3> = GatedPath {
+    enabled: "EXEC_ENV_ENABLED",
+    offsets: [
+        "ENV_TASK_MM_OFFSET",
+        "MM_ENV_START_OFFSET",
+        "MM_ENV_END_OFFSET",
+    ],
+};
+
 #[cfg(ebpf_embedded)]
 static ENABLED: u32 = 1;
 
@@ -189,6 +201,7 @@ pub fn verifier_loader() -> aya::EbpfLoader<'static> {
     let mut loader = aya::EbpfLoader::new();
     enable_gated(&mut loader, &INODE_SETATTR, &[STAND_IN_OFFSET; 5]);
     enable_gated(&mut loader, &EXEC_ARGV, &[STAND_IN_OFFSET; 3]);
+    enable_gated(&mut loader, &EXEC_ENV, &[STAND_IN_OFFSET; 3]);
     enable_gated(&mut loader, &OPEN_CWD, &[STAND_IN_OFFSET; 7]);
     loader
 }
@@ -214,6 +227,13 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
     let argv = crate::btf::read_exec_argv_offsets()
         .map_err(|e| {
             tracing::warn!(error = %e, "exec argv offsets unavailable: argv read from /proc only");
+        })
+        .ok();
+    // The environment at exec (#465) is optional the same way and gated apart from argv: without
+    // the offsets the probe reads none and the security variables come from `/proc/<pid>/environ`.
+    let env = crate::btf::read_exec_env_offsets()
+        .map_err(|e| {
+            tracing::warn!(error = %e, "exec env offsets unavailable: environment read from /proc only");
         })
         .ok();
     // The working directory of a relative open is optional the same way: without the offsets the
@@ -245,6 +265,7 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
         ]
     });
     let argv = argv.map(|o| [o.task_mm, o.mm_arg_start, o.mm_arg_end]);
+    let env = env.map(|o| [o.task_mm, o.mm_env_start, o.mm_env_end]);
 
     let mut loader = aya::EbpfLoader::new();
     loader
@@ -261,6 +282,9 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
     }
     if let Some(values) = &argv {
         enable_gated(&mut loader, &EXEC_ARGV, values);
+    }
+    if let Some(values) = &env {
+        enable_gated(&mut loader, &EXEC_ENV, values);
     }
     if let Some(values) = &cwd {
         enable_gated(&mut loader, &OPEN_CWD, values);

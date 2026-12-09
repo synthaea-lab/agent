@@ -16,7 +16,7 @@ the rest of the repository is Apache-2.0.
 | --- | --- | --- | --- |
 | `raw_sched_process_fork` | raw tracepoint | `sched_process_fork` | Writes the child's `PROC_LINEAGE` entry |
 | `raw_sched_process_exit` | raw tracepoint | `sched_process_exit` | Removes the entry |
-| `raw_sched_process_exec` | raw tracepoint | `sched_process_exec` | Emits the exec record |
+| `raw_sched_process_exec` | raw tracepoint | `sched_process_exec` | Emits the exec record: argv windows and the allowlisted environment entries |
 | `raw_sys_enter` | raw tracepoint | `sys_enter` | Routes 45 syscalls to their handlers |
 | `raw_sys_exit` | raw tracepoint | `sys_exit` | Completes the five syscalls that need a return value |
 | `raw_dns_udp_enter` | raw tracepoint | `sys_enter` | UDP/53 query capture, attached only on request |
@@ -115,6 +115,7 @@ and writes the offsets into `#[no_mangle]` globals before load with `EbpfLoader:
 | --- | --- | --- | --- |
 | `TASK_PID_OFFSET`, `TASK_TGID_OFFSET`, `TASK_COMM_OFFSET`, `BINPRM_FILENAME_OFFSET`, `SYSCALL_ARG_OFFSETS`, `SYSCALL_NR_OFFSET` | `task_struct.{pid,tgid,comm}`, `linux_binprm.filename`, `pt_regs` argument registers and syscall number (`orig_ax` on x86, `syscallno` on arm64) | yes | Sensor start fails: "could not read required fields from kernel BTF" |
 | `EXEC_ARGV_ENABLED`, `TASK_MM_OFFSET`, `MM_ARG_START_OFFSET`, `MM_ARG_END_OFFSET` | `task_struct.mm`, `mm_struct.arg_start/arg_end` | no | Exec probe reads no argv; userspace falls back to `/proc` |
+| `EXEC_ENV_ENABLED`, `ENV_TASK_MM_OFFSET`, `MM_ENV_START_OFFSET`, `MM_ENV_END_OFFSET` | `task_struct.mm`, `mm_struct.env_start/env_end` | no | Exec probe scans no environment; userspace falls back to `/proc/<pid>/environ` |
 | `INODE_SETATTR_ENABLED`, `IATTR_*_OFFSET`, `DENTRY_PARENT_OFFSET`, `DENTRY_NAME_PTR_OFFSET` | `iattr`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | `inode_setattr` emits nothing |
 | `OPEN_CWD_ENABLED`, `OPEN_CWD_*_OFFSET` (seven) | `task_struct.fs`, `fs_struct.{pwd,root}`, `path.{mnt,dentry}`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | The probe stores no working directory; a relative open is resolved from `/proc` as in wire v30 |
 
@@ -133,6 +134,13 @@ padding uninitialised (and copying it to the ring reads uninitialised stack), an
 reserved ring slot needs a per-byte loop over `MAX_PATH_LEN` that exceeds the 1M-instruction budget.
 A raw tracepoint is not preemptible on its CPU, so one scratch slot per CPU is enough.
 
+The exec probe's environment scan is the one bounded loop that calls a helper per iteration (256
+entries). Two rules came out of loading it on 5.14 and 6.1: loop state that differs per path
+(a counter, a bitmask) is kept in map memory and read back with volatile loads, so the verifier sees
+unknown scalars and merges the paths; and a pointer into a map value is rebuilt from the record
+pointer at each use, not carried across iterations on the stack. Details and measurements in
+[wire format](wire-format.md#environment-scan-wire-v32).
+
 The router's synthetic records use the same pattern (`SYSCALL_ENTER_SCRATCH`,
 `SYSCALL_EXIT_SCRATCH`): the verifier counts the whole call chain's stack, and the router's frame
 plus a handler's frame exceeded 512 bytes on routes such as `openat`.
@@ -148,7 +156,7 @@ Every event starts with an `EventMeta` ([wire format](wire-format.md#eventmeta))
 
 | Ring buffer | Size | Notes |
 | --- | --- | --- |
-| `EXEC_EVENTS` | 512 KiB | Variable-length records (fixed part + argv bytes) |
+| `EXEC_EVENTS` | 512 KiB | Variable-length records (fixed part + argv bytes + up to five 256-byte `NAME=value` environment entries) |
 | `FILE_OPEN_EVENTS` | 1 MiB | systemd's device enumeration opens files under `/sys` in bursts of a few thousand, with relative paths the read filter cannot drop (#334); 256 KiB lost 64% of 2,000- and 3,000-open bursts |
 | `FILE_SET_TIME_EVENTS` | 1 MiB | `tar x` / `cp -a` emit one ~400-byte event per file; 256 KiB lost most of a 3000-file unpack |
 | `SIGNAL_EVENTS` | 64 KiB | Filtered to tamper-relevant targets |
@@ -162,6 +170,7 @@ another type (execs). The userspace drain polls all of them fairly
 
 | Map | Kind, size | Written by | Purpose |
 | --- | --- | --- | --- |
+| `EXEC_ENV_ENTRY` | per-CPU array, 1 | exec probe | scratch for the environment scan: one 1 KiB entry plus the names found so far and the argv offset ([wire format](wire-format.md#environment-scan-wire-v32)) |
 | `PROC_LINEAGE` | hash, 65 536 | fork probe, exec probe, userspace priming | pid → parent, parent comm, generation, `execd` ([process context](process-context.md#lineage)) |
 | `SYSCALL_DISPATCH` | array, 1024 | userspace | syscall id → handler id |
 | `PENDING_SYSCALL_EXIT` | LRU, 4096 | router | in-flight calls awaiting `sys_exit` |
