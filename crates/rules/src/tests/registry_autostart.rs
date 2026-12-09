@@ -1,9 +1,10 @@
-//! RUN-KEY (T1547.001): a value set under a registry `Run` or `RunOnce` key.
+//! Registry autostart locations: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004) and
+//! IFEO-DEBUGGER (T1546.012, T1546.008 on a logon-screen accessibility program).
 
 use schema::{RegistryKey, RegistrySetEvent, detection::Severity};
 
 use super::*;
-use crate::run_key::RUN_KEY_ALERT_WINDOW_NS;
+use crate::{Alert, registry_autostart::AUTOSTART_ALERT_WINDOW_NS};
 
 const SECOND_NS: u64 = 1_000_000_000;
 const WRITER_PID: u32 = 3584;
@@ -131,7 +132,7 @@ fn the_same_value_set_again_after_the_window_alerts_again() {
     let later = state.on_registry_set(&write_under(
         resolved(USER_RUN),
         "Updater",
-        RUN_KEY_ALERT_WINDOW_NS + SECOND_NS,
+        AUTOSTART_ALERT_WINDOW_NS + SECOND_NS,
     ));
     assert_eq!(later.len(), 1);
 }
@@ -143,4 +144,122 @@ fn distinct_values_from_one_writer_each_alert() {
     let second = state.on_registry_set(&write_under(resolved(MACHINE_RUN_ONCE), "Updater", 0));
     let third = state.on_registry_set(&write_under(resolved(USER_RUN), "Other", 0));
     assert_eq!(first.len() + second.len() + third.len(), 3);
+}
+
+const MACHINE_WINLOGON: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+const IFEO: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+
+/// The single alert a fresh state raises for `value_name` set under `key`.
+fn single_alert(key: &str, value_name: &str) -> Alert {
+    let mut state = state_with_writer();
+    let mut alerts = state.on_registry_set(&write_under(resolved(key), value_name, 0));
+    assert_eq!(alerts.len(), 1, r"{key}\{value_name} raised {alerts:?}");
+    alerts.remove(0)
+}
+
+#[test]
+fn the_winlogon_shell_or_userinit_value_alerts_winlogon_helper_medium() {
+    for (key, value) in [
+        (MACHINE_WINLOGON, "Shell"),
+        (MACHINE_WINLOGON, "Userinit"),
+        (
+            r"HKU\S-1-5-21-1\Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            "shell",
+        ),
+        (
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            "USERINIT",
+        ),
+    ] {
+        let alert = single_alert(key, value);
+        assert_eq!(alert.technique, "T1547.004");
+        assert_eq!(alert.severity, Severity::Medium);
+        assert!(
+            alert.message.contains("Winlogon logon program"),
+            "{}",
+            alert.message
+        );
+    }
+}
+
+#[test]
+fn a_winlogon_notification_package_value_alerts_winlogon_helper() {
+    let alert = single_alert(&format!(r"{MACHINE_WINLOGON}\Notify\backdoor"), "DllName");
+    assert_eq!(alert.technique, "T1547.004");
+}
+
+#[test]
+fn the_other_winlogon_values_stay_quiet() {
+    let mut state = state_with_writer();
+    for value in ["AutoAdminLogon", "LastUsedUsername", "DefaultUserName", ""] {
+        assert!(
+            state
+                .on_registry_set(&write_under(resolved(MACHINE_WINLOGON), value, 0))
+                .is_empty(),
+            "Winlogon {value} alerted"
+        );
+    }
+}
+
+#[test]
+fn an_image_file_execution_debugger_alerts_ifeo_injection_medium() {
+    for key in [
+        format!(r"{IFEO}\notepad.exe"),
+        r"HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\MsMpEng.exe".to_string(),
+    ] {
+        let alert = single_alert(&key, "Debugger");
+        assert_eq!(alert.technique, "T1546.012");
+        assert_eq!(alert.severity, Severity::Medium);
+        assert!(alert.message.contains("image file execution debugger"), "{}", alert.message);
+    }
+}
+
+#[test]
+fn a_silent_process_exit_monitor_alerts_ifeo_injection() {
+    let alert = single_alert(
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit\notepad.exe",
+        "MonitorProcess",
+    );
+    assert_eq!(alert.technique, "T1546.012");
+}
+
+#[test]
+fn a_debugger_on_a_logon_screen_accessibility_program_alerts_accessibility_features_high() {
+    for program in [
+        "sethc.exe",
+        "Utilman.exe",
+        "osk.exe",
+        "magnify.exe",
+        "narrator.exe",
+        "DisplaySwitch.exe",
+        "AtBroker.exe",
+    ] {
+        let alert = single_alert(&format!(r"{IFEO}\{program}"), "Debugger");
+        assert_eq!(alert.technique, "T1546.008", "{program}");
+        assert_eq!(alert.severity, Severity::High, "{program}");
+    }
+}
+
+#[test]
+fn the_other_image_file_execution_values_and_keys_stay_quiet() {
+    let mut state = state_with_writer();
+    for (key, value) in [
+        (format!(r"{IFEO}\notepad.exe"), "GlobalFlag"),
+        (format!(r"{IFEO}\notepad.exe"), "MitigationOptions"),
+        (IFEO.to_string(), "Debugger"),
+        (format!(r"{IFEO}\notepad.exe\PerfOptions"), "Debugger"),
+        (
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit\notepad.exe"
+                .to_string(),
+            "ReportingMode",
+        ),
+    ] {
+        assert!(
+            state
+                .on_registry_set(&write_under(resolved(&key), value, 0))
+                .is_empty(),
+            r"{key}\{value} alerted"
+        );
+    }
 }
