@@ -1351,7 +1351,8 @@ impl RuleState {
     /// To be called for every `FileOpenEvent` in the stream. Reports T1053.005
     /// scheduled-task creation (deduplicated, see
     /// [`TaskRegistrations::check`]) and T1055.009 or T1003.007, a write or read open of
-    /// another process's memory (see [`ProcMemState::on_file_open`]), a write to a persistence location outside
+    /// another process's memory (see [`ProcMemState::on_file_open`]), T1564.004, a write to an NTFS alternate data
+    /// stream (it needs the writer's image), a write to a persistence location outside
     /// a package manager ([`Self::check_persistence_write`]), and updates the history of
     /// downloader writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
@@ -1371,6 +1372,16 @@ impl RuleState {
             );
         }
         alerts.extend(self.input_device_reads.check(event, &self.pid_image_path));
+        let writer_image = PidFact::current(
+            &self.pid_image_path,
+            event.meta.pid,
+            event.meta.process_generation,
+        )
+        .filter(|path| !path.is_empty());
+        alerts.extend(crate::stateless::check_alternate_data_stream_write(
+            event,
+            writer_image,
+        ));
         alerts.extend(self.impact.record_create(event, &self.pid_image_path));
         self.downloads.record_downloader_write(event);
         self.network.record_archive_open(event);

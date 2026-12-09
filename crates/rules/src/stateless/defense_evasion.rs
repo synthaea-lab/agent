@@ -113,8 +113,52 @@ fn is_local_system(user: &schema::User) -> bool {
     matches!(user, schema::User::Windows { sid, .. } if sid == "S-1-5-18")
 }
 
+/// The stream Explorer writes on the `xml_file (N).xml` files it creates in the user's
+/// `%TEMP%` for a few minutes after each logon, two a minute (Windows 11 lab, build 26200: every
+/// boot of 2026-12-07 to 2026-12-09, empty files, raising T1564.004 in whichever scenario ran
+/// then). Excluded only on that whole shape, and only while the writer's image is unknown or
+/// trusted ([`policy::name_exclusion_applies`]): Explorer starts before the agent, so its image
+/// is usually unknown, but a renamed `explorer.exe` the agent saw start elsewhere still alerts.
+fn is_explorer_post_logon_streamed_file_state(
+    event: &FileOpenEvent,
+    base: &str,
+    stream: &str,
+    writer_image: Option<&str>,
+) -> bool {
+    stream.eq_ignore_ascii_case("StreamedFileState")
+        && event.meta.comm.eq_ignore_ascii_case("explorer.exe")
+        && is_explorer_xml_file_name(base)
+        && is_directly_in_a_user_temp_directory(&event.path)
+        && policy::name_exclusion_applies(writer_image)
+}
+
+/// `xml_file.xml` or `xml_file (N).xml`, the names Explorer gives its post-logon files.
+fn is_explorer_xml_file_name(base: &str) -> bool {
+    let base = base.to_ascii_lowercase();
+    base == "xml_file.xml"
+        || base
+            .strip_prefix("xml_file (")
+            .and_then(|rest| rest.strip_suffix(").xml"))
+            .is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
+
+/// Whether `path`'s parent directory is a user's `...\AppData\Local\Temp`, not a subdirectory.
+fn is_directly_in_a_user_temp_directory(path: &str) -> bool {
+    path.rsplit_once('\\').is_some_and(|(parent, _)| {
+        parent
+            .to_ascii_lowercase()
+            .ends_with(r"\appdata\local\temp")
+    })
+}
+
+/// `writer_image` is the writer's exec-time full image, when the rules saw its exec.
 #[must_use]
-pub(crate) fn check_alternate_data_stream_write(event: &FileOpenEvent) -> Option<Alert> {
+pub(crate) fn check_alternate_data_stream_write(
+    event: &FileOpenEvent,
+    writer_image: Option<&str>,
+) -> Option<Alert> {
     // The colon-suffixed stream syntax is NTFS-specific; a colon is ordinary
     // in a Linux or macOS file name (a timestamp, a log name) and must not be
     // read as a stream there (#943 review).
@@ -143,6 +187,9 @@ pub(crate) fn check_alternate_data_stream_write(event: &FileOpenEvent) -> Option
     // under. Keyed on the token, never the name, so a payload stashing data in a
     // `:WofCompressedData` stream as any other user still alerts. See the module doc.
     if stream.eq_ignore_ascii_case("WofCompressedData") && is_local_system(&event.meta.user) {
+        return None;
+    }
+    if is_explorer_post_logon_streamed_file_state(event, base, stream, writer_image) {
         return None;
     }
     Some(Alert {
