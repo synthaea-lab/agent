@@ -31,7 +31,7 @@ const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
 /// vendor unit, `/etc/skel/.bashrc`), so `RuleState` reports a write only when the writer's
 /// lineage holds no package manager (`RuleState::check_persistence_write`). A malicious
 /// package installs through that same path: that is T1546.016, not watched here. Windows Run
-/// keys are registry writes, read by [`crate::run_key`]. The system binary directories (T1554)
+/// keys are registry writes, read by [`crate::registry_autostart`]. The system binary directories (T1554)
 /// are matched by segments after this list ([`SYSTEM_BINARY_DIRECTORIES`]).
 const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (UNIX_SHELL_CONFIG_MODIFICATION, ".bashrc"),
