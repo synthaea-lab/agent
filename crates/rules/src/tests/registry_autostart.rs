@@ -263,3 +263,148 @@ fn the_other_image_file_execution_values_and_keys_stay_quiet() {
         );
     }
 }
+
+const MACHINE_CONTROL: &str = r"HKLM\SYSTEM\ControlSet001\Control";
+const MACHINE_SOFTWARE: &str = r"HKLM\SOFTWARE\Microsoft";
+
+#[test]
+fn every_other_autostart_location_alerts_with_its_own_technique_and_severity() {
+    for (key, value, technique, severity) in [
+        (
+            format!(r"{MACHINE_CONTROL}\Session Manager"),
+            "BootExecute",
+            "T1547.001",
+            Severity::Medium,
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\Windows NT\CurrentVersion\Windows"),
+            "AppInit_DLLs",
+            "T1546.010",
+            Severity::Medium,
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\Windows NT\CurrentVersion\Windows"),
+            "LoadAppInit_DLLs",
+            "T1546.010",
+            Severity::Medium,
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Session Manager\AppCertDlls"),
+            "payload",
+            "T1546.009",
+            Severity::Medium,
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Lsa"),
+            "Authentication Packages",
+            "T1547.002",
+            Severity::High,
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Lsa"),
+            "Security Packages",
+            "T1547.005",
+            Severity::High,
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Lsa\OSConfig"),
+            "Security Packages",
+            "T1547.005",
+            Severity::High,
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Lsa"),
+            "Notification Packages",
+            "T1556.002",
+            Severity::High,
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\NetSh"),
+            "helper",
+            "T1546.007",
+            Severity::Medium,
+        ),
+        (
+            r"HKU\S-1-5-21-1\Control Panel\Desktop".to_string(),
+            "SCRNSAVE.EXE",
+            "T1546.002",
+            Severity::Medium,
+        ),
+        (
+            format!(
+                r"{MACHINE_SOFTWARE}\Active Setup\Installed Components\{{00000000-0000-0000-0000-000000000001}}"
+            ),
+            "StubPath",
+            "T1547.014",
+            Severity::Medium,
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Print\Monitors\Synthaea"),
+            "Driver",
+            "T1547.010",
+            Severity::Medium,
+        ),
+        (
+            r"HKLM\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\Synthaea".to_string(),
+            "DllName",
+            "T1547.003",
+            Severity::Medium,
+        ),
+    ] {
+        let alert = single_alert(&key, value);
+        assert_eq!(alert.technique, technique, r"{key}\{value}");
+        assert_eq!(alert.severity, severity, r"{key}\{value}");
+    }
+}
+
+#[test]
+fn the_configuration_values_beside_the_other_autostart_locations_stay_quiet() {
+    let mut state = state_with_writer();
+    for (key, value) in [
+        (
+            format!(r"{MACHINE_CONTROL}\Session Manager"),
+            "PendingFileRenameOperations",
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\Windows NT\CurrentVersion\Windows"),
+            "Device",
+        ),
+        (format!(r"{MACHINE_CONTROL}\Lsa"), "LimitBlankPasswordUse"),
+        (
+            format!(r"{MACHINE_CONTROL}\Lsa\MSV1_0"),
+            "Authentication Packages",
+        ),
+        (
+            r"HKU\S-1-5-21-1\Control Panel\Desktop".to_string(),
+            "Wallpaper",
+        ),
+        (
+            r"HKU\S-1-5-21-1\Control Panel\Desktop".to_string(),
+            "ScreenSaveActive",
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\Active Setup\Installed Components\{{1}}"),
+            "Version",
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\Active Setup\Installed Components"),
+            "StubPath",
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Print\Monitors\Synthaea"),
+            "Ports",
+        ),
+        (
+            r"HKLM\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient".to_string(),
+            "Enabled",
+        ),
+        (format!(r"{MACHINE_SOFTWARE}\NetSh\Sub"), "helper"),
+    ] {
+        assert!(
+            state
+                .on_registry_set(&write_under(resolved(&key), value, 0))
+                .is_empty(),
+            r"{key}\{value} alerted"
+        );
+    }
+}

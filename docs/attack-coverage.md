@@ -204,11 +204,21 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
 | T1531 | 3 | `sigma:rules/sigma/linux/account_locked.yml` |
 | T1539 | 3 | `rules:crates/rules/src/credfiles.rs` |
+| T1546.002 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1546.007 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1546.008 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1546.009 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1546.010 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1546.012 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1547.002 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1547.003 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.004 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1547.005 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1547.010 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1547.014 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1552.003 | 3 | `sigma:rules/sigma/linux/shell_history_read.yml` |
+| T1556.002 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1557 | 3 | `rules:crates/rules/src/ntlm.rs` |
 | T1558 | 3 | `rules:crates/rules/src/stateless/credential_access.rs` |
 | T1558.003 | 3 | `rules:crates/rules/src/ldap.rs` |
