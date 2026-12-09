@@ -683,11 +683,41 @@ impl CorrelationEngine {
     /// A child of that service (a shell spawned by a compromised daemon) is not the
     /// main process and stays killable. An exec with no image path, or never seen, is
     /// not a service main: the sensor not knowing is not a reason to protect.
+    ///
+    /// A service started before the agent never shows its exec: [`Self::seed_service_main`]
+    /// records it from `/proc` at startup instead (#52).
     #[must_use]
     pub fn is_service_main_process(&self, pid: u32, generation: Option<u64>) -> bool {
         self.service_mains
             .peek(&pid)
             .is_some_and(|&recorded| same_generation(recorded, generation))
+    }
+
+    /// Records a process that was already running when the agent started as a service main,
+    /// under the same test as an `Exec` (`ppid == 1`, an image that passes
+    /// `policy::service_main_path_is_trusted`), and returns whether it qualified (#52).
+    ///
+    /// The correlator only learns service mains from the `ExecEvent`s it sees, so a daemon
+    /// started at boot, before the agent, would never be one and the kill gate would treat
+    /// it like any other process. `generation` must be the stamp the sensor puts on that
+    /// process's events (`primed_generation`), so a recycled pid does not inherit the
+    /// status. Any of the three facts unknown means "not a service main": the agent not
+    /// knowing is not a reason to protect.
+    pub fn seed_service_main(
+        &mut self,
+        pid: u32,
+        ppid: Option<u32>,
+        image: Option<&str>,
+        generation: Option<u64>,
+    ) -> bool {
+        let (Some(1), Some(image), Some(generation)) = (ppid, image, generation) else {
+            return false;
+        };
+        if image.is_empty() || !policy::service_main_path_is_trusted(image) {
+            return false;
+        }
+        self.service_mains.insert(pid, Some(generation));
+        true
     }
 
     /// Whether `pid` is a genuine package manager at a trusted system path

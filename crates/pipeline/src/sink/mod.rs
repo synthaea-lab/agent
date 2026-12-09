@@ -330,6 +330,23 @@ impl DetectionSink {
         self.canary.set_tripwires(tripwires);
     }
 
+    /// Tells the correlator which of the processes already running when the agent started are
+    /// service mains (#52), as `(pid, ppid, image, generation)` read from the platform's process
+    /// list, and returns how many qualified. The correlator learns service mains from the execs
+    /// it sees, which a daemon started at boot never shows. Call once, before the sensor starts.
+    pub fn seed_service_mains(
+        &self,
+        processes: impl IntoIterator<Item = (u32, Option<u32>, Option<String>, Option<u64>)>,
+    ) -> usize {
+        let mut engine = self.correlator.lock_recovering();
+        processes
+            .into_iter()
+            .filter(|(pid, ppid, image, generation)| {
+                engine.seed_service_main(*pid, *ppid, image.as_deref(), *generation)
+            })
+            .count()
+    }
+
     /// Tells the rules the host's UTC offset in minutes (<https://github.com/synthaea-lab/agent/issues/17>); false when it is not a real one.
     pub fn set_local_utc_offset_minutes(&self, minutes: i32) -> bool {
         self.rule_state

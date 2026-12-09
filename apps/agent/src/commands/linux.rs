@@ -327,6 +327,14 @@ pub(crate) fn cmd_run(opts: super::RunOptions) -> anyhow::Result<()> {
 
     let pipeline = super::common::start_pipeline(&opts, seeded_rule_state())?;
     let sink = Arc::clone(&pipeline.sink);
+    // #52: a service started before the agent never shows its exec, so the correlator's
+    // kill gate would not know it is a service main. Same scan and stamp as the rule state.
+    let seeded = sink.seed_service_mains(
+        sensor_linux::read_seed_processes()
+            .into_iter()
+            .map(|p| (p.pid, p.ppid, p.image, p.generation)),
+    );
+    tracing::info!(seeded, "correlator: service mains seeded from /proc");
     spawn_kill_loudness_watcher(&sink, alerts, &storage.state_dir)?;
 
     // Select the primary sensor (eBPF or audit fallback) before creating heartbeats
