@@ -560,7 +560,7 @@ pub const ENV_SECURITY_NAMES: [&str; 5] = [
     "GLIBC_TUNABLES",
 ];
 /// Number of [`ENV_SECURITY_NAMES`]: the most values one record carries (the first occurrence of
-/// each name is kept).
+/// each name is kept; a later one only sets its [`ENV_FLAG_REPEATED_SHIFT`] bit).
 pub const ENV_SLOT_COUNT: usize = ENV_SECURITY_NAMES.len();
 /// Bytes one captured entry takes in the record: `NAME=value` and its NUL, so the value has
 /// `ENV_SLOT_BYTES - 1 - (NAME.len() + 1)` bytes at most (at least 239). A longer one is cut and
@@ -575,6 +575,11 @@ pub const ENV_FLAG_SCANNED: u8 = 1;
 /// block is longer than the probe's loop bound), so a variable may have been missed. Userspace
 /// adds the `/proc/<pid>/environ` read, which can still be late for a short-lived process.
 pub const ENV_FLAG_INCOMPLETE: u8 = 2;
+/// [`ExecEvent::env_flags`]: bit `ENV_FLAG_REPEATED_SHIFT + id` is set when the block sets
+/// `ENV_SECURITY_NAMES[id]` more than once. The record keeps the first value only: the loaders
+/// disagree on which one counts (glibc reads the last, musl the first), so the one that loads
+/// may be a value the record does not carry. Bits 3 to 7, one per name.
+pub const ENV_FLAG_REPEATED_SHIFT: u32 = 3;
 /// Maximum captured length of an xattr name (issue #262 Phase 3): the kernel's own
 /// `XATTR_NAME_MAX`. Real names (`security.capability`, `security.selinux`,
 /// `user.some_marker`, `trusted.overlay.origin`) are far shorter, but capturing the
@@ -706,7 +711,7 @@ pub struct ExecEvent {
     /// Number of environment entries that follow the argv bytes in the record, one
     /// [`ENV_SLOT_BYTES`] slot each: at most [`ENV_SLOT_COUNT`].
     pub env_count: u8,
-    /// [`ENV_FLAG_SCANNED`] and [`ENV_FLAG_INCOMPLETE`].
+    /// [`ENV_FLAG_SCANNED`], [`ENV_FLAG_INCOMPLETE`] and the [`ENV_FLAG_REPEATED_SHIFT`] bits.
     pub env_flags: u8,
     /// Bit `k` is set when entry `k` filled its slot and was cut.
     pub env_trunc: u8,
@@ -770,6 +775,15 @@ impl<'a> ExecEnv<'a> {
     #[must_use]
     pub fn incomplete(&self) -> bool {
         self.flags & ENV_FLAG_INCOMPLETE != 0
+    }
+
+    /// The names the block sets more than once ([`ENV_FLAG_REPEATED_SHIFT`]), in table order.
+    pub fn repeated_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        ENV_SECURITY_NAMES
+            .iter()
+            .enumerate()
+            .filter(move |(id, _)| self.flags & (1 << (ENV_FLAG_REPEATED_SHIFT + *id as u32)) != 0)
+            .map(|(_, name)| *name)
     }
 
     /// The captured variables in the order the probe found them: the name, the value up to its

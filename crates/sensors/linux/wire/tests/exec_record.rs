@@ -7,9 +7,9 @@
 use core::mem::{offset_of, size_of};
 
 use sensor_linux_wire::{
-    ARGV_HEAD_BYTES, ARGV_TAIL_BYTES, ARGV_WINDOW_BYTES, ENV_FLAG_INCOMPLETE, ENV_FLAG_SCANNED,
-    ENV_SECURITY_NAMES, ENV_SLOT_BYTES, ENV_SLOT_COUNT, ExecEvent, ExecRecordError,
-    parse_exec_record,
+    ARGV_HEAD_BYTES, ARGV_TAIL_BYTES, ARGV_WINDOW_BYTES, ENV_FLAG_INCOMPLETE,
+    ENV_FLAG_REPEATED_SHIFT, ENV_FLAG_SCANNED, ENV_SECURITY_NAMES, ENV_SLOT_BYTES, ENV_SLOT_COUNT,
+    ExecEvent, ExecRecordError, parse_exec_record,
 };
 
 const FIXED: usize = size_of::<ExecEvent>();
@@ -226,6 +226,31 @@ fn the_flags_and_the_cut_marks_are_reported() {
             ("LD_PRELOAD", ENV_SLOT_BYTES - 1 - "LD_PRELOAD=".len(), true)
         ]
     );
+}
+
+#[test]
+fn the_repeated_bits_name_the_variables_set_more_than_once() {
+    // Bit `ENV_FLAG_REPEATED_SHIFT + id` of `env_flags`, one per name, next to the other flags.
+    let flags = ENV_FLAG_SCANNED
+        | (1 << ENV_FLAG_REPEATED_SHIFT)
+        | (1 << (ENV_FLAG_REPEATED_SHIFT + 2))
+        | (1 << (ENV_FLAG_REPEATED_SHIFT + 4));
+    let rec = record_with_env(b"", flags, 0, &[0], &[slot(b"LD_PRELOAD=/a")]);
+    let (_, _, env) = parse_exec_record(&rec).unwrap();
+    assert!(env.scanned() && !env.incomplete());
+    let got: Vec<_> = env.repeated_names().collect();
+    assert_eq!(
+        got,
+        vec![
+            ENV_SECURITY_NAMES[0],
+            ENV_SECURITY_NAMES[2],
+            ENV_SECURITY_NAMES[4]
+        ]
+    );
+    // None set: nothing is reported.
+    let rec = record_with_env(b"", ENV_FLAG_SCANNED, 0, &[], &[]);
+    let (_, _, env) = parse_exec_record(&rec).unwrap();
+    assert_eq!(env.repeated_names().count(), 0);
 }
 
 #[test]

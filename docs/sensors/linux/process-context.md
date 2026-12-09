@@ -116,7 +116,13 @@ process that had already exited could not satisfy
 ([`read_proc_environ_security`](../../../crates/sensors/linux/userspace/src/proc.rs) is now only the
 fallback, for a kernel without the BTF offsets, and the complement for a scan the probe could not
 finish). Only an environment of more than 128 entries, in a process that exits at once, can still
-miss a variable.
+miss a variable. A value the probe could not keep whole is reported rather than dropped: a value
+longer than its slot ends with `schema::ENV_VALUE_CUT`, and a name set more than once (glibc loads
+the last, musl the first, the probe keeps the first) gets a `schema::ENV_VALUE_REPEATED` pair.
+`check_ld_preload_hijack` judges every `LD_PRELOAD` and `LD_AUDIT` pair, reads each value the way
+the loader does (`:` and space separators, `..` resolved, a relative path never trusted, a bare
+name trusted only while `LD_LIBRARY_PATH` stays inside the trust set) and alerts on the two
+markers.
 
 ### Parent image and command line
 

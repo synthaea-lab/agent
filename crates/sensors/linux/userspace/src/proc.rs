@@ -186,6 +186,12 @@ pub(crate) fn read_proc_environ_security(pid: u32) -> Vec<(String, String)> {
 /// A scan that reached the end of the block is the whole answer, and `/proc` is not read. A scan
 /// that stopped early (`incomplete`) is completed from `/proc`, which can still be late; an exec
 /// the probe did not scan at all (no BTF offsets) is `/proc` alone, as before.
+///
+/// What the probe could not keep whole is reported, not hidden: a value longer than its slot ends
+/// with [`schema::ENV_VALUE_CUT`], and a name the block sets more than once gets an extra
+/// `(name, schema::ENV_VALUE_REPEATED)` pair, because the loaders disagree on which occurrence
+/// counts (glibc the last, musl the first) and the probe keeps only the first. A rule that sees
+/// either must not call the exec clean.
 pub(crate) fn exec_env_security(
     pid: u32,
     env: &sensor_linux_wire::ExecEnv<'_>,
@@ -195,18 +201,23 @@ pub(crate) fn exec_env_security(
     }
     let mut out: Vec<(String, String)> = env
         .values()
-        .map(|(name, value, _cut)| {
-            (
-                name.to_string(),
-                String::from_utf8_lossy(value).into_owned(),
-            )
+        .map(|(name, value, cut)| {
+            let mut value = String::from_utf8_lossy(value).into_owned();
+            if cut {
+                value.push_str(schema::ENV_VALUE_CUT);
+            }
+            (name.to_string(), value)
         })
         .collect();
+    out.extend(
+        env.repeated_names()
+            .map(|name| (name.to_string(), schema::ENV_VALUE_REPEATED.to_string())),
+    );
     if env.incomplete() {
         for entry in read_proc_environ_security(pid) {
-            // The probe keeps the first occurrence of a name, as the dynamic linker reads it:
-            // a name it already has is not replaced by a later one.
-            if !out.iter().any(|(name, _)| *name == entry.0) {
+            // `/proc` lists every occurrence, so an entry the probe already has, name and value,
+            // is skipped and a different value of the same name is kept next to it.
+            if !out.contains(&entry) {
                 out.push(entry);
             }
         }
@@ -859,7 +870,8 @@ mod tests {
 #[cfg(test)]
 mod exec_env_tests {
     use sensor_linux_wire::{
-        ENV_FLAG_INCOMPLETE, ENV_FLAG_SCANNED, ENV_SLOT_BYTES, ExecEvent, parse_exec_record,
+        ENV_FLAG_INCOMPLETE, ENV_FLAG_REPEATED_SHIFT, ENV_FLAG_SCANNED, ENV_SLOT_BYTES, ExecEvent,
+        parse_exec_record,
     };
 
     use super::{SECURITY_ENV_NAMES, exec_env_security};
@@ -923,6 +935,53 @@ mod exec_env_tests {
         assert_eq!(
             got,
             vec![("LD_PRELOAD".to_string(), "/tmp/x.so".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_name_set_more_than_once_is_reported_next_to_its_captured_value() {
+        // The probe keeps the first value and sets the name's bit: the loaders disagree on which
+        // occurrence counts, so the exec must not read as clean.
+        let flags = ENV_FLAG_SCANNED | (1 << ENV_FLAG_REPEATED_SHIFT);
+        assert_eq!(
+            security(flags, &[(0, b"/usr/lib64/libm.so.6")]),
+            vec![
+                ("LD_PRELOAD".to_string(), "/usr/lib64/libm.so.6".to_string()),
+                (
+                    "LD_PRELOAD".to_string(),
+                    schema::ENV_VALUE_REPEATED.to_string()
+                ),
+            ]
+        );
+        // The bit of another name does not mark this one.
+        let flags = ENV_FLAG_SCANNED | (1 << (ENV_FLAG_REPEATED_SHIFT + 2));
+        let got = security(flags, &[(0, b"/usr/lib64/libm.so.6")]);
+        assert!(got.contains(&(
+            "LD_AUDIT".to_string(),
+            schema::ENV_VALUE_REPEATED.to_string()
+        )));
+        assert!(!got.contains(&(
+            "LD_PRELOAD".to_string(),
+            schema::ENV_VALUE_REPEATED.to_string()
+        )));
+    }
+
+    #[test]
+    fn a_value_cut_at_its_slot_ends_with_the_cut_marker() {
+        let mut rec = record(ENV_FLAG_SCANNED, &[(0, b"/usr/lib64/a.so"), (2, b"/b.so")]);
+        // Entry 0 filled its slot and was cut; entry 1 was not.
+        rec[std::mem::offset_of!(ExecEvent, env_trunc)] = 0b01;
+        let (_, _, env) = parse_exec_record(&rec).unwrap();
+        let got = exec_env_security(NO_SUCH_PID, &env);
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "LD_PRELOAD".to_string(),
+                    format!("/usr/lib64/a.so{}", schema::ENV_VALUE_CUT)
+                ),
+                ("LD_AUDIT".to_string(), "/b.so".to_string()),
+            ]
         );
     }
 

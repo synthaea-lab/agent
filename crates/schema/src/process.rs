@@ -53,6 +53,22 @@ pub fn bound_argv(argv: &mut Vec<String>) -> bool {
     true
 }
 
+/// Ends the value of an [`ExecEvent::env_security`] pair whose value the sensor kept only in
+/// part: the captured slot is shorter than the variable. The text before it is what was
+/// captured; what follows is unknown, so a rule must not judge the value as if it were whole.
+///
+/// It starts with a NUL, which a real environment value cannot contain, so it never collides
+/// with one.
+pub const ENV_VALUE_CUT: &str = "\0cut";
+
+/// The value of an extra [`ExecEvent::env_security`] pair that says the process set the name more
+/// than once. The loaders disagree on which one counts (glibc reads the last, musl the first)
+/// and the sensor keeps only the first, so what loads is not known. The pair after it, with the
+/// same name, is the captured value. No legitimate process repeats a loader variable.
+///
+/// NUL-prefixed for the same reason as [`ENV_VALUE_CUT`].
+pub const ENV_VALUE_REPEATED: &str = "\0repeated";
+
 /// Process execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecEvent {
@@ -179,9 +195,11 @@ pub struct ExecEvent {
     /// and `GLIBC_TUNABLES` (the CVE-2023-4911 "Looney Tunables" vector). A fixed
     /// allowlist, never the whole environment — environments carry secrets and
     /// multi-KB noise — and present-only: a name absent from the process's actual
-    /// environment is simply not in this list, never an empty-value entry. Empty on
-    /// every platform/sensor that has not opted into this capture (Linux/eBPF only,
-    /// so far).
+    /// environment is simply not in this list, never an empty-value entry. A name the
+    /// process set more than once is listed with every value the sensor saw, and an extra
+    /// pair whose value is [`ENV_VALUE_REPEATED`]; a value longer than the sensor's slot
+    /// ends with [`ENV_VALUE_CUT`]. Empty on every platform/sensor that has not opted into
+    /// this capture (Linux/eBPF only, so far).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_security: Vec<(String, String)>,
 }

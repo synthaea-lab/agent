@@ -113,8 +113,10 @@ How: the block is `NAME=value\0` entries. The probe reads each entry with one bo
 into the next 256-byte slot of the record; userspace drops the `NAME=` prefix, so the probe needs
 no per-name length. No byte loop, no `memset`/`memcpy` call (the Debian 6.1 verifier refuses those
 on a map value), and nothing else of the environment is copied out of the entry scratch. An entry
-longer than 1 KiB is read in pieces, of which only the first can name a variable. The first
-occurrence of a name is kept, as the dynamic linker reads it.
+longer than 1 KiB is read in pieces, of which only the first can name a variable. Only the first
+occurrence of a name is copied. The loaders disagree on which of several counts (glibc reads the
+last, musl the first), so a later occurrence is not copied but sets the name's bit in `env_flags`,
+and userspace reports the name as set more than once.
 
 The event says what the scan could vouch for:
 
@@ -124,6 +126,13 @@ The event says what the scan could vouch for:
 | `env_trunc` bit `k` | Entry `k` filled its 256-byte slot and was cut |
 | `env_flags & ENV_FLAG_SCANNED` | The probe located and walked the block. Unset: no BTF offsets or the block could not be read, so userspace reads `/proc/<pid>/environ` as before |
 | `env_flags & ENV_FLAG_INCOMPLETE` | The walk stopped before the end of the block (a read failed, or more than 128 entries): a variable may have been missed, so userspace also reads `/proc/<pid>/environ` and adds what it finds |
+| `env_flags` bit `ENV_FLAG_REPEATED_SHIFT + id` (bits 3 to 7) | The block sets `ENV_SECURITY_NAMES[id]` more than once; the slot holds the first value only |
+
+Userspace turns what the probe could not keep whole into `env_security` pairs a rule can see: a
+cut value ends with `schema::ENV_VALUE_CUT`, and a repeated name gets an extra
+`(name, schema::ENV_VALUE_REPEATED)` pair next to its captured value. Both start with a NUL, which
+a real environment value cannot contain. `check_ld_preload_hijack` treats either as evidence on
+its own, since the attacker chose to make the value unreadable.
 
 The gate is separate from argv's (`EXEC_ENV_ENABLED`, with its own BTF offsets), so a kernel whose
 BTF lacks the `mm_struct` env members keeps argv.
@@ -152,8 +161,10 @@ Limits, stated plainly:
   that pads its environment past 128 entries and puts `LD_PRELOAD` after them is therefore missed
   when it exits at once. The event is flagged `ENV_FLAG_INCOMPLETE`, but no rule or alert uses the
   flag yet.
-- A value over `255 - len("NAME=")` bytes is cut. The cut entry is still kept (a path in an untrusted
-  directory is judged on its first bytes), and `env_trunc` records it; no rule uses that either.
+- A value over `255 - len("NAME=")` bytes is cut. The cut entry is kept and `env_trunc` records
+  it; userspace ends it with `schema::ENV_VALUE_CUT` and `check_ld_preload_hijack` alerts on it,
+  because the entries after the cut were never seen (a list of trusted paths, then the planted
+  one, must not pass as trusted).
 - A record with at least one of the five names is `env_count * 256` bytes larger. Most execs have
   none of them and cost nothing more than before.
 

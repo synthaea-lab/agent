@@ -14,8 +14,9 @@ use aya_ebpf::{
     maps::{PerCpuArray, RingBuf},
 };
 use sensor_linux_wire::{
-    ARGV_HEAD_BYTES, ARGV_TAIL_BYTES, ARGV_WINDOW_BYTES, ENV_FLAG_INCOMPLETE, ENV_FLAG_SCANNED,
-    ENV_SECURITY_NAMES, ENV_SLOT_BYTES, ENV_SLOT_COUNT, ExecEvent, ExecRecord, TASK_COMM_LEN,
+    ARGV_HEAD_BYTES, ARGV_TAIL_BYTES, ARGV_WINDOW_BYTES, ENV_FLAG_INCOMPLETE,
+    ENV_FLAG_REPEATED_SHIFT, ENV_FLAG_SCANNED, ENV_SECURITY_NAMES, ENV_SLOT_BYTES, ENV_SLOT_COUNT,
+    ExecEvent, ExecRecord, TASK_COMM_LEN,
 };
 
 use crate::PROC_LINEAGE;
@@ -260,10 +261,12 @@ fn env_name_id(n: usize, w0: u64, w1: u64) -> usize {
 }
 
 /// Copies the whole entry at `p` (`NAME=value`) from user memory into the next slot after the argv
-/// bytes (`entry.at`) and records it as variable `id`: the first occurrence of a name is kept,
-/// as the dynamic linker reads it. The count, the cut marks and the flags are the event's own
-/// fields, read and written through memory (see [`EnvEntry`]). Userspace drops the `NAME=` prefix;
-/// the probe needs no per-name length.
+/// bytes (`entry.at`) and records it as variable `id`. Only the first occurrence of a name is
+/// copied: the loaders disagree on which of several counts (glibc the last, musl the first), so
+/// a later one is not copied but sets the name's `ENV_FLAG_REPEATED_SHIFT` bit, and userspace
+/// reports the name as set more than once. The count, the cut marks and the flags are the
+/// event's own fields, read and written through memory (see [`EnvEntry`]). Userspace drops the
+/// `NAME=` prefix; the probe needs no per-name length.
 ///
 /// # Safety
 /// `rec` and `entry` are the caller's valid scratch entries, `entry.at <= ARGV_WINDOW_BYTES` and
@@ -275,7 +278,15 @@ unsafe fn keep_entry(entry: *mut EnvEntry, rec: *mut ExecRecord, p: u64, id: usi
     unsafe {
         let found = core::ptr::read_volatile(&raw const (*entry).found);
         let count = usize::from(core::ptr::read_volatile(&raw const (*rec).event.env_count));
-        if found & (1 << id) != 0 || count >= ENV_SLOT_COUNT {
+        if found & (1 << id) != 0 {
+            let flags = core::ptr::read_volatile(&raw const (*rec).event.env_flags);
+            core::ptr::write_volatile(
+                &raw mut (*rec).event.env_flags,
+                flags | (1u8 << (ENV_FLAG_REPEATED_SHIFT + id as u32)),
+            );
+            return;
+        }
+        if count >= ENV_SLOT_COUNT {
             return;
         }
         let at = core::ptr::read_volatile(&raw const (*entry).at) as usize;
