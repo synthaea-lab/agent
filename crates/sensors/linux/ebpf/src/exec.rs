@@ -148,11 +148,13 @@ const ENTRY_BYTES: usize = 1024;
 #[repr(C)]
 struct EnvEntry {
     words: [u64; ENTRY_BYTES / 8],
-    /// Bit `id` is set once `ENV_SECURITY_NAMES[id]` has a value.
+    /// Bit `id` is set once `ENV_SECURITY_NAMES[id]` has an entry in the block.
     found: u32,
-    /// The slot `ENV_SECURITY_NAMES[id]` was written to, valid while its bit in `found` is set:
-    /// a later occurrence of the name is copied over it.
-    slot_of: [u8; ENV_SLOT_COUNT],
+    /// Where the last entry for `ENV_SECURITY_NAMES[id]` starts in user memory, valid while its
+    /// bit in `found` is set. The values are copied after the walk, from here (see
+    /// [`emit_entries`]): a copy inside the walk costs the verifier its whole path once for each
+    /// of the 128 steps.
+    start: [u64; ENV_SLOT_COUNT],
     /// Argv bytes in the record: where the first value goes. Kept here and read back for each
     /// match, so the slot's address is derived from `rec` each time, not carried (spilled to the
     /// stack) across the loop, where a 6.1 verifier loses its pointer type.
@@ -263,67 +265,84 @@ fn env_name_id(n: usize, w0: u64, w1: u64) -> usize {
     }
 }
 
-/// Copies the whole entry at `p` (`NAME=value`) from user memory into a slot after the argv bytes
-/// (`entry.at`) and records it as variable `id`. The first occurrence of a name takes the next
-/// free slot; a later one is copied over it, so the slot holds the last value, which is the one
-/// glibc's loader uses (musl uses the first). The loaders disagree, so a repeat also sets the
-/// name's `ENV_FLAG_REPEATED_SHIFT` bit and userspace reports the name as set more than once.
-/// The count, the cut marks and the flags are the event's own fields, read and written through
-/// memory (see [`EnvEntry`]). Userspace drops the `NAME=` prefix; the probe needs no per-name
-/// length.
+/// Notes that the entry at `p` (`NAME=value`) sets variable `id`. A later entry for the same
+/// name replaces it, so the value kept is the last, which is the one glibc's loader uses (musl
+/// uses the first). The loaders disagree, so a repeat also sets the name's
+/// `ENV_FLAG_REPEATED_SHIFT` bit and userspace reports the name as set more than once. Nothing is
+/// copied here: see [`emit_entries`].
 ///
 /// # Safety
-/// `rec` and `entry` are the caller's valid scratch entries, `entry.at <= ARGV_WINDOW_BYTES` and
-/// `id < ENV_SLOT_COUNT`.
+/// `rec` and `entry` are the caller's valid scratch entries.
 #[inline(always)]
-unsafe fn keep_entry(entry: *mut EnvEntry, rec: *mut ExecRecord, p: u64, id: usize) {
-    // SAFETY: `rec` and `entry` are valid for the whole call; the slot bound is checked by
-    // `get_mut`; volatile accesses keep the progress in memory.
+unsafe fn note_entry(entry: *mut EnvEntry, rec: *mut ExecRecord, p: u64, id: usize) {
+    // SAFETY: `rec` and `entry` are valid for the whole call; volatile accesses keep the
+    // progress in memory (see [`EnvEntry`]).
     unsafe {
         if id >= ENV_SLOT_COUNT {
             return;
         }
         let found = core::ptr::read_volatile(&raw const (*entry).found);
-        let count = usize::from(core::ptr::read_volatile(&raw const (*rec).event.env_count));
-        let repeated = found & (1 << id) != 0;
-        // The slot this value goes to: the name's own if it has one, else the next free one.
-        let slot = if repeated {
-            let flags = core::ptr::read_volatile(&raw const (*rec).event.env_flags);
-            core::ptr::write_volatile(
-                &raw mut (*rec).event.env_flags,
-                flags | (1u8 << (ENV_FLAG_REPEATED_SHIFT + id as u32)),
-            );
-            usize::from(core::ptr::read_volatile(&raw const (*entry).slot_of[id]))
-        } else {
-            count
-        };
-        if slot >= ENV_SLOT_COUNT {
-            return;
-        }
+        let repeated = ((found >> id) & 1) as u8;
+        let flags = core::ptr::read_volatile(&raw const (*rec).event.env_flags);
+        core::ptr::write_volatile(
+            &raw mut (*rec).event.env_flags,
+            flags | (repeated << (ENV_FLAG_REPEATED_SHIFT + id as u32)),
+        );
+        core::ptr::write_volatile(&raw mut (*entry).start[id], p);
+        core::ptr::write_volatile(&raw mut (*entry).found, found | (1 << id));
+    }
+}
+
+/// Copies the entries `note_entry` found, whole (`NAME=value`), from user memory into the slots
+/// after the argv bytes (`entry.at`), one slot each in the order of `ENV_SECURITY_NAMES`, and
+/// records their ids, the cut marks and the count as the event's own fields. Userspace drops the
+/// `NAME=` prefix; the probe needs no per-name length. A failed read marks the scan incomplete.
+///
+/// # Safety
+/// `rec` and `entry` are the caller's valid scratch entries and `entry.at <= ARGV_WINDOW_BYTES`.
+#[inline(always)]
+unsafe fn emit_entries(entry: *mut EnvEntry, rec: *mut ExecRecord) {
+    // SAFETY: as in `note_entry`; the slot bound is checked by `get_mut`.
+    unsafe {
+        let found = core::ptr::read_volatile(&raw const (*entry).found);
         let at = core::ptr::read_volatile(&raw const (*entry).at) as usize;
         if at > ARGV_WINDOW_BYTES {
             return;
         }
-        let off = at + slot * ENV_SLOT_BYTES;
-        let windows = &mut (*rec).windows;
-        let Some(dst) = windows.get_mut(off..off + ENV_SLOT_BYTES) else {
-            fail_env_scan(rec);
-            return;
-        };
-        // A failed read zeroes `dst`: for a repeat the earlier value is gone, which the
-        // incomplete mark makes userspace read `/proc` for.
-        let Ok(entry_bytes) = bpf_probe_read_user_str_bytes(p as *const u8, dst) else {
-            fail_env_scan(rec);
-            return;
-        };
-        let trunc = core::ptr::read_volatile(&raw const (*rec).event.env_trunc) & !(1u8 << slot);
-        let cut = u8::from(entry_bytes.len() >= ENV_SLOT_BYTES - 1);
-        core::ptr::write_volatile(&raw mut (*rec).event.env_trunc, trunc | (cut << slot));
-        if !repeated {
-            core::ptr::write_volatile(&raw mut (*rec).event.env_ids[slot], id as u8);
-            core::ptr::write_volatile(&raw mut (*entry).slot_of[id], slot as u8);
-            core::ptr::write_volatile(&raw mut (*entry).found, found | (1 << id));
-            core::ptr::write_volatile(&raw mut (*rec).event.env_count, (count + 1) as u8);
+        let mut id = 0usize;
+        while id < ENV_SLOT_COUNT {
+            if found & (1 << id) != 0 {
+                // Masked before anything spills it: the verifier keeps the bound of a spilled
+                // register but not one learned by a compare on a copy of it.
+                let count =
+                    usize::from(core::ptr::read_volatile(&raw const (*rec).event.env_count)) & 7;
+                // The compiler cannot see that `count` is below the slot count: without this
+                // bound the indexing below keeps a panic path, which has no exit instruction.
+                if count >= ENV_SLOT_COUNT {
+                    return;
+                }
+                let off = at + count * ENV_SLOT_BYTES;
+                let windows = &mut (*rec).windows;
+                let Some(dst) = windows.get_mut(off..off + ENV_SLOT_BYTES) else {
+                    fail_env_scan(rec);
+                    return;
+                };
+                let p = core::ptr::read_volatile(&raw const (*entry).start[id]);
+                let Ok(entry_bytes) = bpf_probe_read_user_str_bytes(p as *const u8, dst) else {
+                    fail_env_scan(rec);
+                    return;
+                };
+                if entry_bytes.len() >= ENV_SLOT_BYTES - 1 {
+                    let trunc = core::ptr::read_volatile(&raw const (*rec).event.env_trunc);
+                    core::ptr::write_volatile(
+                        &raw mut (*rec).event.env_trunc,
+                        trunc | (1 << count),
+                    );
+                }
+                core::ptr::write_volatile(&raw mut (*rec).event.env_ids[count], id as u8);
+                core::ptr::write_volatile(&raw mut (*rec).event.env_count, (count + 1) as u8);
+            }
+            id += 1;
         }
     }
 }
@@ -348,7 +367,9 @@ unsafe fn fail_env_scan(rec: *mut ExecRecord) {
 ///
 /// The block is `NAME=value\0` entries. Each is read with one bounded string copy into a scratch
 /// and its first 16 bytes compared with the names as two words; nothing else of the environment
-/// is copied out. A value is copied from user memory into its slot by a second string copy. An
+/// is copied out. The walk only notes where the entries for the
+/// variables start; each value is copied from user memory into its slot by a second string copy
+/// after the walk, because inside it the copy costs the verifier its path once per step. An
 /// entry longer than `ENTRY_BYTES` is read in pieces, of which only the first can name a variable.
 /// If the loop bound or a failed read stops the scan, the event says so (`ENV_FLAG_INCOMPLETE`).
 /// Returns the number of value bytes written at `at`.
@@ -403,7 +424,7 @@ unsafe fn scan_exec_env(rec: *mut ExecRecord, at: usize) -> usize {
                 let words = entry.cast::<u64>();
                 let id = env_name_id(n, *words, *words.add(1));
                 if id < ENV_SLOT_COUNT {
-                    keep_entry(entry, rec, p, id);
+                    note_entry(entry, rec, p, id);
                 }
             }
             if n >= ENTRY_BYTES - 1 {
@@ -418,6 +439,7 @@ unsafe fn scan_exec_env(rec: *mut ExecRecord, at: usize) -> usize {
         if !done {
             fail_env_scan(rec);
         }
+        emit_entries(entry, rec);
         let count = usize::from(core::ptr::read_volatile(&raw const (*rec).event.env_count));
         if count > ENV_SLOT_COUNT {
             return 0;

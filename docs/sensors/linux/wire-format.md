@@ -109,14 +109,15 @@ on Rocky 9 (agent#465). The probe now walks the environment block `mm.env_start.
 
 How: the block is `NAME=value\0` entries. The probe reads each entry with one bounded string copy
 (`bpf_probe_read_user_str`, 1 KiB) into a per-CPU scratch and compares its first 16 bytes with each
-`NAME=` as two 64-bit words. On a match the whole entry (`NAME=value`) is copied from user memory
-into the next 256-byte slot of the record; userspace drops the `NAME=` prefix, so the probe needs
+`NAME=` as two 64-bit words. On a match the probe only notes where the entry starts. After the walk
+it copies each noted entry whole (`NAME=value`) from user memory into the next 256-byte slot of the
+record, in the order of `ENV_SECURITY_NAMES`; userspace drops the `NAME=` prefix, so the probe needs
 no per-name length. No byte loop, no `memset`/`memcpy` call (the Debian 6.1 verifier refuses those
 on a map value), and nothing else of the environment is copied out of the entry scratch. An entry
-longer than 1 KiB is read in pieces, of which only the first can name a variable. Only the first
-occurrence of a name takes a slot and a later one is copied over it, so the slot holds the last
-value, which is the one glibc's loader reads. musl reads the first, so a later occurrence also sets
-the name's bit in `env_flags`, and userspace reports the name as set more than once.
+longer than 1 KiB is read in pieces, of which only the first can name a variable. A later entry for
+a name replaces the one noted before it, so the slot holds the last value, which is the one glibc's
+loader reads. musl reads the first, so a repeat also sets the name's bit in `env_flags`, and
+userspace reports the name as set more than once.
 
 The event says what the scan could vouch for:
 
@@ -151,6 +152,12 @@ Verifier constraints that shaped the code (kernels 5.14 and 6.1 both load it; 6.
 - Name matching is one chain of comparisons with one result, and the copy of the entry is one
   call site, not one per name: five inlined copies cost about 8 500 verified instructions per entry
   on 6.1 and exceeded the limit.
+- The copies are outside the walk. Done inside it, each of the 128 steps carried the whole copy
+  path: keeping the last value that way cost 705 733 instructions on 6.1 (a first value only: 348 522),
+  over the ceiling. Noting the entry's address in the walk and copying after it costs 300 162.
+- The slot count is read back masked (`& 7`) right before it is used: the verifier keeps the bound
+  of a spilled register but not one learned by a compare on a copy of it ("invalid access to map
+  value" on 6.1 otherwise).
 - The slot's address is derived from the record pointer at each use. Carried across the loop it was
   spilled to the stack and 6.1 lost its pointer type ("R1 type=scalar expected=fp, pkt, ...").
 
