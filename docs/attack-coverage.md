@@ -46,7 +46,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1546.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1546.005 | 3 | `sigma:rules/sigma/linux/shell_trap_payload.yml` |
 | T1546.017 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
-| T1547.001 | 3 | `rules:crates/rules/src/run_key.rs` |
+| T1547.001 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.013 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1547.015 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1554 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
@@ -204,6 +204,9 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
 | T1531 | 3 | `sigma:rules/sigma/linux/account_locked.yml` |
 | T1539 | 3 | `rules:crates/rules/src/credfiles.rs` |
+| T1546.008 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1546.012 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1547.004 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1552.003 | 3 | `sigma:rules/sigma/linux/shell_history_read.yml` |
 | T1557 | 3 | `rules:crates/rules/src/ntlm.rs` |
