@@ -115,7 +115,7 @@ into `env_security`. Before wire v32 this was a `/proc/<pid>/environ` read at dr
 process that had already exited could not satisfy
 ([`read_proc_environ_security`](../../../crates/sensors/linux/userspace/src/proc.rs) is now only the
 fallback, for a kernel without the BTF offsets, and the complement for a scan the probe could not
-finish). Only an environment of more than 256 entries, in a process that exits at once, can still
+finish). Only an environment of more than 128 entries, in a process that exits at once, can still
 miss a variable.
 
 ### Parent image and command line

@@ -142,7 +142,7 @@ const ENTRY_BYTES: usize = 1024;
 ///
 /// The scan's progress lives in map memory (here and in the zeroed `ExecEvent`), not in registers
 /// or on the stack: the verifier tracks a scalar's exact value, so a bitmask and a counter that
-/// differ per path would keep every path of a 256-iteration loop alive as its own state, past its
+/// differ per path would keep every path of a 128-iteration loop alive as its own state, past its
 /// million-instruction budget. Read back from a map, they are unknown scalars and the paths merge.
 #[repr(C)]
 struct EnvEntry {
@@ -158,10 +158,13 @@ struct EnvEntry {
 #[map]
 static EXEC_ENV_ENTRY: PerCpuArray<EnvEntry> = PerCpuArray::with_max_entries(1, 0);
 
-/// Most entries (or pieces of a long entry) the scan walks. The verifier needs a bound, and 256
-/// covers environments of a couple of hundred variables; a block longer than that is reported as
-/// incomplete (`ENV_FLAG_INCOMPLETE`) and userspace falls back to `/proc/<pid>/environ`.
-const MAX_ENTRIES: usize = 256;
+/// Most entries (or pieces of a long entry) the scan walks. The verifier needs a bound, and 128
+/// covers the environments of real processes (a few dozen variables); a block longer than that is
+/// reported as incomplete (`ENV_FLAG_INCOMPLETE`) and userspace falls back to
+/// `/proc/<pid>/environ`. The bound is also the cost: the 6.1 verifier processes about 2 900
+/// instructions per iteration, so 256 iterations cost 746 258 there, over the 700 000 ceiling of
+/// `verify_probes`.
+const MAX_ENTRIES: usize = 128;
 
 /// A name and its `=`, as the two 64-bit words the probe compares: the bytes, and which of them
 /// count (a name shorter than 16 bytes leaves the rest of the second word out of the comparison).

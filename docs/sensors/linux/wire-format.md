@@ -123,14 +123,17 @@ The event says what the scan could vouch for:
 | `env_count`, `env_ids[k]`, slot `k` | Entry `k` is that of `ENV_SECURITY_NAMES[env_ids[k]]` |
 | `env_trunc` bit `k` | Entry `k` filled its 256-byte slot and was cut |
 | `env_flags & ENV_FLAG_SCANNED` | The probe located and walked the block. Unset: no BTF offsets or the block could not be read, so userspace reads `/proc/<pid>/environ` as before |
-| `env_flags & ENV_FLAG_INCOMPLETE` | The walk stopped before the end of the block (a read failed, or more than 256 entries): a variable may have been missed, so userspace also reads `/proc/<pid>/environ` and adds what it finds |
+| `env_flags & ENV_FLAG_INCOMPLETE` | The walk stopped before the end of the block (a read failed, or more than 128 entries): a variable may have been missed, so userspace also reads `/proc/<pid>/environ` and adds what it finds |
 
 The gate is separate from argv's (`EXEC_ENV_ENABLED`, with its own BTF offsets), so a kernel whose
 BTF lacks the `mm_struct` env members keeps argv.
 
 Verifier constraints that shaped the code (kernels 5.14 and 6.1 both load it; 6.1 is the stricter):
 
-- The loop is bounded (256 entries): there is no `bpf_loop` before 5.17.
+- The loop is bounded (128 entries): there is no `bpf_loop` before 5.17. The bound is also the
+  cost. The 6.1 verifier processes about 2 900 instructions per iteration: 256 entries cost
+  746 258 there, over the 700 000 ceiling that `verify_probes` enforces in CI (the kernel's own
+  limit is 1 000 000), so the bound was lowered to 128.
 - The verifier tracks a scalar's exact value, so a counter or bitmask that differs per path keeps
   every path of the loop alive as its own state. The scan's progress (`env_count`, the found-names
   mask, the argv offset) lives in map memory and is read back with volatile loads, which makes it an
@@ -144,9 +147,9 @@ Verifier constraints that shaped the code (kernels 5.14 and 6.1 both load it; 6.
 
 Limits, stated plainly:
 
-- More than 256 entries (the loop bound the verifier needs) makes the scan incomplete. The `/proc`
+- More than 128 entries (the loop bound the verifier needs) makes the scan incomplete. The `/proc`
   read that follows is the old one, and is late for a process that has already exited. A process
-  that pads its environment past 256 entries and puts `LD_PRELOAD` after them is therefore missed
+  that pads its environment past 128 entries and puts `LD_PRELOAD` after them is therefore missed
   when it exits at once. The event is flagged `ENV_FLAG_INCOMPLETE`, but no rule or alert uses the
   flag yet.
 - A value over `255 - len("NAME=")` bytes is cut. The cut entry is still kept (a path in an untrusted
