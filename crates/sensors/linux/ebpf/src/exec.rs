@@ -148,8 +148,11 @@ const ENTRY_BYTES: usize = 1024;
 #[repr(C)]
 struct EnvEntry {
     words: [u64; ENTRY_BYTES / 8],
-    /// Bit `id` is set once `ENV_SECURITY_NAMES[id]` has a value (the first occurrence is kept).
+    /// Bit `id` is set once `ENV_SECURITY_NAMES[id]` has a value.
     found: u32,
+    /// The slot `ENV_SECURITY_NAMES[id]` was written to, valid while its bit in `found` is set:
+    /// a later occurrence of the name is copied over it.
+    slot_of: [u8; ENV_SLOT_COUNT],
     /// Argv bytes in the record: where the first value goes. Kept here and read back for each
     /// match, so the slot's address is derived from `rec` each time, not carried (spilled to the
     /// stack) across the loop, where a 6.1 verifier loses its pointer type.
@@ -260,13 +263,14 @@ fn env_name_id(n: usize, w0: u64, w1: u64) -> usize {
     }
 }
 
-/// Copies the whole entry at `p` (`NAME=value`) from user memory into the next slot after the argv
-/// bytes (`entry.at`) and records it as variable `id`. Only the first occurrence of a name is
-/// copied: the loaders disagree on which of several counts (glibc the last, musl the first), so
-/// a later one is not copied but sets the name's `ENV_FLAG_REPEATED_SHIFT` bit, and userspace
-/// reports the name as set more than once. The count, the cut marks and the flags are the
-/// event's own fields, read and written through memory (see [`EnvEntry`]). Userspace drops the
-/// `NAME=` prefix; the probe needs no per-name length.
+/// Copies the whole entry at `p` (`NAME=value`) from user memory into a slot after the argv bytes
+/// (`entry.at`) and records it as variable `id`. The first occurrence of a name takes the next
+/// free slot; a later one is copied over it, so the slot holds the last value, which is the one
+/// glibc's loader uses (musl uses the first). The loaders disagree, so a repeat also sets the
+/// name's `ENV_FLAG_REPEATED_SHIFT` bit and userspace reports the name as set more than once.
+/// The count, the cut marks and the flags are the event's own fields, read and written through
+/// memory (see [`EnvEntry`]). Userspace drops the `NAME=` prefix; the probe needs no per-name
+/// length.
 ///
 /// # Safety
 /// `rec` and `entry` are the caller's valid scratch entries, `entry.at <= ARGV_WINDOW_BYTES` and
@@ -276,40 +280,51 @@ unsafe fn keep_entry(entry: *mut EnvEntry, rec: *mut ExecRecord, p: u64, id: usi
     // SAFETY: `rec` and `entry` are valid for the whole call; the slot bound is checked by
     // `get_mut`; volatile accesses keep the progress in memory.
     unsafe {
+        if id >= ENV_SLOT_COUNT {
+            return;
+        }
         let found = core::ptr::read_volatile(&raw const (*entry).found);
         let count = usize::from(core::ptr::read_volatile(&raw const (*rec).event.env_count));
-        if found & (1 << id) != 0 {
+        let repeated = found & (1 << id) != 0;
+        // The slot this value goes to: the name's own if it has one, else the next free one.
+        let slot = if repeated {
             let flags = core::ptr::read_volatile(&raw const (*rec).event.env_flags);
             core::ptr::write_volatile(
                 &raw mut (*rec).event.env_flags,
                 flags | (1u8 << (ENV_FLAG_REPEATED_SHIFT + id as u32)),
             );
-            return;
-        }
-        if count >= ENV_SLOT_COUNT {
+            usize::from(core::ptr::read_volatile(&raw const (*entry).slot_of[id]))
+        } else {
+            count
+        };
+        if slot >= ENV_SLOT_COUNT {
             return;
         }
         let at = core::ptr::read_volatile(&raw const (*entry).at) as usize;
         if at > ARGV_WINDOW_BYTES {
             return;
         }
-        let off = at + count * ENV_SLOT_BYTES;
+        let off = at + slot * ENV_SLOT_BYTES;
         let windows = &mut (*rec).windows;
-        let Some(slot) = windows.get_mut(off..off + ENV_SLOT_BYTES) else {
+        let Some(dst) = windows.get_mut(off..off + ENV_SLOT_BYTES) else {
             fail_env_scan(rec);
             return;
         };
-        let Ok(entry_bytes) = bpf_probe_read_user_str_bytes(p as *const u8, slot) else {
+        // A failed read zeroes `dst`: for a repeat the earlier value is gone, which the
+        // incomplete mark makes userspace read `/proc` for.
+        let Ok(entry_bytes) = bpf_probe_read_user_str_bytes(p as *const u8, dst) else {
             fail_env_scan(rec);
             return;
         };
-        if entry_bytes.len() >= ENV_SLOT_BYTES - 1 {
-            let trunc = core::ptr::read_volatile(&raw const (*rec).event.env_trunc);
-            core::ptr::write_volatile(&raw mut (*rec).event.env_trunc, trunc | (1 << count));
+        let trunc = core::ptr::read_volatile(&raw const (*rec).event.env_trunc) & !(1u8 << slot);
+        let cut = u8::from(entry_bytes.len() >= ENV_SLOT_BYTES - 1);
+        core::ptr::write_volatile(&raw mut (*rec).event.env_trunc, trunc | (cut << slot));
+        if !repeated {
+            core::ptr::write_volatile(&raw mut (*rec).event.env_ids[slot], id as u8);
+            core::ptr::write_volatile(&raw mut (*entry).slot_of[id], slot as u8);
+            core::ptr::write_volatile(&raw mut (*entry).found, found | (1 << id));
+            core::ptr::write_volatile(&raw mut (*rec).event.env_count, (count + 1) as u8);
         }
-        core::ptr::write_volatile(&raw mut (*rec).event.env_ids[count], id as u8);
-        core::ptr::write_volatile(&raw mut (*entry).found, found | (1 << id));
-        core::ptr::write_volatile(&raw mut (*rec).event.env_count, (count + 1) as u8);
     }
 }
 
@@ -319,7 +334,7 @@ unsafe fn keep_entry(entry: *mut EnvEntry, rec: *mut ExecRecord, p: u64, id: usi
 /// `rec` is the caller's valid scratch entry.
 #[inline(always)]
 unsafe fn fail_env_scan(rec: *mut ExecRecord) {
-    // SAFETY: `rec` is valid; see `match_name` on the volatile access.
+    // SAFETY: `rec` is valid; the volatile access keeps the flags in memory (see [`EnvEntry`]).
     unsafe {
         let flags = core::ptr::read_volatile(&raw const (*rec).event.env_flags);
         core::ptr::write_volatile(&raw mut (*rec).event.env_flags, flags | ENV_FLAG_INCOMPLETE);

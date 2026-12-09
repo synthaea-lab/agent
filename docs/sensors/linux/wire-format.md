@@ -114,9 +114,9 @@ into the next 256-byte slot of the record; userspace drops the `NAME=` prefix, s
 no per-name length. No byte loop, no `memset`/`memcpy` call (the Debian 6.1 verifier refuses those
 on a map value), and nothing else of the environment is copied out of the entry scratch. An entry
 longer than 1 KiB is read in pieces, of which only the first can name a variable. Only the first
-occurrence of a name is copied. The loaders disagree on which of several counts (glibc reads the
-last, musl the first), so a later occurrence is not copied but sets the name's bit in `env_flags`,
-and userspace reports the name as set more than once.
+occurrence of a name takes a slot and a later one is copied over it, so the slot holds the last
+value, which is the one glibc's loader reads. musl reads the first, so a later occurrence also sets
+the name's bit in `env_flags`, and userspace reports the name as set more than once.
 
 The event says what the scan could vouch for:
 
@@ -126,7 +126,7 @@ The event says what the scan could vouch for:
 | `env_trunc` bit `k` | Entry `k` filled its 256-byte slot and was cut |
 | `env_flags & ENV_FLAG_SCANNED` | The probe located and walked the block. Unset: no BTF offsets or the block could not be read, so userspace reads `/proc/<pid>/environ` as before |
 | `env_flags & ENV_FLAG_INCOMPLETE` | The walk stopped before the end of the block (a read failed, or more than 128 entries): a variable may have been missed, so userspace also reads `/proc/<pid>/environ` and adds what it finds |
-| `env_flags` bit `ENV_FLAG_REPEATED_SHIFT + id` (bits 3 to 7) | The block sets `ENV_SECURITY_NAMES[id]` more than once; the slot holds the first value only |
+| `env_flags` bit `ENV_FLAG_REPEATED_SHIFT + id` (bits 3 to 7) | The block sets `ENV_SECURITY_NAMES[id]` more than once; the slot holds the last value only |
 
 Userspace turns what the probe could not keep whole into `env_security` pairs a rule can see: a
 cut value ends with `schema::ENV_VALUE_CUT`, and a repeated name gets an extra

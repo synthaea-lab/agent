@@ -190,7 +190,7 @@ pub(crate) fn read_proc_environ_security(pid: u32) -> Vec<(String, String)> {
 /// What the probe could not keep whole is reported, not hidden: a value longer than its slot ends
 /// with [`schema::ENV_VALUE_CUT`], and a name the block sets more than once gets an extra
 /// `(name, schema::ENV_VALUE_REPEATED)` pair, because the loaders disagree on which occurrence
-/// counts (glibc the last, musl the first) and the probe keeps only the first. A rule that sees
+/// counts (glibc the last, musl the first) and the probe keeps only the last. A rule that sees
 /// either must not call the exec clean.
 pub(crate) fn exec_env_security(
     pid: u32,
@@ -940,7 +940,7 @@ mod exec_env_tests {
 
     #[test]
     fn a_name_set_more_than_once_is_reported_next_to_its_captured_value() {
-        // The probe keeps the first value and sets the name's bit: the loaders disagree on which
+        // The probe keeps the last value and sets the name's bit: the loaders disagree on which
         // occurrence counts, so the exec must not read as clean.
         let flags = ENV_FLAG_SCANNED | (1 << ENV_FLAG_REPEATED_SHIFT);
         assert_eq!(

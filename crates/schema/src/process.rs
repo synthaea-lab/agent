@@ -63,7 +63,7 @@ pub const ENV_VALUE_CUT: &str = "\0cut";
 
 /// The value of an extra [`ExecEvent::env_security`] pair that says the process set the name more
 /// than once. The loaders disagree on which one counts (glibc reads the last, musl the first)
-/// and the sensor keeps only the first, so what loads is not known. The pair after it, with the
+/// and the sensor keeps only the last, so what loads is not known. The pair after it, with the
 /// same name, is the captured value. No legitimate process repeats a loader variable.
 ///
 /// NUL-prefixed for the same reason as [`ENV_VALUE_CUT`].
