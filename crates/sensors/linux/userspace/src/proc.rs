@@ -356,6 +356,9 @@ pub struct SeedProcess {
     /// one derivation. `None` when `starttime` is unreadable ("no stamp": better unknown than
     /// wrong), which a lookup reads as "cannot tell".
     pub generation: Option<u64>,
+    /// The parent pid, field 4 of `/proc/<pid>/stat`; `None` when `stat` is unreadable. The
+    /// correlator reads it to recognise a service main that predates the agent (#52).
+    pub ppid: Option<u32>,
 }
 
 /// Every running process, read from `/proc`, to seed the rule state with the facts the agent
@@ -381,15 +384,21 @@ pub fn read_seed_processes() -> Vec<SeedProcess> {
             .ok()
             .map(|exe| exe.to_string_lossy().into_owned())
             .filter(|exe| !exe.is_empty() && !exe.ends_with(" (deleted)"));
-        let generation = std::fs::read_to_string(entry.path().join("stat"))
-            .ok()
-            .map(|stat| primed_generation(&stat))
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok();
+        let generation = stat
+            .as_deref()
+            .map(primed_generation)
             .filter(|generation| *generation != 0);
+        let ppid = stat
+            .as_deref()
+            .and_then(parse_stat_ppid_comm)
+            .map(|(ppid, _)| ppid);
         processes.push(SeedProcess {
             pid,
             comm: comm.trim_end().to_string(),
             image,
             generation,
+            ppid,
         });
     }
     processes
@@ -703,6 +712,8 @@ mod tests {
             .expect("this process is listed");
         let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
         assert_eq!(seeded.generation, Some(primed_generation(&stat)));
+        let (ppid, _) = parse_stat_ppid_comm(&stat).expect("own stat parses");
+        assert_eq!(seeded.ppid, Some(ppid));
         let primed = read_proc_images(usize::MAX)
             .into_iter()
             .find(|p| p.pid == own)

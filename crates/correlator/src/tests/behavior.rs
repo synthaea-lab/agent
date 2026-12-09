@@ -607,6 +607,69 @@ fn a_reexec_to_an_untrusted_image_clears_the_service_main_entry() {
     );
 }
 
+// ── A service main that predates the agent (issue #52) ─────────────────────
+
+#[test]
+fn a_service_started_before_the_agent_is_a_service_main_without_its_exec() {
+    // The tests above all send the service's exec, which a daemon started at boot never
+    // does as far as the agent can see: seeding from /proc is the only way it is known.
+    let mut engine = CorrelationEngine::new();
+    assert!(!engine.is_service_main_process(2529, Some(7)));
+    assert!(engine.seed_service_main(2529, Some(1), Some("/usr/sbin/sshd"), Some(7)));
+    assert!(engine.is_service_main_process(2529, Some(7)));
+}
+
+#[test]
+fn seeding_applies_the_same_test_as_an_exec() {
+    let mut engine = CorrelationEngine::new();
+    // Not started by init: a child of a daemon.
+    assert!(!engine.seed_service_main(2530, Some(2529), Some("/usr/bin/sh"), Some(7)));
+    // An untrusted path, whatever the name says.
+    assert!(!engine.seed_service_main(2531, Some(1), Some("/tmp/sshd"), Some(7)));
+    // A shell or interpreter as the unit's image.
+    assert!(!engine.seed_service_main(2532, Some(1), Some("/usr/bin/python3"), Some(7)));
+    // Third-party and admin-installed software.
+    assert!(!engine.seed_service_main(2533, Some(1), Some("/opt/app/bin/appd"), Some(7)));
+    for pid in 2530..=2533 {
+        assert!(!engine.is_service_main_process(pid, Some(7)), "pid {pid}");
+    }
+}
+
+#[test]
+fn a_fact_the_agent_could_not_read_is_not_a_reason_to_protect() {
+    let mut engine = CorrelationEngine::new();
+    assert!(!engine.seed_service_main(2540, None, Some("/usr/sbin/sshd"), Some(7)));
+    assert!(!engine.seed_service_main(2541, Some(1), None, Some(7)));
+    assert!(!engine.seed_service_main(2542, Some(1), Some(""), Some(7)));
+    // No stamp: a lookup could not tell this pid's incarnation from a recycled one.
+    assert!(!engine.seed_service_main(2543, Some(1), Some("/usr/sbin/sshd"), None));
+    for pid in 2540..=2543 {
+        assert!(!engine.is_service_main_process(pid, Some(7)), "pid {pid}");
+    }
+}
+
+#[test]
+fn a_recycled_pid_does_not_inherit_a_seeded_service_main() {
+    let mut engine = CorrelationEngine::new();
+    assert!(engine.seed_service_main(2550, Some(1), Some("/usr/sbin/crond"), Some(7)));
+    assert!(engine.is_service_main_process(2550, Some(7)));
+    assert!(!engine.is_service_main_process(2550, Some(8)));
+}
+
+#[test]
+fn a_reexec_of_a_seeded_service_main_to_an_untrusted_image_clears_it() {
+    let mut engine = CorrelationEngine::new();
+    assert!(engine.seed_service_main(2560, Some(1), Some("/usr/sbin/crond"), Some(7)));
+    engine.on_event(stamped(
+        exec_with_meta(meta_full(2560, 1, "crond", 1), "/tmp/payload"),
+        7,
+    ));
+    assert!(
+        !engine.is_service_main_process(2560, Some(7)),
+        "a compromised daemon that execs a payload must not stay protected because it was seeded"
+    );
+}
+
 // ── Login session provenance (https://github.com/synthaea-lab/agent/issues/50) ─────────────────────────────────
 
 /// An exec of `image` whose parent the sensor resolved as running `parent_image`.
