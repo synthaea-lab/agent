@@ -81,7 +81,8 @@ pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
 /// ([`check_service_write_outside_datadir`]): it needs the pid's process name,
 /// which only `RuleState` can resolve (#498 review). Nor is a write to a persistence path
 /// ([`check_persistence_write`]): it is gated on the writer's package-manager lineage, which
-/// only `RuleState` records.
+/// only `RuleState` records. Nor is T1564.004 ([`check_alternate_data_stream_write`]): its
+/// Explorer exclusion is gated on the writer's image, which only `RuleState` knows.
 #[must_use]
 pub fn evaluate_file_open(event: &FileOpenEvent) -> Vec<Alert> {
     check_proc_root_escape(event)
@@ -91,7 +92,6 @@ pub fn evaluate_file_open(event: &FileOpenEvent) -> Vec<Alert> {
         .chain(check_account_creation_persistence(event))
         .chain(check_systemd_service_persistence(event))
         .chain(check_btm_launch_item_persistence(event))
-        .chain(check_alternate_data_stream_write(event))
         .chain(crate::securitytool::check_security_tool_cgroup_write(event))
         .chain(check_apparmor_profile_removed(event))
         .collect()
