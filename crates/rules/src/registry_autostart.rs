@@ -11,6 +11,11 @@
 //!   `SilentProcessExit` entry, started when that program exits (T1546.012). A `Debugger` set
 //!   on an accessibility program reachable from the logon screen (`sethc.exe`, `utilman.exe`)
 //!   is the sticky-keys backdoor, a SYSTEM shell before any logon: T1546.008, High.
+//! - The other values Windows reads a program or DLL from, each with its own technique (see
+//!   [`AUTOSTART_LOCATIONS`]): Session Manager `BootExecute`, `AppInit_DLLs`, `AppCertDlls`, the
+//!   LSA authentication, security and notification packages (DLLs LSASS loads: High), netsh
+//!   helpers, the user's screensaver, an Active Setup `StubPath`, a print port monitor's
+//!   `Driver` and a `W32Time` provider's `DllName`.
 //!
 //! The key is read from its last components, whatever its hive and form: `HKLM\...`,
 //! `HKU\<sid>\...`, the 32-bit view under `Wow6432Node`, and an unresolved key's relative name
@@ -20,8 +25,9 @@
 //!
 //! No writer is left out, by image or by path. Measured on the Windows 11 lab (build 26200):
 //! 200 scenario runs, the benign corpus included, held 25 089 registry writes and not one under
-//! a `Run` or `RunOnce` key but those of `registry-run-key` (2026-12-07); the Winlogon and IFEO
-//! measurement is in `docs/detection/registry-autostart.md` (umbrella). Installers and updaters
+//! a `Run` or `RunOnce` key but those of `registry-run-key` (2026-12-07); 297 runs (33 881
+//! writes, 2026-12-09) held none at any other location. The measurements are in
+//! `docs/detection/registry-autostart.md` (umbrella). Installers and updaters
 //! that register themselves (`OneDrive`, Teams) do write here on real hosts; their writes are
 //! the same act as an attacker's, so they are reported and left to the analyst, not hidden
 //! behind an install path a payload could also be copied to.
@@ -35,6 +41,16 @@ const RUN_KEY_TECHNIQUE: &str = "T1547.001";
 const WINLOGON_HELPER_TECHNIQUE: &str = "T1547.004";
 const IFEO_INJECTION_TECHNIQUE: &str = "T1546.012";
 const ACCESSIBILITY_FEATURES_TECHNIQUE: &str = "T1546.008";
+const APPINIT_DLLS_TECHNIQUE: &str = "T1546.010";
+const APPCERT_DLLS_TECHNIQUE: &str = "T1546.009";
+const AUTHENTICATION_PACKAGE_TECHNIQUE: &str = "T1547.002";
+const SECURITY_SUPPORT_PROVIDER_TECHNIQUE: &str = "T1547.005";
+const PASSWORD_FILTER_TECHNIQUE: &str = "T1556.002";
+const NETSH_HELPER_TECHNIQUE: &str = "T1546.007";
+const SCREENSAVER_TECHNIQUE: &str = "T1546.002";
+const ACTIVE_SETUP_TECHNIQUE: &str = "T1547.014";
+const PORT_MONITOR_TECHNIQUE: &str = "T1547.010";
+const TIME_PROVIDER_TECHNIQUE: &str = "T1547.003";
 
 /// One alert per (writer pid, process generation, key and value) per window: a writer that
 /// sets the same value again and again (an updater's loop) is one finding.
@@ -152,6 +168,99 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
         technique: IFEO_INJECTION_TECHNIQUE,
         severity: Severity::Medium,
         kind: "silent process exit monitor",
+    },
+    // The native programs smss.exe runs before Windows starts (`autocheck autochk *`).
+    AutostartLocation {
+        key_ending: &["control", "session manager"],
+        value_names: &["bootexecute"],
+        technique: RUN_KEY_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "boot-time native program",
+    },
+    // DLLs every process loading user32.dll loads (Secure Boot hosts ignore them).
+    AutostartLocation {
+        key_ending: &["windows nt", "currentversion", "windows"],
+        value_names: &["appinit_dlls", "loadappinit_dlls"],
+        technique: APPINIT_DLLS_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "AppInit DLL",
+    },
+    // DLLs every process calling CreateProcess loads.
+    AutostartLocation {
+        key_ending: &["session manager", "appcertdlls"],
+        value_names: &[],
+        technique: APPCERT_DLLS_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "AppCert DLL",
+    },
+    // The LSA packages are DLLs LSASS loads at boot, as SYSTEM, with every logon's
+    // credentials in reach (a password filter sees every new password in clear): High.
+    AutostartLocation {
+        key_ending: &["control", "lsa"],
+        value_names: &["authentication packages"],
+        technique: AUTHENTICATION_PACKAGE_TECHNIQUE,
+        severity: Severity::High,
+        kind: "LSA authentication package",
+    },
+    AutostartLocation {
+        key_ending: &["control", "lsa"],
+        value_names: &["security packages"],
+        technique: SECURITY_SUPPORT_PROVIDER_TECHNIQUE,
+        severity: Severity::High,
+        kind: "LSA security package",
+    },
+    AutostartLocation {
+        key_ending: &["control", "lsa", "osconfig"],
+        value_names: &["security packages"],
+        technique: SECURITY_SUPPORT_PROVIDER_TECHNIQUE,
+        severity: Severity::High,
+        kind: "LSA security package",
+    },
+    AutostartLocation {
+        key_ending: &["control", "lsa"],
+        value_names: &["notification packages"],
+        technique: PASSWORD_FILTER_TECHNIQUE,
+        severity: Severity::High,
+        kind: "LSA password filter",
+    },
+    // A DLL netsh.exe loads every time it runs.
+    AutostartLocation {
+        key_ending: &["microsoft", "netsh"],
+        value_names: &[],
+        technique: NETSH_HELPER_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "netsh helper DLL",
+    },
+    AutostartLocation {
+        key_ending: &["control panel", "desktop"],
+        value_names: &["scrnsave.exe"],
+        technique: SCREENSAVER_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "screensaver",
+    },
+    // A component's `StubPath` runs at the next logon of every user who has not run it yet.
+    AutostartLocation {
+        key_ending: &["active setup", "installed components", ANY],
+        value_names: &["stubpath"],
+        technique: ACTIVE_SETUP_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "Active Setup stub",
+    },
+    // A port monitor's DLL is loaded by the spooler, as SYSTEM, at every boot.
+    AutostartLocation {
+        key_ending: &["control", "print", "monitors", ANY],
+        value_names: &["driver"],
+        technique: PORT_MONITOR_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "print port monitor",
+    },
+    // A time provider's DLL is loaded by the W32Time service, as LocalService, at its start.
+    AutostartLocation {
+        key_ending: &["w32time", "timeproviders", ANY],
+        value_names: &["dllname"],
+        technique: TIME_PROVIDER_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "time provider",
     },
 ];
 
