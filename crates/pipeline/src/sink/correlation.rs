@@ -169,14 +169,18 @@ impl DetectionSink {
 
     /// Cross-event correlation (co-occurrence rules + Bayesian belief), with the ML
     /// scorer's evidence folded into the belief when a scorer is loaded. Scoring runs
-    /// inside the correlator lock: inference takes microseconds, on the capture thread.
+    /// inside the correlator lock, on the capture thread, and one run of the shipped model costs
+    /// about 0.7 ms: [`super::ml_throttle`] limits a process to one run per 250 ms of event time
+    /// (an exec, a connect or a network flow always runs).
     pub(super) fn correlate(&self, event: &Event) {
         let mut engine = self.correlator.lock_recovering();
         let alerts = engine.on_event(event.clone());
 
         let pid = event.meta().pid;
         let generation = event.meta().process_generation;
-        if let Some(ref mut scorer) = *self.ml_scorer.lock_recovering() {
+        if let Some(ref mut scorer) = *self.ml_scorer.lock_recovering()
+            && self.ml_throttle.lock_recovering().should_score(event)
+        {
             let ml_llr = ml_evidence(scorer, &engine, pid, generation);
             // Either `MlUpdateError` means the score has no belief to land on, not a failure:
             // `UnknownPid` when the pid has no event on the bus (`on_event` skips event types
