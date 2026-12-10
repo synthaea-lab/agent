@@ -147,7 +147,18 @@ failure it logs `ML correlation scorer unavailable — agent works without ML` a
 ### Per event
 
 [`DetectionSink::correlate`](../../crates/pipeline/src/sink/correlation.rs) runs on the capture thread, inside the
-correlator lock (inference takes microseconds):
+correlator lock. One run of the shipped model (about 2,700 ONNX nodes) costs 0.5 to 0.9 ms, so the sink does
+not score every event: [`ml_throttle`](../../crates/pipeline/src/sink/ml_throttle.rs) scores a process again
+only after 250 ms of **event** time (never the wall clock, so a replay decides as the recorded run did):
+
+- The key is `(pid, process generation)`, so a reused pid starts with a fresh slot.
+- An `Exec`, a `Connect` or a `NetworkFlow` always scores, and so do the first 8 events of a key.
+- An event stamped before the slot scores, whatever the interval.
+- The table holds at most 4,096 keys; an evicted process is scored again at once.
+
+This cannot hide a rule alert (the rules never read the ML term) and cannot clear suspicion: the belief keeps the
+strongest score seen and a skipped score adds nothing, so scoring less often can only miss a peak, within the
++0.5 cap of the term.
 
 | `score()` result | Effect |
 | --- | --- |
