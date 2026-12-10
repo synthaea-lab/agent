@@ -17,7 +17,9 @@ the rest of the repository is Apache-2.0.
 | `raw_sched_process_fork` | raw tracepoint | `sched_process_fork` | Writes the child's `PROC_LINEAGE` entry |
 | `raw_sched_process_exit` | raw tracepoint | `sched_process_exit` | Removes the entry |
 | `raw_sched_process_exec` | raw tracepoint | `sched_process_exec` | Emits the exec record: argv windows and the allowlisted environment entries |
-| `raw_sys_enter` | raw tracepoint | `sys_enter` | Routes 45 syscalls to their handlers |
+| `raw_sys_enter_tc` | raw tracepoint | `sys_enter` | Routes 45 syscalls to their handlers; the file handlers tail-call their filter program. Attached by default ([two routers](#two-routers-tail-calls-by-default)) |
+| `raw_sys_enter` | raw tracepoint | `sys_enter` | The same router with the file filters inline. Attached only when `raw_sys_enter_tc` or a filter program cannot be used |
+| `raw_file_{open,delete,rename,chmod,chown,setxattr,removexattr}_filter` | raw tracepoint | none (loaded, never attached) | Path filter and ring output of one file event kind, reached through `FILE_FILTER_PROGS` |
 | `raw_sys_exit` | raw tracepoint | `sys_exit` | Completes the five syscalls that need a return value |
 | `raw_dns_udp_enter` | raw tracepoint | `sys_enter` | UDP/53 query capture, attached only on request |
 | `raw_signal_generate` | raw tracepoint | `signal_generate` | Signals to listed security tools |
@@ -45,7 +47,7 @@ Two consequences shape the code:
 1. Raw tracepoints hand over raw arguments (`task_struct *`, `pt_regs *`), not the formatted
    tracepoint record. The structure offsets needed to read them come from the running kernel's
    BTF ([BTF-patched offsets](#btf-patched-offsets)).
-2. One raw `sys_enter` program serves every syscall, instead of one tracepoint per syscall.
+2. One raw `sys_enter` router serves every syscall, instead of one tracepoint per syscall.
 
 ## The syscall router
 
@@ -86,6 +88,43 @@ The three ids the DNS capture reacts to are named constants in the wire crate
 so renumbering them is a compile error. The others are checked by the unit test
 `dispatch_actions_are_unique_and_in_range`.
 
+### Two routers: tail calls by default
+
+The router exists twice, built from one body (`sys_enter_dispatch::<TC>` in
+[`raw.rs`](../../../crates/sensors/linux/ebpf/src/raw.rs)):
+
+- `raw_sys_enter_tc` (`TC = true`). Each file handler (open, delete, rename, chmod, chown,
+  setxattr, removexattr) builds its event in its scratch map, then tail-calls its slot of
+  `FILE_FILTER_PROGS`, a program array of `sensor_linux_wire::file_filter::COUNT` (7) slots. The
+  `raw_file_*_filter` program in that slot runs the path filter on the event and outputs it. The
+  path scan is then verified once per event kind, in its own program, instead of once per verifier
+  state that reaches each handler inside the router (#351).
+- `raw_sys_enter` (`TC = false`), the router as it was before #351: the same handlers run the path
+  filter inline.
+
+At start, [`populate_file_filters`](../../../crates/sensors/linux/userspace/src/ebpf.rs) loads the
+seven filter programs and puts each in its slot. [`attach_sys_enter`](../../../crates/sensors/linux/userspace/src/ebpf.rs)
+then attaches `raw_sys_enter_tc` when every slot was filled and the kernel loads it, and logs
+`sys_enter router filters file events through tail calls`. Otherwise it attaches `raw_sys_enter`.
+A kernel whose JIT cannot mix tail calls with BPF-to-BPF calls (i686, arm64 before 6.0, no JIT)
+refuses `raw_sys_enter_tc`; the agent logs `tail-call sys_enter router refused: keeping the inline
+filters` and runs on the inline router. A filter program that fails to load also selects the
+inline router.
+
+What must stay true:
+
+- The loaded `Ebpf` object must outlive the sensor: the kernel empties a program array when its
+  last userspace handle closes. A tail call to an empty slot falls through, and the handler then
+  outputs the event unfiltered. This is why the tail-call router is attached only when every slot
+  was filled.
+- A check added to a filter program runs only on the tail-call route. The relative sysfs read
+  filter ([in-kernel filters](#in-kernel-filters)) is one: `raw_sys_enter` is too close to the
+  verifier ceiling to take it, so hosts on the inline router still emit those opens.
+- Both routers must pass `verify_probes` on every CI kernel. It loads each program on its own: it
+  does not fill `FILE_FILTER_PROGS` or attach anything, so it does not check that a tail call
+  reaches its program. The `.deb` job checks that the installed agent logs the tail-call router
+  line on the runner's kernel.
+
 ### Exit pairing
 
 Five events need the syscall's return value: `accept`/`accept4` (the peer address is written by
@@ -118,6 +157,7 @@ and writes the offsets into `#[no_mangle]` globals before load with `EbpfLoader:
 | `EXEC_ENV_ENABLED`, `ENV_TASK_MM_OFFSET`, `MM_ENV_START_OFFSET`, `MM_ENV_END_OFFSET` | `task_struct.mm`, `mm_struct.env_start/env_end` | no | Exec probe scans no environment; userspace falls back to `/proc/<pid>/environ` |
 | `INODE_SETATTR_ENABLED`, `IATTR_*_OFFSET`, `DENTRY_PARENT_OFFSET`, `DENTRY_NAME_PTR_OFFSET` | `iattr`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | `inode_setattr` emits nothing |
 | `OPEN_CWD_ENABLED`, `OPEN_CWD_*_OFFSET` (seven) | `task_struct.fs`, `fs_struct.{pwd,root}`, `path.{mnt,dentry}`, `dentry.d_parent`, `dentry.d_name` + `qstr.name` | no | The probe stores no working directory; a relative open is resolved from `/proc` as in wire v30 |
+| `SYSFS_OPEN_ENABLED`, `SYSFS_OPEN_*_OFFSET` (seven) | `task_struct.files`, `files_struct.fdt`, `fdtable.{max_fds,fd}`, `file.f_inode`, `inode.i_sb`, `super_block.s_magic` | no | Relative sysfs reads are not filtered (`sysfs open offsets unavailable` in the log) |
 
 The optional groups each have an `*_ENABLED` flag that stays 0 unless every member resolved, so a
 kernel whose layout was not understood emits nothing rather than reading at a wrong offset. The
@@ -157,7 +197,7 @@ Every event starts with an `EventMeta` ([wire format](wire-format.md#eventmeta))
 | Ring buffer | Size | Notes |
 | --- | --- | --- |
 | `EXEC_EVENTS` | 512 KiB | Variable-length records (fixed part + argv bytes + up to five 256-byte `NAME=value` environment entries) |
-| `FILE_OPEN_EVENTS` | 1 MiB | systemd's device enumeration opens files under `/sys` in bursts of a few thousand, with relative paths the read filter cannot drop (#334); 256 KiB lost 64% of 2,000- and 3,000-open bursts |
+| `FILE_OPEN_EVENTS` | 1 MiB | systemd's device enumeration opens files under `/sys` in bursts of a few thousand, with relative paths the prefix filter cannot drop (#334); 256 KiB lost 64% of 2,000- and 3,000-open bursts. The tail-call route now drops most of them ([in-kernel filters](#in-kernel-filters)); the inline router does not, so the size stays |
 | `FILE_SET_TIME_EVENTS` | 1 MiB | `tar x` / `cp -a` emit one ~400-byte event per file; 256 KiB lost most of a 3000-file unpack |
 | `SIGNAL_EVENTS` | 64 KiB | Filtered to tamper-relevant targets |
 | every other ring (`CONNECT_EVENTS`, ..., `NAMESPACE_EVENTS`, `TLS_CAPTURE_EVENTS`, `READLINE_EVENTS`, `DNS_QUERY_EVENTS`, `DNS_UDP_EVENTS`) | 256 KiB | One ring per event type |
@@ -188,7 +228,8 @@ Filtering happens before the ring buffer wherever volume would otherwise be unbo
 
 | Filter | Where | Effect |
 | --- | --- | --- |
-| Path prefix and write intent | [`is_filtered_path`](../../../crates/sensors/linux/wire/src/path_filter.rs), all 14 file programs | Drops `/dev/` always, except `/dev/shm/` and a keyboard's evdev node `/dev/input/event<N>` (keylogging, T1056.001); drops `/sys/` except three tamper routes (a write-intent open of a cgroup limit file or of the `AppArmor` `.remove` file, any mutation under `/sys/fs/bpf/`, #356); drops `/proc/`, `/tmp/`, `/var/tmp/`, `/dev/shm/` only for read-only opens; never drops `/proc/<pid>/root/...` or a read of a `mem` file under `/proc/` (another process's memory, read by a credential scraper, T1003.007), nor a path that can leave its prefix (a `.` or `..` segment, a repeated `/`, or a path below `/dev/fd/<n>` or `/dev/std*`, or one that fills the probe buffer, #350); never drops a write or mutation of `/dev/fd/<n>` or `/dev/std*` |
+| Path prefix and write intent | [`is_filtered_path`](../../../crates/sensors/linux/wire/src/path_filter.rs), every file handler: in its `raw_file_*_filter` program on the tail-call route, inline in `raw_sys_enter` otherwise | Drops `/dev/` always, except `/dev/shm/` and a keyboard's evdev node `/dev/input/event<N>` (keylogging, T1056.001); drops `/sys/` except three tamper routes (a write-intent open of a cgroup limit file or of the `AppArmor` `.remove` file, any mutation under `/sys/fs/bpf/`, #356); drops `/proc/`, `/tmp/`, `/var/tmp/`, `/dev/shm/` only for read-only opens; never drops `/proc/<pid>/root/...` or a read of a `mem` file under `/proc/` (another process's memory, read by a credential scraper, T1003.007), nor a path that can leave its prefix (a `.` or `..` segment, a repeated `/`, or a path below `/dev/fd/<n>` or `/dev/std*`, or one that fills the probe buffer, #350); never drops a write or mutation of `/dev/fd/<n>` or `/dev/std*` |
+| Relative sysfs read | [`is_sysfs_relative_read`](../../../crates/sensors/linux/ebpf/src/file/open.rs), `raw_file_open_filter` only | Drops a read-only `openat(dfd, name)` whose `dfd` is on sysfs (`s_magic` is `SYSFS_MAGIC`) and whose name is one component of at most 64 bytes, not `..` ([`is_single_name_read`](../../../crates/sensors/linux/wire/src/path_filter.rs)). systemd's sd-device reads device attributes this way (#334). Any failed kernel read keeps the event. Not on the inline router |
 | Agent's own pid | [`is_agent_own_pid`](../../../crates/sensors/linux/ebpf/src/mount_signal/signal.rs) in `open`, `write` and the DNS capture | The agent's spool writes would otherwise double write-ring pressure during bursts; userspace drops the rest |
 | Address family | `connect`, `bind`, `sendto`, `recvfrom`, `accept` | Only `AF_INET`/`AF_INET6`; a null address (`send`, `recv`) is skipped |
 | `bpf(2)` command | `sys_enter_bpf` | Only `BPF_MAP_CREATE`, `BPF_PROG_LOAD`, `BPF_PROG_ATTACH` |
@@ -232,8 +273,9 @@ These rules are not style; each one was a verifier rejection on a supported kern
 
 - **No panics.** The `no_std` panic handler is an infinite loop, which the verifier rejects
   ("last insn is not an exit or jmp"). Slices are indexed with `.get()`, never `[i]`.
-- **No new loops in code inlined into the file programs.** `is_filtered_path` is inlined into 14
-  programs; two small slash-skipping loops pushed every one past the 1M-instruction limit on 5.15.
+- **No new loops in code inlined into the file programs.** `is_filtered_path` is inlined into every
+  file handler of `raw_sys_enter` and into the seven filter programs; two small slash-skipping
+  loops once pushed every file program past the 1M-instruction limit on 5.15.
   Prefer a fail-open early return. Bounded loops with a constant bound are fine where needed
   (`MAX_DNS_ANSWERS`, `SET_TIME_COMPONENTS`, `TASK_COMM_LEN` copies). The one loop in the filter,
   `may_leave_its_prefix` (#350), runs only on paths the prefixes would drop, and its body has no
@@ -262,6 +304,17 @@ These rules are not style; each one was a verifier rejection on a supported kern
   | any of the above run before the prefix rules | `E2BIG` | `E2BIG` | | |
 
   The `u64` load is refused where the path buffer is not 8-aligned on older verifiers.
+
+  The table above measures the inline router. Both routers and the filter programs, from the
+  `linux-ebpf-verify` jobs of #523 (5.15 reports no count; every program loads there):
+
+  | program | 7.2 | 6.1 (2026 build) | 6.1 (2023 build) |
+  | --- | --- | --- | --- |
+  | `raw_sys_enter` | 446,520 | 586,708 | 590,257 |
+  | `raw_sys_enter_tc` | 83,098 | 83,491 | 87,031 |
+  | `raw_file_open_filter` | 123,159 | 86,707 | 86,736 |
+  | `raw_file_rename_filter` | 63,186 | 181,001 | 181,001 |
+  | each of the other five filters | 31,620 | 90,534 | 90,534 |
 - **Clamp before a variable-length helper call.** User buffers (argv, TLS, DNS payloads) are read
   with one `bpf_probe_read_user_buf` into a slice whose length was clamped against the buffer size
   first, so the verifier sees an upper bound. A byte loop is never used.
