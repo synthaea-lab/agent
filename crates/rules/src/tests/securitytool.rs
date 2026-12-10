@@ -769,3 +769,80 @@ fn an_open_carrying_the_old_unit_stopped_bit_raises_no_unit_stop_finding() {
         }
     }
 }
+
+/// A `prlimit64` from pid 7002 (`comm`) on auditd, pid 612, as the Linux sensor reports it.
+fn rlimit_event(comm: &str, resource: u32, soft: u64, hard: u64) -> schema::RlimitEvent {
+    schema::RlimitEvent {
+        meta: EventMeta {
+            pid: 7002,
+            comm: comm.into(),
+            ..meta()
+        },
+        target_pid: 612,
+        resource,
+        soft,
+        hard,
+        target_image_path: Some("/usr/sbin/auditd".into()),
+        target_unit: Some("auditd".into()),
+    }
+}
+
+#[test]
+fn prlimit64_on_a_security_tool_is_medium_and_names_the_unit() {
+    for (resource, name) in [
+        (schema::RLIMIT_CPU, "RLIMIT_CPU"),
+        (schema::RLIMIT_AS, "RLIMIT_AS"),
+    ] {
+        let alerts = crate::evaluate_rlimit(&rlimit_event("python3", resource, 1, 1));
+        assert_eq!(alerts.len(), 1, "{name}: {alerts:?}");
+        assert_eq!(alerts[0].technique, "T1562.001");
+        assert_eq!(alerts[0].severity, Severity::Medium);
+        assert!(
+            alerts[0].message.contains(&format!(
+                "pid=7002 comm=python3: prlimit64 sets {name} 1:1 on the security tool auditd (pid=612)"
+            )),
+            "{}",
+            alerts[0].message
+        );
+    }
+}
+
+#[test]
+fn prlimit64_without_a_unit_names_the_image() {
+    let mut event = rlimit_event("python3", schema::RLIMIT_CPU, 1, 1);
+    event.target_unit = None;
+    let alerts = crate::evaluate_rlimit(&event);
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].message.contains("security tool /usr/sbin/auditd"));
+}
+
+#[test]
+fn prlimit64_from_the_prlimit_binary_is_left_to_the_exec_rule() {
+    assert!(crate::evaluate_rlimit(&rlimit_event("prlimit", schema::RLIMIT_CPU, 1, 1)).is_empty());
+}
+
+#[test]
+fn prlimit64_lifting_a_limit_or_on_another_resource_does_not_alert() {
+    assert!(
+        crate::evaluate_rlimit(&rlimit_event(
+            "python3",
+            schema::RLIMIT_AS,
+            u64::MAX,
+            u64::MAX
+        ))
+        .is_empty()
+    );
+    // RLIMIT_NOFILE: the sensor does not report it, the rule does not read it either.
+    assert!(crate::evaluate_rlimit(&rlimit_event("python3", 7, 1, 1)).is_empty());
+}
+
+#[test]
+fn an_unlimited_hard_value_is_printed_as_prlimit_does() {
+    let alerts = crate::evaluate_rlimit(&rlimit_event("python3", schema::RLIMIT_CPU, 1, u64::MAX));
+    assert_eq!(alerts.len(), 1);
+    assert!(
+        alerts[0].message.contains("RLIMIT_CPU 1:unlimited"),
+        "{}",
+        alerts[0].message
+    );
+}

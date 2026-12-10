@@ -14,9 +14,9 @@ use aya_log_ebpf::{info, warn};
 #[cfg(bpf_target_arch = "aarch64")]
 use sensor_linux_wire::syscall_nr_from_i32;
 use sensor_linux_wire::{
-    DISPATCH_CONNECT, DISPATCH_OPENAT2, DISPATCH_SENDTO, DISPATCH_WRITE, LineageEntry,
-    SIGNAL_SENDER_UNRELIABLE, TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, exited_process,
-    forked_process, matching_pending_syscall_exit,
+    DISPATCH_CONNECT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64, DISPATCH_SENDTO, DISPATCH_WRITE,
+    LineageEntry, SIGNAL_SENDER_UNRELIABLE, TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit,
+    exited_process, forked_process, matching_pending_syscall_exit,
 };
 
 use crate::{
@@ -50,6 +50,7 @@ use crate::{
     },
     mount_signal::{
         mount::{sys_enter_mount, sys_enter_umount},
+        rlimit::sys_enter_prlimit64,
         signal::{emit_tool_signal_event, sys_enter_kill, sys_enter_tgkill, watched_tool_sigcgt},
     },
     net::{
@@ -599,6 +600,48 @@ pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
         DISPATCH_WRITE => dns_udp_write(trace_ctx),
         _ => dns_udp_sendto(trace_ctx),
     }
+}
+
+/// `prlimit64(2)` on a security tool (#529), a program of its own next to `raw_sys_enter`: the
+/// routers cannot take the handler. `raw_sys_enter_tc` is at the kernel's limit of maps per program
+/// (64), so the handler's ring alone makes it refused with `E2BIG`, and in `raw_sys_enter` it cost
+/// about 110k processed instructions on 6.6, the headroom that router has under the
+/// `verify_probes` ceiling on 6.1. Like [`raw_dns_udp_enter`], it looks at the same dispatch table
+/// and returns at once for any other syscall: one array lookup per syscall. The programs run one
+/// after the other on a CPU, so they may share the per-CPU record.
+#[raw_tracepoint(tracepoint = "sys_enter")]
+pub fn raw_prlimit_enter(ctx: RawTracePointContext) -> u32 {
+    let syscall_id = ctx.arg::<i64>(1);
+    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+        return 0;
+    }
+    match SYSCALL_DISPATCH.get(syscall_id as u32) {
+        Some(&DISPATCH_PRLIMIT64) => {}
+        _ => return 0,
+    }
+
+    let regs = ctx.arg::<*const u8>(0);
+    let Some(args) = read_syscall_args(regs) else {
+        return 0;
+    };
+    let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
+        return 0;
+    };
+    // SAFETY: as in `raw_sys_enter`: a per-CPU value on a non-preemptible path, written whole
+    // before the handler reads it through `TracePointContext`.
+    unsafe {
+        core::ptr::write_bytes(
+            record.cast::<u8>(),
+            0,
+            core::mem::size_of::<SysEnterRecord>(),
+        );
+    }
+    unsafe {
+        (*record).id = to_clong(syscall_id);
+        (*record).args = to_ulong_args(args);
+    }
+
+    sys_enter_prlimit64(TracePointContext::new(record.cast()))
 }
 
 #[raw_tracepoint(tracepoint = "sys_exit")]

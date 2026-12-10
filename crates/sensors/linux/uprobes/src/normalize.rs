@@ -79,7 +79,7 @@ use crate::redact;
 ///
 /// v31 changed `FileOpenEvent` (its `reserved` word became `cwd`, the working directory of a relative
 /// open) — not imported here either (`sensor-linux`'s `normalize`).
-const _: () = assert!(wire::WIRE_VERSION == 32);
+const _: () = assert!(wire::WIRE_VERSION == 33);
 
 /// `container` is resolved by the caller (`sensor_linux_container::container_context`,
 /// issue #312) from `EventMeta::cgroup_id` against cgroupfs, with image/name filled

@@ -8,7 +8,9 @@
 use aya::maps::Array;
 #[cfg(ebpf_embedded)]
 use schema::sensor::SensorError;
-use sensor_linux_wire::{DISPATCH_CONNECT, DISPATCH_OPENAT2, DISPATCH_SENDTO, DISPATCH_WRITE};
+use sensor_linux_wire::{
+    DISPATCH_CONNECT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64, DISPATCH_SENDTO, DISPATCH_WRITE,
+};
 
 #[cfg(ebpf_embedded)]
 use crate::ebpf::err;
@@ -63,6 +65,7 @@ const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
     (libc::SYS_unshare, 43),
     (libc::SYS_recvfrom, 44),
     (libc::SYS_socket, 45),
+    (libc::SYS_prlimit64, DISPATCH_PRLIMIT64),
 ];
 
 /// Linux's asm-generic syscall numbers used by native AArch64. Legacy syscalls
@@ -70,46 +73,47 @@ const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
 /// their `*at` equivalents remain routed to the existing handlers.
 #[cfg(target_arch = "aarch64")]
 const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
-    (56, 1),                 // openat
-    (437, DISPATCH_OPENAT2), // openat2
-    (203, DISPATCH_CONNECT), // connect
-    (64, DISPATCH_WRITE),    // write
-    (35, 6),                 // unlinkat
-    (38, 8),                 // renameat
-    (276, 9),                // renameat2
-    (200, 10),               // bind
-    (53, 12),                // fchmodat
-    (54, 15),                // fchownat
-    (206, DISPATCH_SENDTO),  // sendto
-    (201, 17),               // listen
-    (202, 18),               // accept
-    (242, 19),               // accept4
-    (5, 20),                 // setxattr
-    (14, 21),                // removexattr
-    (40, 22),                // mount
-    (39, 23),                // umount2
-    (129, 24),               // kill
-    (131, 25),               // tgkill
-    (105, 26),               // init_module
-    (273, 27),               // finit_module
-    (106, 28),               // delete_module
-    (280, 29),               // bpf
-    (167, 30),               // prctl
-    (117, 31),               // ptrace
-    (270, 32),               // process_vm_readv
-    (271, 33),               // process_vm_writev
-    (279, 34),               // memfd_create
-    (146, 35),               // setuid
-    (144, 36),               // setgid
-    (147, 37),               // setresuid
-    (149, 38),               // setresgid
-    (151, 39),               // setfsuid
-    (152, 40),               // setfsgid
-    (91, 41),                // capset
-    (268, 42),               // setns
-    (97, 43),                // unshare
-    (207, 44),               // recvfrom
-    (198, 45),               // socket
+    (56, 1),                   // openat
+    (437, DISPATCH_OPENAT2),   // openat2
+    (203, DISPATCH_CONNECT),   // connect
+    (64, DISPATCH_WRITE),      // write
+    (35, 6),                   // unlinkat
+    (38, 8),                   // renameat
+    (276, 9),                  // renameat2
+    (200, 10),                 // bind
+    (53, 12),                  // fchmodat
+    (54, 15),                  // fchownat
+    (206, DISPATCH_SENDTO),    // sendto
+    (201, 17),                 // listen
+    (202, 18),                 // accept
+    (242, 19),                 // accept4
+    (5, 20),                   // setxattr
+    (14, 21),                  // removexattr
+    (40, 22),                  // mount
+    (39, 23),                  // umount2
+    (129, 24),                 // kill
+    (131, 25),                 // tgkill
+    (105, 26),                 // init_module
+    (273, 27),                 // finit_module
+    (106, 28),                 // delete_module
+    (280, 29),                 // bpf
+    (167, 30),                 // prctl
+    (117, 31),                 // ptrace
+    (270, 32),                 // process_vm_readv
+    (271, 33),                 // process_vm_writev
+    (279, 34),                 // memfd_create
+    (146, 35),                 // setuid
+    (144, 36),                 // setgid
+    (147, 37),                 // setresuid
+    (149, 38),                 // setresgid
+    (151, 39),                 // setfsuid
+    (152, 40),                 // setfsgid
+    (91, 41),                  // capset
+    (268, 42),                 // setns
+    (97, 43),                  // unshare
+    (207, 44),                 // recvfrom
+    (198, 45),                 // socket
+    (261, DISPATCH_PRLIMIT64), // prlimit64
 ];
 
 #[cfg(ebpf_embedded)]
@@ -148,14 +152,14 @@ fn syscall_id_to_i64(syscall_id: libc::c_long) -> i64 {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{DISPATCH_ENTRIES, DISPATCH_OPENAT2};
+    use super::{DISPATCH_ENTRIES, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64};
 
     #[test]
     fn dispatch_actions_are_unique_and_in_range() {
         let mut actions = HashSet::new();
         for &(syscall_id, action) in DISPATCH_ENTRIES {
             assert!((0..1024).contains(&syscall_id));
-            assert!((1..=DISPATCH_OPENAT2).contains(&action));
+            assert!((1..=DISPATCH_PRLIMIT64).contains(&action));
             assert!(
                 actions.insert(action),
                 "duplicate dispatcher action {action}"
@@ -163,5 +167,6 @@ mod tests {
         }
         assert!(actions.contains(&1));
         assert!(actions.contains(&DISPATCH_OPENAT2));
+        assert!(actions.contains(&DISPATCH_PRLIMIT64));
     }
 }

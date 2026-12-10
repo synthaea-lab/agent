@@ -117,6 +117,7 @@ wire_records!(
     IdentityChangeEvent,
     CapSetEvent,
     NamespaceEvent,
+    RlimitEvent,
 );
 
 /// The `T` at the start of `record`, or `None` when the record is shorter than `T`.

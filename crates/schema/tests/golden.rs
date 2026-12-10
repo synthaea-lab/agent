@@ -21,10 +21,10 @@ use schema::{
     NtlmAuthEvent, NtlmDirection, POLICY_MECHANISM_SELINUX, PackageChangeEvent, PackageChangeKind,
     PolicyDenialEvent, PrctlEvent, ProcessAccessEvent, ProcessVmReadEvent, ProcessVmWriteEvent,
     PtraceEvent, RawVolumeOpenEvent, ReadlineInputEvent, RegistryKey, RegistrySetEvent,
-    RemoteThreadEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType, SignalEvent,
-    SmbConnectEvent, SocketAcceptEvent, SocketBindEvent, SocketCreateEvent, SocketListenEvent,
-    TccDecisionEvent, TlsCaptureEvent, TlsDirection, TlsLibraryType, UdpRecvEvent, UdpSendEvent,
-    UnitStopEvent, User, WmiActivityEvent, XpcConnectEvent,
+    RemoteThreadEvent, RlimitEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType,
+    SignalEvent, SmbConnectEvent, SocketAcceptEvent, SocketBindEvent, SocketCreateEvent,
+    SocketListenEvent, TccDecisionEvent, TlsCaptureEvent, TlsDirection, TlsLibraryType,
+    UdpRecvEvent, UdpSendEvent, UnitStopEvent, User, WmiActivityEvent, XpcConnectEvent,
     detection::{Detection, DetectionSource, IocKind, ScoreAttribution, Severity},
 };
 
@@ -2736,6 +2736,33 @@ fn prctl_securebits_golden() {
             arg: 0b11, // SECBIT_NOROOT | SECBIT_NOROOT_LOCKED
         }),
         "prctl",
+    );
+}
+
+#[test]
+fn rlimit_golden() {
+    // v74 (#529): a CPU limit of 1 second set on auditd with a direct `prlimit64` call, the
+    // path the exec of the `prlimit` command does not show.
+    assert_golden(
+        &Event::Rlimit(RlimitEvent {
+            meta: EventMeta {
+                pid: 7002,
+                ppid: 1,
+                user: User::Unix { uid: 0, gid: 0 },
+                timestamp_ns: 1_756_900_000_123_456_789,
+                comm: "python3".into(),
+                container: None,
+                process_generation: None,
+                parent_process_generation: None,
+            },
+            target_pid: 612,
+            resource: schema::RLIMIT_CPU,
+            soft: 1,
+            hard: 1,
+            target_image_path: Some("/usr/sbin/auditd".into()),
+            target_unit: Some("auditd".into()),
+        }),
+        "rlimit",
     );
 }
 

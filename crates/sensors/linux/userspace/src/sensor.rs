@@ -125,6 +125,36 @@ fn signal_parties(
     }
 }
 
+/// Whether `pid` runs in another pid namespace than the agent: its `prlimit64(2)` `pid` argument
+/// then names a process of that namespace, and a match on a host tool's tgid in the probe is a
+/// coincidence (#529). `false` when either link cannot be read (the caller already exited): the
+/// event is kept, since a missed attack on a tool costs more than a rare wrong match.
+fn in_other_pid_namespace(pid: u32) -> bool {
+    let Ok(own) = std::fs::read_link("/proc/self/ns/pid") else {
+        return false;
+    };
+    std::fs::read_link(format!("/proc/{pid}/ns/pid")).is_ok_and(|theirs| theirs != own)
+}
+
+/// The target of a `prlimit64(2)` event: a security tool's unit and exe from the scan, as for a
+/// signal (`signal_parties`). Nothing when the scan no longer has the pid.
+fn rlimit_target(event: &wire::RlimitEvent, tool_procs: &ToolProcs) -> normalize::SignalParties {
+    let tool = tool_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&event.target_pid)
+        .cloned();
+    let (target_image_path, target_unit) = match tool {
+        Some(tool) => (tool.exe, Some(tool.unit)),
+        None => (None, None),
+    };
+    normalize::SignalParties {
+        target_image_path,
+        target_unit,
+        sender_is_watchdog: false,
+    }
+}
+
 /// What the signal path knows about the agent's own process: the target it watches, and the
 /// watchdog that may legitimately kill it.
 struct OwnProcess {
@@ -384,7 +414,7 @@ impl LinuxSensor {
         let mut ring_drop_report = tokio::time::interval(RING_DROP_REPORT_INTERVAL);
 
         tracing::info!(
-            "sensor-linux: listening for exec/open/connect/write/delete/rename/bind/chmod/chown/udp_send/udp_recv/dns_udp/listen/accept/socket_create/setxattr/removexattr/mount/signal/kernel_module/bpf/prctl/ptrace/process_vm_readv/process_vm_writev/memfd_create/identity_change/capset/namespace events"
+            "sensor-linux: listening for exec/open/connect/write/delete/rename/bind/chmod/chown/udp_send/udp_recv/dns_udp/listen/accept/socket_create/setxattr/removexattr/mount/signal/kernel_module/bpf/prctl/ptrace/process_vm_readv/process_vm_writev/memfd_create/identity_change/capset/namespace/rlimit events"
         );
 
         let mut containers = ContainerResolver::new();
@@ -497,6 +527,12 @@ impl LinuxSensor {
                 guard = rings.identity_change.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::IdentityChangeEvent| normalize::identity_change(e, offset, containers.resolve(e.meta.cgroup_id)))?,
                 guard = rings.capset.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::CapSetEvent| normalize::cap_set(e, offset, containers.resolve(e.meta.cgroup_id)))?,
                 guard = rings.namespace.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::NamespaceEvent| normalize::namespace(e, offset, containers.resolve(e.meta.cgroup_id)))?,
+                // A caller in another pid namespace named a pid of its own: dropped (#529).
+                guard = rings.rlimit.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::RlimitEvent| {
+                    (!in_other_pid_namespace(e.meta.pid)).then(|| {
+                        normalize::rlimit(e, offset, rlimit_target(e, &tool_procs), containers.resolve(e.meta.cgroup_id))
+                    })
+                })?,
             }
         }
         tracing::info!("sensor-linux: exiting");
@@ -682,5 +718,21 @@ mod watchdog_sender_tests {
             current_parent: watchdog_is_parent,
         };
         assert!(!agent.sent_by_watchdog(&sigkill_from(WATCHDOG_PID, u64::MAX)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_process_is_in_the_agent_pid_namespace() {
+        assert!(!in_other_pid_namespace(std::process::id()));
+    }
+
+    #[test]
+    fn an_exited_caller_is_kept() {
+        // Above `pid_max` (2^22): no such process, so no link to compare.
+        assert!(!in_other_pid_namespace(u32::MAX));
     }
 }

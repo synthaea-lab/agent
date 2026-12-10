@@ -20,7 +20,7 @@ use core::mem::{align_of, offset_of, size_of};
 use crate::*;
 
 /// The [`WIRE_VERSION`] this table was last checked against. Bump both together.
-const PINNED_WIRE_VERSION: u32 = 32;
+const PINNED_WIRE_VERSION: u32 = 33;
 
 const _: () = assert!(
     PINNED_WIRE_VERSION == WIRE_VERSION,
@@ -314,6 +314,16 @@ pin_layout!(NamespaceEvent {
     syscall: 64,
     fd: 68,
     flags: 72,
+});
+
+pin_layout!(RlimitEvent {
+    size: 88,
+    align: 8,
+    meta: 0,
+    target_pid: 64,
+    resource: 68,
+    soft: 72,
+    hard: 80,
 });
 
 pin_layout!(PrctlEvent {

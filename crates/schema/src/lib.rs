@@ -390,7 +390,11 @@ pub mod time;
 /// Bumped 72 → 73 for [`ExecEvent::image_realpath`]: the executed image with its symlinks
 /// resolved by the kernel, so a virtualenv's `python -m pip` is told by where the
 /// interpreter really lives and not by the symlink under `$HOME` the exec reports.
-pub const SCHEMA_VERSION: u32 = 73;
+///
+/// Bumped 73 → 74 for [`Event::Rlimit`] (<https://github.com/synthaea-lab/agent/issues/529>):
+/// `prlimit64(2)` setting `RLIMIT_CPU` or `RLIMIT_AS` on a security tool, seen as a syscall and
+/// not only as the exec of the `prlimit` command. Linux-only.
+pub const SCHEMA_VERSION: u32 = 74;
 
 mod auth;
 mod event;

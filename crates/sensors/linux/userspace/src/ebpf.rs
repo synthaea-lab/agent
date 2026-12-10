@@ -25,7 +25,14 @@ pub const RAW_TRACEPOINTS: &[(&str, &str)] = &[
     (DNS_UDP_PROGRAM, "sys_enter"),
     // Signals to the processes of the listed security units (#1103), through `SIGNAL_WATCH_TOOLS`.
     ("raw_signal_generate", "signal_generate"),
+    // `prlimit64(2)` on the same processes (#529): its own program, see [`PRLIMIT_PROGRAM`].
+    (PRLIMIT_PROGRAM, "sys_enter"),
 ];
+
+/// `prlimit64(2)` setting a CPU or address-space limit on a security tool (#529): a program of
+/// its own on `sys_enter`, like [`DNS_UDP_PROGRAM`], because the routers cannot take it (the
+/// tail-call router is at the kernel's limit of 64 maps per program). Always attached.
+pub const PRLIMIT_PROGRAM: &str = "raw_prlimit_enter";
 
 /// The UDP/53 DNS capture (#458 part 3): its own program on `sys_enter`, attached only when the
 /// sensor is built with [`crate::LinuxSensor::with_dns_udp_capture`]. It is in [`RAW_TRACEPOINTS`] so

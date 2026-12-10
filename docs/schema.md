@@ -108,7 +108,7 @@ The current version has 61 variants. Grouped by family:
 | Network | `Connect`, `DnsQuery`, `UdpSend`, `UdpRecv`, `ListenPort`, `NetworkFlow`, `SocketBind`, `SocketListen`, `SocketAccept`, `SocketCreate`, `SmbConnect`, `TlsCapture` | mostly Linux, `SmbConnect` Windows |
 | Identity and sessions | `Auth`, `Session`, `NtlmAuth`, `KerberosDelegationFailure`, `LdapSearch`, `IdentityChange`, `CapSet` | `Auth` is shared, the rest are platform-specific |
 | Script and command text | `ScriptBlock`, `AmsiContent`, `WmiActivity`, `ReadlineInput` | Windows, `ReadlineInput` Linux |
-| Kernel and isolation | `KernelModule`, `BpfOperation`, `Ptrace`, `ProcessVmRead`, `ProcessVmWrite`, `MemfdCreate`, `Namespace`, `Prctl`, `Mount` | Linux (`Mount` also macOS) |
+| Kernel and isolation | `KernelModule`, `BpfOperation`, `Ptrace`, `ProcessVmRead`, `ProcessVmWrite`, `MemfdCreate`, `Namespace`, `Prctl`, `Rlimit`, `Mount` | Linux (`Mount` also macOS) |
 | OS security mechanisms | `PolicyDenial`, `TccDecision`, `GatekeeperVerdict`, `Defender`, `LogCleared`, `XpcConnect` | `PolicyDenial` is generic (`mechanism` is `selinux`, `applocker` or `wdac`) |
 | Persistence and inventory | `RegistrySet`, `BitsJob`, `PackageChange` | Windows, `PackageChange` Linux |
 | Service logs | `HttpRequest`, `HttpSummary` | any host with a declared log source |
@@ -247,7 +247,7 @@ rules.
 
 ### The rule
 
-[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 73) is bumped on
+[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 74) is bumped on
 **every serialization-visible change**, including additive ones. A change is
 visible in three ways:
 

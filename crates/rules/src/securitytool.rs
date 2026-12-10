@@ -13,7 +13,10 @@
 //! no exec, restart or host shutdown explains. A stop this rule alerted on is among the ones it
 //! treats as explained, so one `systemctl stop falco` is one finding.
 
-use schema::{ExecEvent, FileOpenEvent, SECURITY_SERVICES, detection::Severity, has_write_intent};
+use schema::{
+    ExecEvent, FileOpenEvent, RLIMIT_AS, RLIMIT_CPU, RlimitEvent, SECURITY_SERVICES,
+    detection::Severity, has_write_intent,
+};
 
 use crate::{
     Alert,
@@ -460,6 +463,61 @@ pub(crate) fn check_security_tool_prlimit(
             ),
         },
     })
+}
+
+/// T1562.001 — `prlimit64(2)` setting `RLIMIT_CPU` or `RLIMIT_AS` on a process of a listed
+/// security unit, seen as a **syscall** (agent#529): the same stop as
+/// [`check_security_tool_prlimit`], made by any program, not only by the `prlimit` binary (a
+/// script's `os.prlimit`, a static binary). The sensor keeps only a limit set on another process
+/// whose pid is a security tool's, so every event is one: **Medium**, like the exec rule's
+/// resolved case, naming the unit (or the image when the sensor resolved no unit).
+///
+/// - A limit whose soft value is `RLIM_INFINITY` lifts the limit (the soft limit is never above
+///   the hard one, so both are infinite): it ends nothing, no alert.
+/// - A caller whose comm is `prlimit` is left to the exec rule, which reads the same request
+///   from the command line: one `prlimit --pid N --cpu=1:1` is one finding. A program renamed
+///   `prlimit` that is not util-linux's is therefore seen by neither; the name is the dedup key,
+///   not a trust decision.
+#[must_use]
+pub fn evaluate_rlimit(event: &RlimitEvent) -> Vec<Alert> {
+    check_security_tool_rlimit(event).into_iter().collect()
+}
+
+fn check_security_tool_rlimit(event: &RlimitEvent) -> Option<Alert> {
+    if event.meta.comm == "prlimit" || event.soft == u64::MAX {
+        return None;
+    }
+    let resource = match event.resource {
+        RLIMIT_CPU => "RLIMIT_CPU",
+        RLIMIT_AS => "RLIMIT_AS",
+        _ => return None,
+    };
+    let tool = event
+        .target_unit
+        .as_deref()
+        .or(event.target_image_path.as_deref())
+        .unwrap_or("?");
+    Some(Alert {
+        technique: "T1562.001",
+        severity: Severity::Medium,
+        message: format!(
+            "pid={} comm={}: prlimit64 sets {resource} {}:{} on the security tool {tool} (pid={})",
+            event.meta.pid,
+            event.meta.comm,
+            limit_label(event.soft),
+            limit_label(event.hard),
+            event.target_pid,
+        ),
+    })
+}
+
+/// A limit as `prlimit` prints it: the number, or `unlimited` for `RLIM_INFINITY`.
+fn limit_label(value: u64) -> String {
+    if value == u64::MAX {
+        "unlimited".to_owned()
+    } else {
+        value.to_string()
+    }
 }
 
 /// Whether `name` (the part of a long option after `--` and before any `=`) is the `pid` option
