@@ -110,7 +110,9 @@ pub fn extract_features(bus: &EventBus, pid: u32, generation: Option<u64>) -> [f
         events.iter().map(|e| e.meta().timestamp_ns).min(),
         events.iter().map(|e| e.meta().timestamp_ns).max(),
     ) {
-        (Some(min), Some(max)) => (max - min) as f32 / 1_000_000_000.0,
+        // In f64, rounded once: `ns as f32 / 1e9` rounds twice and is off by one ulp for many
+        // spans (12_322_250_000 ns gave 12.322249, not 12.32225).
+        (Some(min), Some(max)) => ((max - min) as f64 / 1_000_000_000.0) as f32,
         _ => 0.0,
     };
 
@@ -184,6 +186,15 @@ mod tests {
     fn empty_vector_for_absent_pid() {
         let bus = EventBus::new(Duration::from_secs(60));
         assert_eq!(extract_features(&bus, 1234, None), [0.0; 8]);
+    }
+
+    #[test]
+    fn span_s_is_the_seconds_rounded_once() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(exec(5, 1_000));
+        bus.push(connect(5, 1_000 + 12_322_250_000, 443));
+        let f = extract_features(&bus, 5, None);
+        assert_eq!(f[6].to_bits(), 12.32225_f32.to_bits(), "span_s");
     }
 
     #[test]

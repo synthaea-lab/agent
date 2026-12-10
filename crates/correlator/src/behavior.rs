@@ -133,7 +133,8 @@ fn timing_features(events: &[&Event], connect_events: &[&ConnectEvent]) -> (f32,
         .map(|e| e.meta().timestamp_ns);
 
     let delta_ms = |from: Option<u64>, to: Option<u64>| match (from, to) {
-        (Some(f), Some(t)) => (t.saturating_sub(f) as f32) / 1_000_000.0,
+        // In f64, rounded once to f32 (an f32 of the nanoseconds rounds twice).
+        (Some(f), Some(t)) => (t.saturating_sub(f) as f64 / 1_000_000.0) as f32,
         _ => 0.0,
     };
     (
