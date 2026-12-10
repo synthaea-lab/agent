@@ -416,9 +416,78 @@ fn drops_by_prefix(path: &[u8], flags: i64, is_mutation: bool) -> bool {
     path.starts_with(b"/dev/")
 }
 
+/// Longest name [`is_single_name_read`] accepts. sysfs attribute and directory names are short
+/// (`uevent`, `subsystem`, `dev`, a device name); a longer one is emitted, which costs volume, not
+/// visibility, and keeps the scan to a constant count the verifier walks once.
+pub const SINGLE_NAME_MAX: usize = 64;
+
+/// Whether a relative open is a plain read of one name inside its directory: no `/`, not `..`, at
+/// most [`SINGLE_NAME_MAX`] bytes, and no write intent (agent#334). The open probe drops such an
+/// open when its directory descriptor is on sysfs. systemd's `sd-device` walks `/sys` with
+/// `openat(dirfd, "uevent", O_RDONLY)`, a path the prefix rules never see as `/sys/...`.
+///
+/// A name with a `/` could leave the directory (`../../etc/shadow`, `subsystem/../../x`), and
+/// so could `..` alone, so both are emitted. `.` reopens the directory itself, which is on sysfs
+/// too. An absolute path starts with `/` and is never a single name.
+///
+/// No branch on the bytes: a fixed [`SINGLE_NAME_MAX`] steps of arithmetic, so the verifier
+/// walks the loop once (see [`may_leave_its_prefix`] for why).
+#[must_use]
+pub fn is_single_name_read(name: &[u8], flags: i64) -> bool {
+    let len = name.len();
+    if len == 0 || len > SINGLE_NAME_MAX || is_write_intent(flags) {
+        return false;
+    }
+    let mut slashes = 0u64;
+    let mut i = 0usize;
+    while i < SINGLE_NAME_MAX {
+        let Some(&byte) = name.get(i) else {
+            break;
+        };
+        slashes |= equality_bit(byte, b'/');
+        i += 1;
+    }
+    let dot_dot = len == 2 && name.get(..2) == Some(b"..".as_slice());
+    slashes == 0 && !dot_dot
+}
+
 #[cfg(all(test, feature = "user"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_read_of_one_name_is_a_single_name_read() {
+        assert!(is_single_name_read(b"uevent", 0));
+        assert!(is_single_name_read(b"subsystem", 0o400_000)); // O_CLOEXEC
+        assert!(is_single_name_read(b".", 0));
+        assert!(is_single_name_read(&[b'a'; SINGLE_NAME_MAX], 0));
+    }
+
+    #[test]
+    fn a_name_that_can_leave_its_directory_is_not_a_single_name_read() {
+        assert!(!is_single_name_read(b"..", 0));
+        assert!(!is_single_name_read(b"../../etc/shadow", 0));
+        assert!(!is_single_name_read(b"subsystem/../../etc/shadow", 0));
+        assert!(!is_single_name_read(b"device/uevent", 0));
+        assert!(!is_single_name_read(b"uevent/", 0));
+        assert!(!is_single_name_read(b"/etc/shadow", 0));
+        // `..x` and `...` are plain names.
+        assert!(is_single_name_read(b"..x", 0));
+        assert!(is_single_name_read(b"...", 0));
+    }
+
+    #[test]
+    fn a_write_or_an_unread_flag_set_is_not_a_single_name_read() {
+        for flags in [O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, FLAGS_UNREAD] {
+            assert!(!is_single_name_read(b"uevent", flags), "flags {flags:o}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_long_name_is_not_a_single_name_read() {
+        assert!(!is_single_name_read(b"", 0));
+        assert!(!is_single_name_read(&[b'a'; SINGLE_NAME_MAX + 1], 0));
+    }
 
     #[test]
     fn proc_pid_root_itself_is_never_filtered() {

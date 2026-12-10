@@ -12,13 +12,14 @@ use aya_ebpf::{
     programs::{RawTracePointContext, TracePointContext},
 };
 use sensor_linux_wire::{
-    FileOpenEvent, OPEN_CWD_COMPLETE, OPEN_CWD_OFFSET, OPEN_CWD_SLOT_LEN, OPEN_CWD_SLOTS,
-    file_filter, is_filtered_path, openat2_event_flags,
+    FileOpenEvent, MAX_PATH_LEN, OPEN_CWD_COMPLETE, OPEN_CWD_OFFSET, OPEN_CWD_SLOT_LEN,
+    OPEN_CWD_SLOTS, SINGLE_NAME_MAX, file_filter, is_filtered_path, is_single_name_read,
+    openat2_event_flags,
 };
 
 use super::{FILE_FILTER_PROGS, stored_path_filtered};
 use crate::{
-    arch::{SyscallRecord, arg_offset},
+    arch::{SyscallRecord, ULONG_SIZE, arg_offset, read_kernel_ulong},
     fill_event_meta, into_ret,
     mount_signal::signal::is_agent_own_pid,
 };
@@ -472,8 +473,134 @@ fn output_file_open_event(e: &FileOpenEvent) {
     }
 }
 
+// The relative sysfs read filter (agent#334). Userspace sets these from the kernel's BTF
+// (`btf.rs`, `SysfsOpenOffsets`) and `SYSFS_OPEN_ENABLED` only when all seven were found; left at
+// zero the filter reads nothing and every relative open is emitted, as before.
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_ENABLED: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_TASK_FILES_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_FILES_FDT_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_FDT_MAX_FDS_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_FDT_FD_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_FILE_INODE_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_INODE_SB_OFFSET: Global<u32> = Global::new(0);
+#[unsafe(no_mangle)]
+static SYSFS_OPEN_SB_MAGIC_OFFSET: Global<u32> = Global::new(0);
+
+/// `SYSFS_MAGIC` (`include/uapi/linux/magic.h`), the `s_magic` of every sysfs superblock.
+const SYSFS_MAGIC: u64 = 0x6265_6572;
+
+/// Whether a finished event is a read of one name relative to a directory descriptor on sysfs
+/// (agent#334): what systemd's device enumeration opens by the thousand, `openat(dirfd,
+/// "uevent")`, which the prefix rules cannot see as `/sys/...`. On an idle Fedora 43 host, 46 % of
+/// the `file_open` events were these.
+///
+/// The name test comes first ([`is_single_name_read`]): a name that could leave the directory, a
+/// write, `AT_FDCWD` and the plain `open(2)` are emitted without a kernel read. Then the
+/// descriptor's file is read from the task's fd table, `current->files->fdt->fd[dfd]`, and its
+/// superblock's magic compared. Any read that fails, a descriptor past `max_fds` or an empty slot
+/// emits the event: the filter only drops what it has proved is on sysfs.
+///
+/// Runs only in `raw_file_open_filter`, the tail-called program with its own verifier budget.
+/// The inline router (`raw_sys_enter`, the fallback for kernels that refuse the tail-call
+/// router) does not call it: it sits within about 110k instructions of `verify_probes`' 700k
+/// ceiling on 6.1, and there these opens are emitted as before.
+///
+/// # Safety
+/// `e` points at the per-CPU open scratch holding a finished event.
+#[inline(always)]
+unsafe fn is_sysfs_relative_read(e: *const FileOpenEvent) -> bool {
+    if SYSFS_OPEN_ENABLED.load() == 0 {
+        return false;
+    }
+    // SAFETY: the caller's valid scratch entry; every kernel read goes through
+    // `bpf_probe_read_kernel` at a BTF-resolved offset and fails instead of faulting, and each
+    // pointer is checked for null before the next read.
+    unsafe {
+        let dfd = (*e).dfd;
+        if dfd < 0 {
+            return false;
+        }
+        // Masked as in `stored_path_filtered`, then cut to the name test's bound.
+        let len = usize::from((*e).path_len) & (MAX_PATH_LEN - 1);
+        if len > SINGLE_NAME_MAX {
+            return false;
+        }
+        let name = core::slice::from_raw_parts((*e).path.as_ptr(), len);
+        if !is_single_name_read(name, i64::from((*e).flags)) {
+            return false;
+        }
+
+        let task = bpf_get_current_task() as *const u8;
+        let Some(files) = read_kernel_ulong(task.add(SYSFS_OPEN_TASK_FILES_OFFSET.load() as usize))
+        else {
+            return false;
+        };
+        if files == 0 {
+            return false;
+        }
+        let Some(fdt) = read_kernel_ulong(
+            (files as *const u8).add(SYSFS_OPEN_FILES_FDT_OFFSET.load() as usize),
+        ) else {
+            return false;
+        };
+        if fdt == 0 {
+            return false;
+        }
+        let fdt = fdt as *const u8;
+        let Ok(max_fds) = bpf_probe_read_kernel(
+            fdt.add(SYSFS_OPEN_FDT_MAX_FDS_OFFSET.load() as usize)
+                .cast::<u32>(),
+        ) else {
+            return false;
+        };
+        if dfd as u32 >= max_fds {
+            return false;
+        }
+        let Some(fds) = read_kernel_ulong(fdt.add(SYSFS_OPEN_FDT_FD_OFFSET.load() as usize)) else {
+            return false;
+        };
+        if fds == 0 {
+            return false;
+        }
+        let Some(file) = read_kernel_ulong(
+            (fds as *const u8).add((u64::from(dfd as u32) * ULONG_SIZE) as usize),
+        ) else {
+            return false;
+        };
+        if file == 0 {
+            return false;
+        }
+        let Some(inode) = read_kernel_ulong(
+            (file as *const u8).add(SYSFS_OPEN_FILE_INODE_OFFSET.load() as usize),
+        ) else {
+            return false;
+        };
+        if inode == 0 {
+            return false;
+        }
+        let Some(sb) =
+            read_kernel_ulong((inode as *const u8).add(SYSFS_OPEN_INODE_SB_OFFSET.load() as usize))
+        else {
+            return false;
+        };
+        if sb == 0 {
+            return false;
+        }
+        read_kernel_ulong((sb as *const u8).add(SYSFS_OPEN_SB_MAGIC_OFFSET.load() as usize))
+            == Some(SYSFS_MAGIC)
+    }
+}
+
 /// The filter and the output of a finished `open` event: what `raw_file_open_filter` does after
-/// the tail call, and what the handler does itself in `raw_sys_enter`, the inline variant (#351).
+/// the tail call (#351). The inline router filters in `build_file_open_event` instead, by path
+/// only.
 ///
 /// # Safety
 /// `e` points at the per-CPU open scratch holding a finished event.
@@ -482,7 +609,9 @@ unsafe fn finish_file_open_event(e: *mut FileOpenEvent) {
     // SAFETY: the caller's valid scratch entry; the working directory is stored only once the
     // event has passed the filter, so a dropped open costs no walk.
     unsafe {
-        if stored_path_filtered(&(*e).path, (*e).path_len, i64::from((*e).flags), false) {
+        if stored_path_filtered(&(*e).path, (*e).path_len, i64::from((*e).flags), false)
+            || is_sysfs_relative_read(e)
+        {
             return;
         }
         store_open_cwd(e);

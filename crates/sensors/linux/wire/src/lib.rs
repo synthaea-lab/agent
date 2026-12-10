@@ -22,7 +22,7 @@ mod layout;
 mod lineage;
 mod path_filter;
 pub use lineage::{ForkedProcess, TaskIds, exited_process, forked_process};
-pub use path_filter::is_filtered_path;
+pub use path_filter::{SINGLE_NAME_MAX, is_filtered_path, is_single_name_read};
 
 /// Packs the handler tag and syscall number for a pending raw `sys_exit` event.
 /// The syscall number is kept with the tag so a later exit from another syscall

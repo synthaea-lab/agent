@@ -148,6 +148,22 @@ const OPEN_CWD: GatedPath<7> = GatedPath {
     ],
 };
 
+/// The relative sysfs read filter of the open program (agent#334): the fd table, `file`, `inode`
+/// and `super_block` offsets its descriptor lookup reads through.
+#[cfg(ebpf_embedded)]
+const SYSFS_OPEN: GatedPath<7> = GatedPath {
+    enabled: "SYSFS_OPEN_ENABLED",
+    offsets: [
+        "SYSFS_OPEN_TASK_FILES_OFFSET",
+        "SYSFS_OPEN_FILES_FDT_OFFSET",
+        "SYSFS_OPEN_FDT_MAX_FDS_OFFSET",
+        "SYSFS_OPEN_FDT_FD_OFFSET",
+        "SYSFS_OPEN_FILE_INODE_OFFSET",
+        "SYSFS_OPEN_INODE_SB_OFFSET",
+        "SYSFS_OPEN_SB_MAGIC_OFFSET",
+    ],
+};
+
 /// argv read at exec (#48): `task_struct.mm` and `mm_struct.arg_{start,end}` offsets.
 #[cfg(ebpf_embedded)]
 const EXEC_ARGV: GatedPath<3> = GatedPath {
@@ -203,6 +219,7 @@ pub fn verifier_loader() -> aya::EbpfLoader<'static> {
     enable_gated(&mut loader, &EXEC_ARGV, &[STAND_IN_OFFSET; 3]);
     enable_gated(&mut loader, &EXEC_ENV, &[STAND_IN_OFFSET; 3]);
     enable_gated(&mut loader, &OPEN_CWD, &[STAND_IN_OFFSET; 7]);
+    enable_gated(&mut loader, &SYSFS_OPEN, &[STAND_IN_OFFSET; 7]);
     loader
 }
 
@@ -243,6 +260,24 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
             tracing::warn!(error = %e, "open cwd offsets unavailable: relative opens resolved from /proc only");
         })
         .ok();
+    // The relative sysfs read filter (agent#334) is optional the same way: without the offsets
+    // every relative open is emitted, as before.
+    let sysfs = crate::btf::read_sysfs_open_offsets()
+        .map_err(|e| {
+            tracing::warn!(error = %e, "sysfs open offsets unavailable: relative sysfs reads not filtered");
+        })
+        .ok();
+    let sysfs = sysfs.map(|o| {
+        [
+            o.task_files,
+            o.files_fdt,
+            o.fdt_max_fds,
+            o.fdt_fd,
+            o.file_inode,
+            o.inode_sb,
+            o.sb_magic,
+        ]
+    });
     // In `GatedPath` field order; bound before the loader, which keeps the references.
     let cwd = cwd.map(|o| {
         [
@@ -288,6 +323,9 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
     }
     if let Some(values) = &cwd {
         enable_gated(&mut loader, &OPEN_CWD, values);
+    }
+    if let Some(values) = &sysfs {
+        enable_gated(&mut loader, &SYSFS_OPEN, values);
     }
     if let Some(path) = tamper_pin {
         loader.map_pin_path("SIGNAL_TAMPER_LAST", path);
