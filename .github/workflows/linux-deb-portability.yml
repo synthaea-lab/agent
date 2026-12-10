@@ -161,6 +161,24 @@ jobs:
           if sudo journalctl -u synthaea-agent --no-pager | grep -q "226/NAMESPACE"; then
             echo "the unit hit the mount-namespace failure of #675"; exit 1
           fi
+          # The sys_enter router with the file filters in tail-called programs (#351, #524).
+          # `verify_probes` loads each program alone and never fills FILE_FILTER_PROGS, so only
+          # a started agent shows that the filters reached their slots and the router attached.
+          # The runner's x86_64 kernel has a JIT that mixes tail calls and BPF-to-BPF calls: the
+          # inline fallback here means a filter program or the router was refused.
+          router=""
+          for i in $(seq 1 15); do
+            router="$(sudo journalctl -u synthaea-agent --no-pager | grep -o \
+              -e "sys_enter router filters file events through tail calls" \
+              -e "tail-call sys_enter router refused" | tail -n 1)"
+            [ -n "$router" ] && break
+            sleep 2
+          done
+          if [ "$router" != "sys_enter router filters file events through tail calls" ]; then
+            echo "the agent did not attach the tail-call sys_enter router: ${router:-no router line}"
+            sudo journalctl -u synthaea-agent --no-pager -n 80 || true
+            exit 1
+          fi
 
       # Only when release.yml calls this workflow: the .deb that the steps above built,
       # installed and started is the one that ships.
