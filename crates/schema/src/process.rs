@@ -473,6 +473,44 @@ pub struct SignalEvent {
     pub signals_lost: u64,
 }
 
+/// `RLIMIT_CPU`: CPU time in seconds. Past the hard limit the kernel ends the process with
+/// `SIGKILL`.
+pub const RLIMIT_CPU: u32 = 0;
+
+/// `RLIMIT_AS`: size of the address space in bytes. Below what the process uses, every
+/// allocation fails.
+pub const RLIMIT_AS: u32 = 9;
+
+/// A process set a CPU or address-space limit on a process of a listed security unit with
+/// `prlimit64(2)` (Linux, <https://github.com/synthaea-lab/agent/issues/529>, T1562.001): the
+/// kernel then ends the tool (`RLIMIT_CPU`) or starves it (`RLIMIT_AS`) without any signal from
+/// the caller. Filtered at the source to [`RLIMIT_CPU`] and [`RLIMIT_AS`], a limit **set** (not
+/// read), on another process whose pid is a security tool's.
+///
+/// `meta` is the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RlimitEvent {
+    /// The acting process; see [`EventMeta`].
+    pub meta: EventMeta,
+    /// Pid of the process the limit is set on.
+    pub target_pid: u32,
+    /// Raw resource: [`RLIMIT_CPU`] or [`RLIMIT_AS`]; not decoded to a name here, same
+    /// "sensor reports, detection interprets" split as [`PrctlEvent::option`].
+    pub resource: u32,
+    /// The new soft limit (`rlim_cur`): seconds for [`RLIMIT_CPU`], bytes for [`RLIMIT_AS`].
+    /// `u64::MAX` is `RLIM_INFINITY`.
+    pub soft: u64,
+    /// The new hard limit (`rlim_max`), in the same unit.
+    pub hard: u64,
+    /// Image path of the targeted process, when the sensor resolves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_image_path: Option<String>,
+    /// The systemd unit the targeted process belongs to, as listed in [`SECURITY_SERVICES`]
+    /// (lowercase, no `.service`), as for [`SignalEvent::target_unit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_unit: Option<String>,
+}
+
 fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }

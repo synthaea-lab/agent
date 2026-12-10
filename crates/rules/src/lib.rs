@@ -68,6 +68,7 @@ pub use logon::LocalOffsetAt;
 pub use ntlm::evaluate_ntlm_auth;
 pub use ransomware_join::RansomwareJoin;
 use schema::detection::Severity;
+pub use securitytool::evaluate_rlimit;
 pub use signature_gate::{ImageSignature, SignatureGatedAlert};
 pub use state::RuleState;
 #[cfg(test)]

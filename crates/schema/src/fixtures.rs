@@ -39,9 +39,10 @@ use crate::{
     NetworkFlowEvent, NtlmAuthEvent, NtlmDirection, PackageChangeEvent, PackageChangeKind,
     PolicyDenialEvent, PrctlEvent, ProcessAccessEvent, ProcessVmReadEvent, ProcessVmWriteEvent,
     PtraceEvent, RawVolumeOpenEvent, ReadlineInputEvent, RegistryKey, RegistrySetEvent,
-    RemoteThreadEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType, SmbConnectEvent,
-    SocketAcceptEvent, SocketBindEvent, SocketCreateEvent, SocketListenEvent, TlsCaptureEvent,
-    TlsDirection, TlsLibraryType, UdpRecvEvent, UdpSendEvent, User, WmiActivityEvent,
+    RemoteThreadEvent, RlimitEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType,
+    SmbConnectEvent, SocketAcceptEvent, SocketBindEvent, SocketCreateEvent, SocketListenEvent,
+    TlsCaptureEvent, TlsDirection, TlsLibraryType, UdpRecvEvent, UdpSendEvent, User,
+    WmiActivityEvent,
 };
 
 /// The TEST-NET-1 address every address-carrying fixture defaults to.
@@ -728,6 +729,20 @@ pub fn http_summary() -> HttpSummaryEvent {
         status_5xx: 0,
         distinct_clients: 0,
         top_clients: Vec::new(),
+    }
+}
+
+/// Neutral [`RlimitEvent`].
+#[must_use]
+pub fn rlimit() -> RlimitEvent {
+    RlimitEvent {
+        meta: meta(),
+        target_pid: 0,
+        resource: crate::RLIMIT_CPU,
+        soft: 0,
+        hard: 0,
+        target_image_path: None,
+        target_unit: None,
     }
 }
 

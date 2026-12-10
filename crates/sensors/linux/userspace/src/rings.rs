@@ -47,6 +47,7 @@ pub(crate) struct RingBuffers {
     pub(crate) identity_change: Ring,
     pub(crate) capset: Ring,
     pub(crate) namespace: Ring,
+    pub(crate) rlimit: Ring,
 }
 
 impl RingBuffers {
@@ -88,6 +89,7 @@ impl RingBuffers {
             identity_change: ring("IDENTITY_CHANGE_EVENTS")?,
             capset: ring("CAPSET_EVENTS")?,
             namespace: ring("NAMESPACE_EVENTS")?,
+            rlimit: ring("RLIMIT_EVENTS")?,
         })
     }
 }

@@ -22,6 +22,7 @@ the rest of the repository is Apache-2.0.
 | `raw_file_{open,delete,rename,chmod,chown,setxattr,removexattr}_filter` | raw tracepoint | none (loaded, never attached) | Path filter and ring output of one file event kind, reached through `FILE_FILTER_PROGS` |
 | `raw_sys_exit` | raw tracepoint | `sys_exit` | Completes the five syscalls that need a return value |
 | `raw_dns_udp_enter` | raw tracepoint | `sys_enter` | UDP/53 query capture, attached only on request |
+| `raw_prlimit_enter` | raw tracepoint | `sys_enter` | `prlimit64` setting a CPU or address-space limit on a listed security tool ([#529](https://github.com/synthaea-lab/agent/issues/529)) |
 | `raw_signal_generate` | raw tracepoint | `signal_generate` | Signals to listed security tools |
 | `file_open` | LSM | `file_open` | Observation-only hit counter ([lsm](lsm.md)) |
 | `inode_setattr` | LSM | `inode_setattr` | Caller-chosen timestamps ([lsm](lsm.md)) |
@@ -85,7 +86,8 @@ The handler ids are plain integers shared by three places: the `match` in `raw_s
 `match` in `raw_dns_udp_enter`, and [`DISPATCH_ENTRIES`](../../../crates/sensors/linux/userspace/src/syscall.rs).
 The three ids the DNS capture reacts to are named constants in the wire crate
 ([`DISPATCH_CONNECT`, `DISPATCH_WRITE`, `DISPATCH_SENDTO`](../../../crates/sensors/linux/wire/src/lib.rs)),
-so renumbering them is a compile error. The others are checked by the unit test
+so renumbering them is a compile error. `raw_prlimit_enter` reacts to one id, also a named constant,
+[`DISPATCH_PRLIMIT64`](../../../crates/sensors/linux/wire/src/lib.rs); no router routes it. The others are checked by the unit test
 `dispatch_actions_are_unique_and_in_range`.
 
 ### Two routers: tail calls by default
@@ -234,6 +236,7 @@ Filtering happens before the ring buffer wherever volume would otherwise be unbo
 | Address family | `connect`, `bind`, `sendto`, `recvfrom`, `accept` | Only `AF_INET`/`AF_INET6`; a null address (`send`, `recv`) is skipped |
 | `bpf(2)` command | `sys_enter_bpf` | Only `BPF_MAP_CREATE`, `BPF_PROG_LOAD`, `BPF_PROG_ATTACH` |
 | `prctl(2)` option | `sys_enter_prctl` | Only `PR_SET_SECUREBITS` and `PR_CAPBSET_DROP`; `PR_SET_NAME` runs on every thread rename |
+| `prlimit64(2)` target | [`sys_enter_prlimit64`](../../../crates/sensors/linux/ebpf/src/mount_signal/rlimit.rs) | Only `RLIMIT_CPU` and `RLIMIT_AS`, a new limit set (not a read), on another process whose pid is a listed tool's (`SIGNAL_WATCH_TOOLS`, [signals](signals.md)). Userspace then drops a caller in another pid namespace than the agent's: its pid argument does not name a host pid |
 | Signal target | `kill`, `tgkill`, `signal_generate` | Only the agent's pid or a listed tool ([signals](signals.md)) |
 | Success only | `accept`, `socket`, `memfd_create` | A failed call has no peer or fd to report |
 
@@ -323,7 +326,11 @@ These rules are not style; each one was a verifier rejection on a supported kern
   helpers are inlined for the same reason.
 - **Separate verifier units for optional features.** The UDP/53 capture is its own program
   (`raw_dns_udp_enter`) because adding its maps and code to `raw_sys_enter` made the 5.15 verifier
-  return `E2BIG`. It also keeps the cost off hosts that did not ask for it.
+  return `E2BIG`. It also keeps the cost off hosts that did not ask for it. The `prlimit64` handler
+  is its own program too (`raw_prlimit_enter`, [#529](https://github.com/synthaea-lab/agent/issues/529)): inside the routers it made
+  `raw_sys_enter_tc`, already at the kernel's 64 maps per program, return `E2BIG`, and added
+  about 110,000 verified instructions to `raw_sys_enter` (6.6). Alone it is 920 instructions on
+  6.6 and on 6.1 (Debian 12) and leaves both routers unchanged; every other syscall leaves it after one array lookup.
 - **LSM return values must be provably in `[-4095, 0]`.** See [lsm](lsm.md#file_open).
 
 ## What each syscall route captures
@@ -343,6 +350,7 @@ These rules are not style; each one was a verifier rejection on a supported kern
 | `SignalEvent` | `kill`, `tgkill`, `signal_generate` | target pid, signal | [signals](signals.md) |
 | `KernelModuleEvent` | `init_module`, `finit_module`, `delete_module` | action, fd, name (delete only) | userspace resolves the `finit_module` fd |
 | `BpfEvent`, `PrctlEvent` | `bpf`, `prctl` | command / option, arg2 | filtered in kernel |
+| `RlimitEvent` | `prlimit64` | target pid, resource, new soft and hard limits | filtered in kernel, own program `raw_prlimit_enter` |
 | `PtraceEvent`, `ProcessVm{Read,Write}Event`, `MemfdCreateEvent` | `ptrace`, `process_vm_readv/writev`, `memfd_create` | request, target, iovec counts and first length, memfd name/flags/fd | ptrace unfiltered |
 | `IdentityChangeEvent`, `CapSetEvent`, `NamespaceEvent` | setuid family, `capset`, `setns`/`unshare` | requested ids, both capability words, flags | `capset` reads the high word unless the header is version 1 |
 

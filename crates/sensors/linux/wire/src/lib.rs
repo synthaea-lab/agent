@@ -320,7 +320,13 @@ pub const fn syscall_nr_from_i32(syscall_nr: i32) -> Option<u32> {
 ///   runs of 10 on Debian 12, 0 of 5 on Rocky 9.7). The size is unchanged: the ring that holds
 ///   the events was sized on it, and a relative path is almost always short. When `cwd` is zero
 ///   nothing changed and v30's rule applies.
-pub const WIRE_VERSION: u32 = 32;
+/// - v33: `RlimitEvent` added (<https://github.com/synthaea-lab/agent/issues/529>).
+///   `syscalls:sys_enter_prlimit64`, routed by `raw_sys_enter` ([`DISPATCH_PRLIMIT64`]), filtered in-kernel
+///   to a `RLIMIT_CPU` or `RLIMIT_AS` limit **set** (non-null `new_rlim`) on another process
+///   whose tgid is in `SIGNAL_WATCH_TOOLS`. Before this, only the exec of the `prlimit` binary
+///   was read, so a renamed copy or a direct call was not seen. New ring buffer `RLIMIT_EVENTS`
+///   and drop slot [`ring::RLIMIT`].
+pub const WIRE_VERSION: u32 = 33;
 
 /// Size of a kernel `comm` buffer (`TASK_COMM_LEN`): 15 bytes of process name plus the NUL.
 pub const TASK_COMM_LEN: usize = 16;
@@ -405,9 +411,11 @@ pub mod ring {
     pub const CAPSET: u32 = 31;
     /// Slot of `NAMESPACE_EVENTS`.
     pub const NAMESPACE: u32 = 32;
+    /// Slot of `RLIMIT_EVENTS`.
+    pub const RLIMIT: u32 = 33;
 
     /// Entries of `RING_DROPS`.
-    pub const COUNT: u32 = 33;
+    pub const COUNT: u32 = 34;
 
     /// The ring of each slot, as userspace names it in the drop summary; index = slot.
     pub const NAMES: [&str; COUNT as usize] = [
@@ -444,6 +452,7 @@ pub mod ring {
         "identity_change",
         "capset",
         "namespace",
+        "rlimit",
     ];
 
     #[cfg(test)]
@@ -488,6 +497,7 @@ pub mod ring {
                 (IDENTITY_CHANGE, "identity_change"),
                 (CAPSET, "capset"),
                 (NAMESPACE, "namespace"),
+                (RLIMIT, "rlimit"),
             ];
             assert_eq!(slots.len(), COUNT as usize);
             let mut seen = [false; COUNT as usize];
@@ -627,6 +637,10 @@ pub const DISPATCH_SENDTO: u32 = 16;
 /// eBPF router and userspace both name it, so a renumbering is a compile error, not a route that
 /// silently stops.
 pub const DISPATCH_OPENAT2: u32 = 46;
+/// Handler of `prlimit64(2)` (#529): a CPU or address-space limit set on a security tool. Named
+/// for the same reason as [`DISPATCH_OPENAT2`]: the number after the last positional handler (46)
+/// was already taken by it.
+pub const DISPATCH_PRLIMIT64: u32 = 47;
 /// Budget for TLS plaintext capture (first N bytes). Chosen to fit comfortably
 /// in a ring-buffer event with metadata while staying under 512 bytes total.
 pub const MAX_TLS_CAPTURE: usize = 256;
@@ -1375,6 +1389,26 @@ pub struct SignalEvent {
     pub signal: u32,
     /// The target's pid (a thread-group id for the `signal_generate` source).
     pub target_pid: u32,
+}
+
+/// `prlimit64(2)` set a CPU or address-space limit on a process of a listed security unit
+/// (<https://github.com/synthaea-lab/agent/issues/529>, filtered at the probe via
+/// `SIGNAL_WATCH_TOOLS`). `meta` is the caller. `target_pid` is the `pid` argument as the
+/// caller passed it, in the caller's pid namespace: it names a host tgid only when the caller
+/// runs in the initial pid namespace, which userspace checks.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RlimitEvent {
+    /// The process calling `prlimit64(2)`.
+    pub meta: EventMeta,
+    /// The `pid` argument (never 0: a process limiting itself is dropped at the probe).
+    pub target_pid: u32,
+    /// `RLIMIT_CPU` (0) or `RLIMIT_AS` (9).
+    pub resource: u32,
+    /// The new soft limit (`rlim_cur`); `u64::MAX` is `RLIM_INFINITY`.
+    pub soft: u64,
+    /// The new hard limit (`rlim_max`).
+    pub hard: u64,
 }
 
 /// User/group identity change (issue #266): `setuid(2)`/`setgid(2)`/

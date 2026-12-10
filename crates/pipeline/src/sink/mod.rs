@@ -958,6 +958,7 @@ impl EventSink for DetectionSink {
             Event::Ptrace(e) => {
                 self.rule_alerts(&event, |state| state.on_ptrace(e));
             }
+            Event::Rlimit(e) => self.record_rule_alerts(&event, rules::evaluate_rlimit(e)),
             Event::ProcessVmWrite(e) => {
                 self.record_rule_alerts(&event, rules::evaluate_process_vm_write(e));
             }

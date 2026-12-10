@@ -2,7 +2,7 @@
 
 use schema::{
     ContainerContext, Event, ExecEvent, MemfdCreateEvent, ProcessVmReadEvent, ProcessVmWriteEvent,
-    PtraceEvent, SignalEvent,
+    PtraceEvent, RlimitEvent, SignalEvent,
 };
 use sensor_linux_wire as wire;
 
@@ -124,6 +124,26 @@ pub fn signal(
         sender_is_watchdog: parties.sender_is_watchdog,
         sender_unreliable: event.signal & wire::SIGNAL_SENDER_UNRELIABLE != 0,
         signals_lost: 0,
+    })
+}
+
+/// A wire `prlimit64(2)` event (#529), with what the sensor resolved about the target: the same
+/// [`SignalParties`] as a signal to a tool (`sender_is_watchdog` is not read).
+#[must_use]
+pub fn rlimit(
+    event: &wire::RlimitEvent,
+    boot_epoch_offset_ns: u64,
+    target: SignalParties,
+    container: Option<ContainerContext>,
+) -> Event {
+    Event::Rlimit(RlimitEvent {
+        meta: meta(&event.meta, boot_epoch_offset_ns, container),
+        target_pid: event.target_pid,
+        resource: event.resource,
+        soft: event.soft,
+        hard: event.hard,
+        target_image_path: target.target_image_path,
+        target_unit: target.target_unit,
     })
 }
 
@@ -463,6 +483,31 @@ mod tests {
             resolved.starts_with('/'),
             "expected an absolute path, got {resolved}"
         );
+    }
+
+    #[test]
+    fn rlimit_keeps_the_limits_and_names_the_tool() {
+        let event = wire::RlimitEvent {
+            meta: wire_meta(b"python3"),
+            target_pid: 612,
+            resource: 0,
+            soft: 1,
+            hard: u64::MAX,
+        };
+        let target = SignalParties {
+            target_image_path: Some("/usr/sbin/auditd".to_string()),
+            target_unit: Some("auditd".to_string()),
+            ..SignalParties::default()
+        };
+        let Event::Rlimit(e) = rlimit(&event, 0, target, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.meta.comm, "python3", "meta must stay the caller");
+        assert_eq!(e.target_pid, 612);
+        assert_eq!(e.resource, schema::RLIMIT_CPU);
+        assert_eq!((e.soft, e.hard), (1, u64::MAX));
+        assert_eq!(e.target_unit.as_deref(), Some("auditd"));
+        assert_eq!(e.target_image_path.as_deref(), Some("/usr/sbin/auditd"));
     }
 
     #[test]

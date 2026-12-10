@@ -112,6 +112,7 @@ normal on a quiet site).
 | connect, bind, listen, accept, socket, sendto, recvfrom | eBPF syscall routes | `Connect`, `SocketBind`, ... |
 | DNS queries | uprobe `getaddrinfo`, eBPF UDP/53 capture | `DnsQuery` |
 | mount/umount, kernel modules, `bpf()`, `prctl` capability options | eBPF | `Mount`, `KernelModule`, `Bpf`, `Prctl` |
+| `prlimit64` CPU or address-space limit on a listed security tool | eBPF | `Rlimit` |
 | ptrace, `process_vm_readv/writev`, `memfd_create` | eBPF | `Ptrace`, `ProcessVmRead`, ... |
 | setuid family, capset, setns/unshare | eBPF | `IdentityChange`, `CapSet`, `Namespace` |
 | Signals to the agent or to listed security tools | eBPF `kill`/`tgkill`, `signal_generate` | `Signal` |
