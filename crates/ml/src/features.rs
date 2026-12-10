@@ -1,6 +1,7 @@
-//! Feature extractors — the Rust half of the feature parity seams. Each submodule
-//! mirrors a `ml/synthaea_ml/features/` definition exactly, pinned by a shared golden
-//! fixture (drift is a CI failure on both sides).
+//! Feature extractors: the single definition of every model feature. The training reads
+//! them through `agent ml-features` ([`crate::export`]), so a model is trained on the
+//! numbers this code computes at inference; the golden files in `tests/fixtures/` pin the
+//! values so a change to one is a deliberate change (and a retraining).
 
 pub mod cmdline;
 pub mod common_set;

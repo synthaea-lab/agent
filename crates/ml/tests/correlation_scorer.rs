@@ -35,9 +35,8 @@ fn meta(pid: u32, ts_ns: u64) -> EventMeta {
     }
 }
 
-/// Build an `Event` from one golden event object (same schema as
-/// `synthaea_ml.features.correlation`: `type` in exec/connect/fileopen, `pid`,
-/// `ts_ns`, plus `daddr_v4`/`dport` or `flags`).
+/// Build an `Event` from one golden event object (the flat schema the generator writes:
+/// `type` in exec/connect/fileopen, `pid`, `ts_ns`, plus `daddr_v4`/`dport` or `flags`).
 fn event_from_json(e: &Value) -> Event {
     let pid = e["pid"].as_u64().unwrap() as u32;
     let ts = e["ts_ns"].as_u64().unwrap();

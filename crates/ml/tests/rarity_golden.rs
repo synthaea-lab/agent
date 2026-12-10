@@ -1,20 +1,17 @@
-//! Python/Rust golden parity test for the rarity feature (#640).
+//! Golden test for the rarity feature (#640).
 //!
-//! Consumes `ml/tests/fixtures/rarity_golden.jsonl`, written by
-//! `ml/tests/fixtures/generators/gen_rarity_golden.py` from `rarity.py`. The Python counterpart is
-//! `ml/tests/test_rarity_golden.py`.
+//! Consumes `tests/fixtures/rarity_golden.jsonl`, first written by the Python extractor the ml
+//! repo had and kept here as a snapshot of the values (the training now reads the agent's own
+//! vectors, `agent ml-features rarity`).
 //!
-//! If this breaks, `ml::features::rarity::extract_features` has drifted from the Python
-//! definition: a model trained on the rarity feature would score vectors at inference time it
-//! never saw during training. Fix the divergence, or, if the change is intentional, regenerate
-//! the golden file AND retrain.
+//! If this breaks, `ml::features::rarity::extract_features` changed: a model trained on the
+//! rarity feature was trained on the old values. If the change is intentional, update the
+//! golden file AND retrain.
 
 use std::collections::HashSet;
 
 use ml::features::rarity::{CommonSet, FEATURE_COUNT, FEATURE_NAMES, extract_features};
 use serde_json::Value;
-
-/// In this crate's `tests/fixtures/`.
 
 /// A fixture of this crate's `tests/fixtures/`, pinned here since the Python extractors that
 /// used to generate it are gone.
@@ -85,8 +82,8 @@ fn parity_with_rarity_py() {
             assert_eq!(
                 f64::from(got[i]),
                 expected[i],
-                "feature `{feature_name}` drifted from rarity.py for test case '{name}': \
-                 Rust={} Python={} -- check ml/tests/fixtures/rarity_golden.jsonl",
+                "feature `{feature_name}` drifted for test case '{name}': \
+                 got={} golden={} -- see tests/fixtures/rarity_golden.jsonl",
                 got[i],
                 expected[i],
             );

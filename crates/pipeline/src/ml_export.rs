@@ -16,7 +16,15 @@ use std::{
 
 use correlator::BehaviorVector;
 use schema::Event;
-use serde_json::json;
+use serde::Serialize;
+
+/// One output line: a struct, so the f32 values print in their own shortest form, as every
+/// `ml-features` op does (a `serde_json::Value` would print the f64 they widen to).
+#[derive(Serialize)]
+struct BehaviorRow {
+    pid: u32,
+    vectors: Vec<Vec<f32>>,
+}
 
 /// What a behaviour export read and wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +74,7 @@ pub fn behavior_vectors(
         pids: 0,
     };
     let mut by_pid: BTreeMap<u32, Vec<Event>> = BTreeMap::new();
-    for line in input.lines() {
+    for line in ml::export::capture_lines(input) {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -99,7 +107,7 @@ pub fn behavior_vectors(
             open.push(event);
         }
         vectors.extend(BehaviorVector::from_window(&open).map(|v| v.to_vec()));
-        serde_json::to_writer(&mut out, &json!({ "pid": pid, "vectors": vectors }))?;
+        serde_json::to_writer(&mut out, &BehaviorRow { pid, vectors })?;
         out.write_all(b"\n")?;
         summary.pids += 1;
     }

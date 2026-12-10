@@ -15,14 +15,14 @@ missing or invalid model leaves the agent running without ML evidence.
 Each score can carry a per-feature attribution. Tiers, features, attribution and the
 degraded modes are documented in [docs/detection/ml.md](../../docs/detection/ml.md).
 
-## Feature parity
+## One definition of each feature
 
-Every feature extractor under [`src/features`](src/features.rs) mirrors a Python definition in
-the training pipeline. A model scores correctly only if both sides build the same vector for
-the same input, so each extractor is pinned by a golden fixture that both repositories test
-against. Change a feature on both sides in step, and retrain the model.
-
-`agent ml-features` ([`src/export.rs`](src/export.rs)) writes the `cmdline` and `correlation` vectors for the Python training, so those two no longer need a Python copy; see [docs/detection/ml.md](../../docs/detection/ml.md#export-for-training-agent-ml-features).
+The extractors under [`src/features`](src/features.rs) are the only definition of the model
+features: the training pipeline reads its vectors from the agent through `agent ml-features`
+([`src/export.rs`](src/export.rs), and `pipeline::ml_export` for the behaviour vectors); see
+[docs/detection/ml.md](../../docs/detection/ml.md#export-for-training-agent-ml-features). A
+golden fixture in [`tests/fixtures/`](tests/fixtures) pins each extractor, so a change to a
+feature means updating its golden and retraining the models that read it.
 
 ## Scoring without a runtime
 
@@ -39,8 +39,10 @@ cargo test -p ml
 ```
 
 The integration tests score the fixture models in [`tests/fixtures/`](tests/fixtures) and
-compare features, scores and attributions with golden files produced by the Python pipeline.
-The fixture models are trained on synthetic data: they prove that Rust and Python agree, not
-how well a model detects. Some golden tests read fixtures from a checkout of
-[synthaea-lab/ml](https://github.com/synthaea-lab/ml) next to this repository and skip
-without it.
+compare features, scores and attributions with golden files: the feature goldens are snapshots
+first written by the Python extractors the training used to keep, the score goldens are written
+by onnxruntime (the generators are in the ml repo). The fixture models are trained on synthetic
+data: they prove that Rust and the training runtime agree, not how well a model detects. The
+common-set snapshot goldens are read from a checkout of
+[synthaea-lab/ml](https://github.com/synthaea-lab/ml) next to this repository and skip without
+it.

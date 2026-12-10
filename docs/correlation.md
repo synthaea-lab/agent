@@ -302,9 +302,9 @@ against labelled captures; the ML pipeline's calibration step regenerates the bo
 `log_likelihood_ratio`, and the suspicious-path list mirrors the one in `crates/ml`.
 Treat both as a parity seam.
 
-Where the Rust vector and the ml mirror
-(`synthaea_ml.features.behavior.extract_behavior_features`) disagree, Rust is the
-runtime reference, because the Bayes filter runs on it
+The calibration reads these vectors from the agent (`agent ml-features behavior`), so there is
+no second copy to disagree with. Where the Rust vector and the Python copy the ml repo used to
+keep disagreed, Rust was the reference, because the Bayes filter runs on it
 ([agent#203](https://github.com/synthaea-lab/agent/issues/203)): any IPv6 destination
 outside loopback, `::`, `fe80::/10`, `fc00::/7` and `ff00::/8` is external (this also
 covers ranges that are not globally routable, such as NAT64 `64:ff9b::/96` and

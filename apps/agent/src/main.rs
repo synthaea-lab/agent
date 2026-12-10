@@ -883,11 +883,6 @@ fn run_ml_features(kind: MlFeaturesKind) -> anyhow::Result<()> {
                 "ml-features: {} events ({} modeled, {} lines skipped) -> {} records",
                 summary.events, summary.modeled, summary.skipped_lines, summary.records
             );
-            anyhow::ensure!(
-                summary.modeled > 0,
-                "no usable events in {}",
-                events.display()
-            );
         }
         MlFeaturesKind::Behavior { events, window } => {
             let summary = pipeline::ml_export::behavior_vectors(
@@ -899,7 +894,6 @@ fn run_ml_features(kind: MlFeaturesKind) -> anyhow::Result<()> {
                 "ml-features: {} events ({} used, {} lines skipped) -> {} processes",
                 summary.events, summary.used, summary.skipped_lines, summary.pids
             );
-            anyhow::ensure!(summary.used > 0, "no usable events in {}", events.display());
         }
         MlFeaturesKind::Correlation {
             events,
@@ -915,11 +909,6 @@ fn run_ml_features(kind: MlFeaturesKind) -> anyhow::Result<()> {
             eprintln!(
                 "ml-features: {} events ({} modeled, {} lines skipped) -> {} vectors",
                 summary.events, summary.modeled, summary.skipped_lines, summary.vectors
-            );
-            anyhow::ensure!(
-                summary.modeled > 0,
-                "no usable events in {}",
-                events.display()
             );
         }
     }

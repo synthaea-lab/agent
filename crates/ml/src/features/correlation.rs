@@ -1,5 +1,6 @@
 //! Correlation features for the T2 behaviour scorer — the "multi-events per pid"
-//! vector, Rust mirror of `ml/synthaea_ml/features/correlation.py`.
+//! vector. The only definition: the training reads it through `agent ml-features correlation`
+//! and `incarnations`, pinned by `tests/fixtures/capture_correlation_golden.jsonl`.
 //!
 //! A second, complementary signal to [`super::cmdline`], never merged into one model
 //! (2026-08-27 decision): the two vectors differ in temporal availability (a cmdline
@@ -28,7 +29,7 @@ fn is_file_write(event: &Event) -> bool {
     }
 }
 
-/// Feature names in output order — must match `correlation.py::FEATURE_NAMES`.
+/// Feature names in output order — must match the ONNX model's input layout.
 pub const FEATURE_NAMES: [&str; 8] = [
     "spawn_count",
     "connect_count",
@@ -60,8 +61,8 @@ pub(crate) fn is_modeled(event: &Event) -> bool {
 }
 
 /// The 8-feature correlation vector for `pid` over the bus's current window, in
-/// [`FEATURE_NAMES`] order. Pid filtering happens here (mirror of the Python side
-/// taking the whole window), via [`EventBus::events_for_pid`].
+/// [`FEATURE_NAMES`] order. Pid filtering happens here (the caller hands over the whole
+/// window), via [`EventBus::events_for_pid`].
 #[must_use]
 pub fn extract_features(bus: &EventBus, pid: u32, generation: Option<u64>) -> [f32; 8] {
     let events: Vec<&Event> = bus

@@ -1,5 +1,4 @@
-//! The rarity feature: is the executed image on this fleet's common set? The Rust mirror of
-//! `ml/synthaea_ml/features/rarity.py` (issue #640).
+//! The rarity feature: is the executed image on this fleet's common set? (issue #640).
 //!
 //! The fleet-prevalence design: the server publishes, per tenant, a **common-set snapshot** (the
 //! image hashes seen
@@ -14,10 +13,8 @@
 //! - `image_in_common_set`: 1.0 when known and the hash is in the common set, else 0.0. Only
 //!   meaningful when `rarity_known` is 1.0.
 //!
-//! This is a parity seam like the others: a model trained on the Python vectors only scores
-//! consistently here if both sides produce the identical vector. It is locked by
-//! `ml/tests/fixtures/rarity_golden.jsonl`, checked from Rust (`tests/rarity_golden.rs`) and
-//! Python (`ml/tests/test_rarity_golden.py`).
+//! The only definition: the training reads these vectors through `agent ml-features rarity`.
+//! `tests/fixtures/rarity_golden.jsonl` pins the values (`tests/rarity_golden.rs`).
 //!
 //! The snapshot's wire format is not this module's concern: the extractor takes a [`CommonSet`],
 //! a membership test plus the number of hosts the snapshot covered, so it does not depend on how
@@ -26,7 +23,7 @@
 //! coverage, the cadence and the filter's false-positive rate are left to calibration on lab
 //! data.
 
-/// Feature names, in vector order. See `rarity.py::FEATURE_NAMES` -- keep in sync.
+/// Feature names, in vector order.
 pub const FEATURE_NAMES: [&str; 2] = ["rarity_known", "image_in_common_set"];
 
 /// Length of the vector [`extract_features`] returns.
@@ -48,7 +45,8 @@ pub trait CommonSet {
 /// The key the server's counters use: 64 lowercase hex characters after trimming surrounding
 /// whitespace and lowercasing, else `None`.
 ///
-/// Mirrors `rarity.py::normalize_sha256`, including what Python's `str.strip()` treats as
+/// Mirrors `normalize_sha256` in the ml repo's `synthaea_ml/data/common_set.py` (which keys the
+/// point-in-time snapshots of the training set), including what Python's `str.strip()` treats as
 /// whitespace: the Unicode `White_Space` property plus the four ASCII separators U+001C..U+001F.
 #[must_use]
 pub fn normalize_sha256(value: &str) -> Option<String> {

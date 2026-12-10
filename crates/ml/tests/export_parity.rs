@@ -1,6 +1,5 @@
-//! `agent ml-features` against the Python goldens that used to pin a second copy of the
-//! extractors: the export must give the numbers the Python side computed, so a dataset built
-//! through it is the dataset the models were trained on.
+//! `agent ml-features` against the goldens of the extractors: the export must give the numbers
+//! the scorer computes, so a dataset built through it is what the models see at inference.
 //!
 //! The fixtures are this crate's own (`tests/fixtures/`), pinned since the Python extractors that
 //! generated them are gone.

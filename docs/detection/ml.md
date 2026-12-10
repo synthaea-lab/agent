@@ -24,16 +24,16 @@ and are never merged into one vector.
 
 ## Feature extractors and parity
 
-Each extractor in [`features/`](../../crates/ml/src/features.rs) mirrors one Python definition
-in `synthaea_ml/features/`. A model trained on Python vectors scores correctly only if Rust
-builds the same vector for the same input, so **each extractor is a parity seam pinned by a
-golden fixture that both sides test against**. Changing a feature on one side without the other,
-and without retraining, silently breaks the model.
+Each extractor in [`features/`](../../crates/ml/src/features.rs) is the **only** definition of
+its features: the training pipeline asks the agent for its vectors (`agent ml-features`, below)
+instead of keeping a Python copy. A golden fixture in `crates/ml/tests/fixtures/` pins each one,
+so a change to a feature is a deliberate change: update the golden and retrain the models that
+read it, or they score vectors they were never trained on.
 
 | Module | Features | Golden test |
 | --- | --- | --- |
 | [`cmdline`](../../crates/ml/src/features/cmdline.rs) | `length`, `entropy`, `suspicious_token_count`, `token_count`, `max_token_length`, `shell_metachar_count`, `digit_ratio`, `is_suspicious_win_path`, `is_legit_win_path` | [`features_golden.rs`](../../crates/ml/tests/features_golden.rs) |
-| [`correlation`](../../crates/ml/src/features/correlation.rs) | `spawn_count`, `connect_count`, `filewrite_count`, `unique_daddr_count`, `unique_dport_count`, `has_full_chain`, `span_s`, `event_count` | [`capture_parity.rs`](../../crates/ml/tests/capture_parity.rs) (a real capture against the Python aggregator) |
+| [`correlation`](../../crates/ml/src/features/correlation.rs) | `spawn_count`, `connect_count`, `filewrite_count`, `unique_daddr_count`, `unique_dport_count`, `has_full_chain`, `span_s`, `event_count` | [`capture_parity.rs`](../../crates/ml/tests/capture_parity.rs) (a real capture) |
 | [`t1`](../../crates/ml/src/features/t1.rs) | cmdline (9) then correlation (8) | [`t1_golden.rs`](../../crates/ml/tests/t1_golden.rs) |
 | [`lineage`](../../crates/ml/src/features/lineage.rs) | 6 parent-lineage flags | [`lineage_golden.rs`](../../crates/ml/tests/lineage_golden.rs) |
 | [`rarity`](../../crates/ml/src/features/rarity.rs) | `rarity_known`, `image_in_common_set` | [`rarity_golden.rs`](../../crates/ml/tests/rarity_golden.rs) |
@@ -42,11 +42,14 @@ and without retraining, silently breaks the model.
 Notes on the definitions:
 
 - **Command line.** The input is `ExecEvent::cmdline` with argv joined by `\0`, exactly as the
-  training side joins it. The token and path lists are copied verbatim from Python. They are a
+  training side joins it (`ml_cmdline_from_record`). The token and path lists came verbatim from
+  the Python extractor the training had. The entropy is summed in f64 over the characters in a
+  fixed order and rounded once to f32: it used to be summed in f32 in `HashMap` order, which
+  changed its last bit from one call to the next. They are a
   known weakness (an attacker who reads them can avoid them, as with a static rule), and
   replacing them with hashed n-grams is future work.
 - **Correlation.** Only process spawns, outbound connects, file opens and netlink flows count,
-  because those are the event types the Python aggregator keeps. `span_s` and `event_count`
+  because those are the event types the T2 training set has always counted. `span_s` and `event_count`
   are computed over the same subset. Counting a `DnsQuery` would inflate both relative to the
   training vectors.
 - **Incarnations.** T1 and T2 read events through `EventBus::events_for_pid(pid, generation)`.
@@ -58,34 +61,54 @@ Notes on the definitions:
   parent is judged by rules instead: a web or database service spawning a shell
   (`check_web_server_spawns_shell`) and an Office or PDF application spawning an interpreter
   (`check_parent_suspect`), both in [`state.rs`](../../crates/rules/src/state.rs). The
-  `lineage` extractor stays, parity-tested, so the measurement can be repeated.
+  `lineage` extractor stays, golden-tested, so the measurement can be repeated.
 
 ### Export for training: `agent ml-features`
 
-The training pipeline should not keep a second copy of each extractor, so the agent exports its
-own: `agent ml-features` reads files or the standard input and writes JSON Lines, and needs
-no configuration file (the training machine has no install).
+The training pipeline reads every feature from the agent rather than from a second copy of the
+extractors: `agent ml-features` reads files or the standard input and writes JSON Lines, and
+needs no configuration file (the training machine has no install). The ml repo calls it through
+`synthaea_ml.rust_features`, with the binary named by `$SYNTHAEA_AGENT` or found on the `PATH`.
 
 | Command | Input | Output |
 | --- | --- | --- |
-| `agent ml-features cmdline` | one JSON string per line (argv separated by NUL) | one 9-number array per line |
-| `agent ml-features correlation --events events.jsonl [--window 60] [--min-events 1]` | a capture as `run --events` records it | one `{pid, features, feature_names}` line per process, over its window at its last event |
+| `cmdline` | one JSON string per line (argv separated by NUL) | one 9-number array per line |
+| `lineage` | one `{parent_comm?, parent_image_path?}` per line | one 6-number array per line |
+| `rarity --snapshots FILE` | one `{sha256, snapshot, min_hosts}` per line; the file holds `{id, hosts_covered, common}` lines | one 2-number array per line |
+| `correlation --events F [--window 60] [--min-events 1]` | a capture as `run --events` records it | one `{pid, features, feature_names}` per process, over its window at its last event |
+| `incarnations --events F [--window S] [--min-events 1] [--require-exec]` | a capture | one record per `(pid, process_generation)`: the exec's fields, `correlation_features` and the 17 T1 `features` |
+| `behavior --events F [--window 60]` | a capture | one `{pid, vectors}` per process: the Bayes filter's 9-feature vectors, one per window |
+| `names` | nothing | the feature names of every vector and the lineage word lists |
 
-The `correlation` window is the Python aggregator's: `cutoff = last_ts - window`, events with
-`ts >= cutoff` kept, only exec, connect, file-open and network-flow events counted. Values are
-`f32`, the precision the model is scored in. Measured on the 97 lab captures of 2026-12-10: 5,542
-vectors and 3,402 distinct command lines, no difference from the Python extractors beyond `1e-4`
-relative. [`export_parity.rs`](../../crates/ml/tests/export_parity.rs) pins the same on the
-fixtures.
+The line-oriented ops (`cmdline`, `lineage`, `rarity`) flush each answer, so the robustness
+evaluation keeps one child process open and asks one string at a time.
 
-Only `cmdline` and `correlation` are exported so far. The T1, lineage, rarity and behaviour
-extractors are still Python in the training pipeline, with their golden fixtures. Dropping them,
-and regenerating the datasets, means retraining every model, which waits on the decision about
-the ML term (agent#465).
+- **Windows.** `correlation` cuts `last_ts - window` at a pid's last event. `incarnations` with
+  `--window` ends the window at the incarnation's last event, keeps every event of the pid from
+  then on and reads the incarnation out of it (the T1 training set). Without `--window` an
+  incarnation is all of its own events (the robustness evaluation). `behavior` opens a window at
+  a process's first event and closes it at the first event more than `window` later.
+- **Precision.** Values are written as `f32`, the precision the model is scored in, in their
+  shortest form (`2.5216405`, not the f64 they widen to).
+- **Bad input.** A capture line that is not a `schema::Event` is skipped and counted on stderr; a
+  byte that is not UTF-8 is replaced (U+FFFD) and the line kept. A line-oriented op stops at a
+  line it cannot parse and names its number. An empty capture gives no output and exit status 0.
 
-The golden fixtures live in the `ml` sibling repo and are read through the
-[`siblings`](../../crates/siblings/src/lib.rs) crate. The tolerance is `1e-4` relative: Python
-computes in f64 and Rust in f32.
+Measured on the 97 lab captures of 2026-12-10 against the Python extractors the training used to
+keep, before they were deleted: 5,542 correlation vectors, 3,402 distinct command lines, 590
+lineage cases, the 25 rarity cases and 5,183 incarnation records, with no difference beyond
+`1e-4` relative. The 11,350 behaviour vectors differed in one place: Rust's `is_suspicious_path`
+also flags `/tmp/`, `/var/tmp/` and `/dev/shm/`, which the Python copy did not (44 vectors). The
+Bayes filter runs on the Rust definition, so the LLR table calibrated on the Python vectors was
+calibrated on a different feature 5; re-running `calibrate_llr` fixes it.
+
+The golden fixtures are this crate's own (`crates/ml/tests/fixtures/`, and
+`crates/correlator/tests/fixtures/behavior_golden.jsonl`): first written by the Python
+extractors, they are kept as snapshots of the values. The tolerance is `1e-4` relative: the
+goldens are f64 and the extractors compute in f32. [`export_parity.rs`](../../crates/ml/tests/export_parity.rs)
+checks the export against the same goldens. Only the common-set snapshot golden, which the
+server's builder writes, is still read from the `ml` sibling repo through the
+[`siblings`](../../crates/siblings/src/lib.rs) crate.
 
 ## Scoring
 

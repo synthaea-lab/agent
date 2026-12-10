@@ -15,8 +15,6 @@ use ml::{
 };
 use schema::Event;
 
-/// In this crate's `tests/fixtures/`.
-
 /// A fixture of this crate's `tests/fixtures/`, pinned here since the Python extractors that
 /// used to generate it are gone.
 fn fixture(path: &str) -> String {

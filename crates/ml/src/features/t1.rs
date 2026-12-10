@@ -1,5 +1,5 @@
-//! The T1 behavior vector: cmdline (9) + correlation (8) = 17 features, in that order.
-//! The Rust mirror of `ml/synthaea_ml/features/t1.py` (issue #617).
+//! The T1 behavior vector: cmdline (9) + correlation (8) = 17 features, in that order
+//! (issue #617).
 //!
 //! **No lineage block**: six lineage columns were measured on real lab captures
 //! and made the forest worse for the attacks whose parent is ordinary. The parent is judged
@@ -13,9 +13,9 @@
 //! counts nor the command line that is scored (#590): two known, different generations never
 //! mix, a missing stamp keeps the pid-only behavior.
 //!
-//! A parity seam like the other extractors: `ml/tests/fixtures/t1_golden.jsonl` is
-//! produced by Python (`gen_t1_golden.py`) and checked from both sides. A T1 model
-//! trained on the Python vectors only scores consistently here if they match.
+//! The training reads the same vectors through `agent ml-features incarnations`, which builds
+//! them from each incarnation's exec and window. `tests/fixtures/t1_golden.jsonl` pins the
+//! values (`tests/t1_golden.rs`, and `tests/export_parity.rs` for the export).
 
 use event_window::EventBus;
 use schema::{Event, ExecEvent};

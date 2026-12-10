@@ -1,10 +1,8 @@
-//! Lineage features for process parent-child relationship scoring — the Rust mirror of
-//! `ml/synthaea_ml/features/lineage.py`.
+//! Lineage features for process parent-child relationship scoring.
 //!
-//! This is a parity seam: a model trained on the Python vectors only scores consistently
-//! here if both sides produce the identical vector for the same `ExecEvent` (same `parent_comm`,
-//! `parent_image_path` values). The pairing is locked by `ml/tests/fixtures/lineage_golden.jsonl`,
-//! checked from Rust (this crate's golden test) and Python (`ml/tests/test_lineage_golden.py`).
+//! The only definition: the training reads these vectors through `agent ml-features lineage`
+//! (`parent_comm`, `parent_image_path`). `tests/fixtures/lineage_golden.jsonl` pins the values
+//! (`tests/lineage_golden.rs`).
 //!
 //! These features raise evasion cost: an attacker can rewrite any single command line cheaply,
 //! but producing a normal-looking process lineage is drastically more expensive. Classic

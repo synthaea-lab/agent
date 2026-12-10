@@ -1,22 +1,19 @@
-//! Python/Rust parity for the T1 behavior vector (issue #617).
+//! Golden test for the T1 behavior vector (issue #617).
 //!
-//! Consumes `ml/tests/fixtures/t1_events.jsonl` (the agent's wire format) and
-//! `ml/tests/fixtures/t1_golden.jsonl` (`{pid, process_generation, features[17]}` per
-//! incarnation), both written by `ml/tests/fixtures/generators/gen_t1_golden.py`. The Python
-//! counterpart is `ml/tests/test_t1_parity.py`.
+//! Consumes `tests/fixtures/t1_events.jsonl` (the agent's wire format) and
+//! `tests/fixtures/t1_golden.jsonl` (`{pid, process_generation, features[17]}` per incarnation),
+//! first written by the Python extractor the ml repo had and kept here as a snapshot of the
+//! values (the training now reads the agent's own vectors, `agent ml-features incarnations`).
 //!
-//! A break here means `ml::features::t1` (or one of the three blocks it assembles, or the
-//! `EventBus` incarnation filter) has drifted from `synthaea_ml.features.t1`: a T1 model
-//! would score vectors it never saw in training. Fix the divergence, or, if the change is
-//! intentional, regenerate the fixtures AND retrain.
+//! A break here means `ml::features::t1` (or one of the blocks it assembles, or the
+//! `EventBus` incarnation filter) changed: a T1 model was trained on the old vectors. If the
+//! change is intentional, update the fixtures AND retrain.
 
 use std::time::Duration;
 
 use event_window::EventBus;
 use ml::features::t1::{FEATURE_COUNT, FEATURE_NAMES, extract_features};
 use schema::Event;
-
-/// In this crate's `tests/fixtures/`.
 
 /// A fixture of this crate's `tests/fixtures/`, pinned here since the Python extractors that
 /// used to generate it are gone.
