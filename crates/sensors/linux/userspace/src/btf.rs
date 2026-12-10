@@ -225,6 +225,39 @@ fn parse_open_cwd_offsets(data: &[u8]) -> Result<OpenCwdOffsets, BtfError> {
     })
 }
 
+/// Byte offsets the open filter needs to tell whether a relative open's directory descriptor is
+/// on sysfs (agent#334): `current->files->fdt->fd[dfd]->f_inode->i_sb->s_magic`, with
+/// `fdtable.max_fds` to bound the index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SysfsOpenOffsets {
+    pub(crate) task_files: u32,
+    pub(crate) files_fdt: u32,
+    pub(crate) fdt_max_fds: u32,
+    pub(crate) fdt_fd: u32,
+    pub(crate) file_inode: u32,
+    pub(crate) inode_sb: u32,
+    pub(crate) sb_magic: u32,
+}
+
+/// Reads `/sys/kernel/btf/vmlinux` for the open filter's sysfs fields.
+pub(crate) fn read_sysfs_open_offsets()
+-> Result<SysfsOpenOffsets, Box<dyn std::error::Error + Send + Sync>> {
+    read_kernel_btf(parse_sysfs_open_offsets)
+}
+
+fn parse_sysfs_open_offsets(data: &[u8]) -> Result<SysfsOpenOffsets, BtfError> {
+    let table = TypeTable::parse(data)?;
+    Ok(SysfsOpenOffsets {
+        task_files: table.required_member_offset("task_struct", "files")?,
+        files_fdt: table.required_member_offset("files_struct", "fdt")?,
+        fdt_max_fds: table.required_member_offset("fdtable", "max_fds")?,
+        fdt_fd: table.required_member_offset("fdtable", "fd")?,
+        file_inode: table.required_member_offset("file", "f_inode")?,
+        inode_sb: table.required_member_offset("inode", "i_sb")?,
+        sb_magic: table.required_member_offset("super_block", "s_magic")?,
+    })
+}
+
 /// Byte offsets the exec probe needs to copy argv at `sched_process_exec` (<https://github.com/synthaea-lab/agent/issues/48>): the task's
 /// `mm` pointer and the bounds of the argument strings in it (`mm_struct` keeps them inside an
 /// anonymous struct, which `member_offset` looks through).
@@ -870,6 +903,19 @@ mod tests {
             // `struct fs_struct { ...; struct path root, pwd; }`: two `struct path`s (two pointers
             // each) side by side.
             assert_eq!(offsets.fs_pwd, offsets.fs_root + 16);
+        }
+    }
+
+    #[test]
+    fn parses_running_kernel_sysfs_open_offsets_when_available() {
+        if Path::new("/sys/kernel/btf/vmlinux").exists() {
+            let offsets = read_sysfs_open_offsets().expect("running kernel BTF has them");
+            // `struct fdtable { unsigned int max_fds; struct file __rcu **fd; ... }`.
+            assert_eq!(offsets.fdt_max_fds, 0);
+            assert_eq!(offsets.fdt_fd, 8);
+            assert!(offsets.task_files < 8192 && offsets.files_fdt < 256);
+            assert!(offsets.file_inode < 256 && offsets.inode_sb < 256);
+            assert!(offsets.sb_magic < 256);
         }
     }
 
