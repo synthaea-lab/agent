@@ -89,7 +89,7 @@ struct CorrelationRow<'a> {
 /// Writes the 9 command-line features of every input line.
 ///
 /// # Errors
-/// [`ExportError::BadCmdline`] on a line that is not a JSON string, and I/O failures.
+/// [`ExportError::BadLine`] on a line that is not a JSON string, and I/O failures.
 pub fn cmdline_vectors(input: impl BufRead, mut out: impl Write) -> Result<usize, ExportError> {
     let mut written = 0;
     for (index, line) in input.lines().enumerate() {
@@ -385,7 +385,7 @@ struct ParentFields {
 /// Writes the 6 lineage features of every input line (`{parent_comm?, parent_image_path?}`).
 ///
 /// # Errors
-/// [`ExportError::BadCmdline`] on a line that is not such an object (the variant is shared with
+/// [`ExportError::BadLine`] on a line that is not such an object (the variant is shared with
 /// [`cmdline_vectors`]), and I/O failures.
 pub fn lineage_vectors(input: impl BufRead, mut out: impl Write) -> Result<usize, ExportError> {
     let mut written = 0;
