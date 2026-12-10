@@ -66,7 +66,7 @@ fn metadata(threshold: f32, min: f32, max: f32) -> Vec<u8> {
 
 #[test]
 fn scores_match_onnxruntime_reference() {
-    let mut scorer = BehaviorScorer::from_onnx_bytes(MODEL).expect("fixture model loads");
+    let scorer = BehaviorScorer::from_onnx_bytes(MODEL).expect("fixture model loads");
     let Some(bus) = bus() else { return };
     let (mut scored, mut unscored) = (0, 0);
     for case in cases() {
@@ -102,7 +102,7 @@ fn scores_match_onnxruntime_reference() {
 
 #[test]
 fn a_recycled_pid_is_scored_as_its_own_incarnation() {
-    let mut scorer = BehaviorScorer::from_onnx_bytes(MODEL).unwrap();
+    let scorer = BehaviorScorer::from_onnx_bytes(MODEL).unwrap();
     let Some(bus) = bus() else { return };
     let first = scorer.score(&bus, 100, Some(1)).unwrap().unwrap();
     let second = scorer.score(&bus, 100, Some(2)).unwrap().unwrap();
@@ -116,7 +116,7 @@ fn a_recycled_pid_is_scored_as_its_own_incarnation() {
 #[test]
 fn the_conformal_threshold_keeps_only_anomalous_scores() {
     let meta = metadata(0.0, f32::MIN, f32::MAX);
-    let mut scorer = BehaviorScorer::from_onnx_bytes_with_metadata(MODEL, Some(&meta)).unwrap();
+    let scorer = BehaviorScorer::from_onnx_bytes_with_metadata(MODEL, Some(&meta)).unwrap();
     let Some(bus) = bus() else { return };
     assert!(
         scorer.score(&bus, 100, Some(1)).unwrap().is_some(),
@@ -137,7 +137,7 @@ fn the_conformal_threshold_keeps_only_anomalous_scores() {
 #[test]
 fn an_out_of_bounds_vector_is_an_error_not_a_score() {
     let meta = metadata(0.0, -0.5, 0.5);
-    let mut scorer = BehaviorScorer::from_onnx_bytes_with_metadata(MODEL, Some(&meta)).unwrap();
+    let scorer = BehaviorScorer::from_onnx_bytes_with_metadata(MODEL, Some(&meta)).unwrap();
     let Some(bus) = bus() else { return };
     let err = scorer.score(&bus, 100, Some(1)).unwrap_err();
     assert!(
@@ -148,7 +148,7 @@ fn an_out_of_bounds_vector_is_an_error_not_a_score() {
 
 #[test]
 fn score_explained_agrees_with_score_and_attributes_t1_features() {
-    let mut scorer = BehaviorScorer::from_onnx_bytes(MODEL).unwrap();
+    let scorer = BehaviorScorer::from_onnx_bytes(MODEL).unwrap();
     let Some(bus) = bus() else { return };
     for case in cases().into_iter().filter(|c| c.score.is_some()) {
         let bare = scorer

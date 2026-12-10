@@ -91,11 +91,6 @@ Live status and ordering are on the [project board](https://github.com/orgs/synt
 - Policy-gated automated kill on BAYES crossing, with kill shield and observe-only default (partial, Response). See [lifecycle.md#5-automated-response](lifecycle.md#5-automated-response).
 - Fail-closed kill guard for response actions (partial, Security model). See [security-model.md#response-actions-fail-closed-guards](security-model.md#response-actions-fail-closed-guards).
 
-### [#53](https://github.com/synthaea-lab/agent/issues/53) agent: default dev build does not link on Debian 12 / Ubuntu 22.04 (prebuilt ONNX Runtime needs libstdc++ from GCC ≥ 13)
-
-- Static onnxruntime release build; dev build portability (partial, On-device ML). See [detection/ml.md#build](detection/ml.md#build).
-- Default development build links on older glibc distributions (partial, CI and development). See [development.md#building](development.md#building).
-
 ### [#58](https://github.com/synthaea-lab/agent/issues/58) Windows driver attestation signing (split from #27)
 
 - Production (attestation) driver signing (planned, Minifilter). See [sensors/windows/minifilter.md#building-and-running](sensors/windows/minifilter.md#building-and-running).

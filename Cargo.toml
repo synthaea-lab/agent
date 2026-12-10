@@ -185,12 +185,6 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "io-util", "
 # is already a transitive dep via `rustls`, avoiding a second signature
 # implementation in the workspace.
 ring = "0.17"
-# ONNX Runtime for on-device inference. Pinned RC — ort 2.0 is the first
-# line to support the ai.onnx.ml tree ops our models use; used only by `crates/ml`.
-# Workspace config: default-features = false (no auto-download).
-# The ml crate's default "dynamic-onnx" feature re-enables download-binaries for dev builds.
-# Production builds: cargo build --no-default-features (static linking per the model-delivery design).
-ort = { version = "=2.0.0-rc.15", default-features = false }
 
 [workspace.metadata.deb]
 # Shared .deb packaging configuration (issue #36)

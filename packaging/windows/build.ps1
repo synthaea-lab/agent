@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Requires a release build already on disk, WITHOUT the public test signing key
-    (cargo build --release --no-default-features --features agent/dynamic-onnx
+    (cargo build --release --no-default-features
     -p agent -p watchdog, from the repo root, https://github.com/synthaea-lab/agent/issues/43) and WiX v3 installed -
     see README.md in this directory for the install command. The script refuses
     to build the MSI from binaries that carry the test key. Not idempotent in a meaningful
@@ -22,7 +22,7 @@ $release = Join-Path $repoRoot "target\release"
 foreach ($exe in @("agent.exe", "watchdog.exe")) {
     $path = Join-Path $release $exe
     if (-not (Test-Path $path)) {
-        throw "missing $path - run: cargo build --release --no-default-features --features agent/dynamic-onnx -p agent -p watchdog"
+        throw "missing $path - run: cargo build --release --no-default-features -p agent -p watchdog"
     }
 }
 
@@ -41,7 +41,7 @@ foreach ($exe in @("agent.exe", "watchdog.exe")) {
     }
     $text = $latin1.GetString([System.IO.File]::ReadAllBytes($path))
     if ($text.Contains($testKeyMarker)) {
-        throw "$path carries the public test signing key set. Rebuild without default features: cargo build --release --no-default-features --features agent/dynamic-onnx -p agent -p watchdog"
+        throw "$path carries the public test signing key set. Rebuild without default features: cargo build --release --no-default-features -p agent -p watchdog"
     }
 }
 

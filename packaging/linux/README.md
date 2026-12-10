@@ -38,9 +38,7 @@ installed.
 
 The `.deb` is built on an x86_64 Alpine host provisioned with
 [`alpine-toolchain.sh`](../toolchain/alpine-toolchain.sh). The binaries are static, so one
-package runs on any x86_64 Debian or Ubuntu release. The first run builds ONNX Runtime from
-source, which takes several gigabytes of disk and a long time; point `ORT_LIB_LOCATION` at
-an existing musl static build to skip it.
+package runs on any x86_64 Debian or Ubuntu release.
 
 ```sh
 ./packaging/linux/build-deb.sh
@@ -49,17 +47,13 @@ an existing musl static build to skip it.
 The package is written to `target/debian/synthaea-agent_<version>-1_amd64.deb`.
 
 The `.apk` is built on the same kind of host, as a user in the `abuild` group with a signing
-key (`abuild-keygen -a -i`), and with `ORT_LIB_LOCATION` pointing at a static ONNX Runtime
-build:
+key (`abuild-keygen -a -i`):
 
 ```sh
-./packaging/toolchain/build-onnxruntime-static.sh
-export ORT_LIB_LOCATION="$PWD/onnxruntime/build/Linux/Release"
 cd packaging/linux/alpine && abuild -r
 ```
 
-The `.rpm` is built on a Fedora or RHEL host with `rpm-build` and a Rust toolchain. It links
-ONNX Runtime dynamically.
+The `.rpm` is built on a Fedora or RHEL host with `rpm-build` and a Rust toolchain.
 
 ```sh
 ./packaging/linux/build-rpm.sh

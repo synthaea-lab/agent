@@ -657,9 +657,9 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| Debian / Ubuntu (x86_64) | \`$deb\` | Package: static musl agent, watchdog and \`synthaea-ctl\`, systemd unit. Installed and started on Ubuntu 22.04 / Debian 12 in CI. |"
             echo "| Alpine (x86_64) | \`$apk\` | Package with an OpenRC service. Signed only by a throwaway build key: install with \`--allow-untrusted\`. |"
-            echo "| Windows (x86_64) | \`$exe\` | The agent executable alone (static ONNX Runtime), **not an installer**: no watchdog, no service registration. $(status "$WINDOWS_SIGNED" "Authenticode-signed.") |"
+            echo "| Windows (x86_64) | \`$exe\` | The agent executable alone, **not an installer**: no watchdog, no service registration. $(status "$WINDOWS_SIGNED" "Authenticode-signed.") |"
             for t in dist/*-macos-*.tar.gz; do
-              echo "| macOS ($(basename "$t" .tar.gz | sed 's/.*-macos-//')) | \`$(basename "$t")\` | The agent executable alone (static ONNX Runtime), **not a .pkg**. $(status "$MACOS_SIGNED" "Developer ID signed and notarized.") Endpoint Security sensors need an Apple entitlement this build does not have. |"
+              echo "| macOS ($(basename "$t" .tar.gz | sed 's/.*-macos-//')) | \`$(basename "$t")\` | The agent executable alone, **not a .pkg**. $(status "$MACOS_SIGNED" "Developer ID signed and notarized.") Endpoint Security sensors need an Apple entitlement this build does not have. |"
             done
             echo "| all | \`synthaea-{agent,watchdog,cli}-$VERSION.cdx.json\` | CycloneDX SBOM of each binary (packaged feature set, every target). |"
             echo

@@ -1,14 +1,13 @@
-//! On-device ML scoring: runs an Isolation Forest (ONNX) through onnxruntime
-//! (`ort`, statically linked — the model-delivery design) and pairs every score with the
-//! per-feature
-//! attribution from [`crate::forest`], so a detection is never a bare number
-//! (`docs/detection/ml.md`).
+//! On-device ML scoring: scores an Isolation Forest (ONNX) by walking its trees
+//! ([`Forest::score`]) and pairs every score with the per-feature attribution from
+//! [`crate::forest`], so a detection is never a bare number (`docs/detection/ml.md`).
 //!
 //! A model is loaded as data from the update channel, never embedded
-//! ([`CmdlineScorer::from_onnx_bytes`]). One model file feeds both paths: `ort`
-//! executes the graph for the score, and the same bytes are parsed into a [`Forest`]
-//! for attribution — so the explanation always describes the model that produced the
-//! score.
+//! ([`CmdlineScorer::from_onnx_bytes`]). The ONNX file is the exchange format with the
+//! training side and no ONNX runtime executes it: the same bytes are parsed once into a
+//! [`Forest`], which gives both the score and its attribution, so the explanation always
+//! describes the model that produced the score. `tests/forest_score_parity.rs` pins the
+//! forest's score against onnxruntime.
 //!
 //! - [`CmdlineScorer`] (T0) scores one command line the instant an `Exec` arrives;
 //! - [`behavior::BehaviorScorer`] (T1) scores one process incarnation's 17-feature
@@ -20,13 +19,6 @@
 pub mod behavior;
 pub mod correlation;
 
-use std::sync::OnceLock;
-
-use ort::{
-    environment::Environment,
-    session::{Session, builder::SessionBuilder},
-    value::Tensor,
-};
 use serde::Deserialize;
 
 use crate::{
@@ -35,25 +27,26 @@ use crate::{
     forest::{Forest, ParseError},
 };
 
-/// ort allows one environment per process and every session borrows it, so the three
-/// scorers share this one, created on first use.
-fn session_builder() -> Result<SessionBuilder, ort::Error> {
-    static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
-    let env = ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()));
-    match env {
-        Ok(env) => Session::builder(env),
-        Err(msg) => Err(ort::Error::new(msg.clone())),
+/// Parses a model into the forest that scores it, refusing one whose score head the
+/// forest cannot reproduce: a scorer must never fall back to a different arithmetic than
+/// the graph it was trained with.
+fn load_forest(model: &[u8]) -> Result<Forest, ScorerError> {
+    let forest = Forest::from_onnx_bytes(model)?;
+    if !forest.can_score() {
+        return Err(ParseError::Unsupported(
+            "score head is not the skl2onnx isolation-forest shape",
+        )
+        .into());
     }
+    Ok(forest)
 }
 
 /// Model artifacts arrive from the update channel; loading and inference must surface
 /// errors, never panic.
 #[derive(Debug, thiserror::Error)]
 pub enum ScorerError {
-    /// onnxruntime failed to load the model or run inference.
-    #[error("onnxruntime error: {0}")]
-    Runtime(#[from] ort::Error),
-    /// The model file could not be parsed for attribution.
+    /// The model file could not be parsed, or its tree structure or score head is not one
+    /// the forest reproduces.
     #[error(transparent)]
     Parse(#[from] ParseError),
     /// The model's input width disagrees with the scorer's feature space — a sign the
@@ -65,9 +58,6 @@ pub enum ScorerError {
         /// Number of features the extractor produces.
         extractor: usize,
     },
-    /// The `scores` output was missing or empty.
-    #[error("model produced no score")]
-    NoScore,
     /// Input feature outside training bounds (OOD detection, issue #46).
     ///
     /// The model was trained on features within specific ranges; this input falls
@@ -137,7 +127,6 @@ impl ModelMetadata {
 
 /// Scores command lines against one Isolation Forest model.
 pub struct CmdlineScorer {
-    session: Session,
     forest: Forest,
     bounds: Option<FeatureBounds>,
     /// Conformal threshold: anomaly if score < threshold (issue #46).
@@ -154,15 +143,14 @@ impl CmdlineScorer {
     ///
     /// # Errors
     ///
-    /// Returns [`ScorerError`] when the ONNX session cannot be built, the tree
-    /// structure cannot be parsed, the model's feature arity does not match
+    /// Returns [`ScorerError`] when the tree
+    /// structure or the score head cannot be parsed, the model's feature arity does not match
     /// the cmdline extractor, or the metadata JSON is malformed.
     pub fn from_onnx_bytes_with_metadata(
         model: &[u8],
         metadata: Option<&[u8]>,
     ) -> Result<Self, ScorerError> {
-        let session = session_builder()?.commit_from_memory(model)?;
-        let forest = Forest::from_onnx_bytes(model)?;
+        let forest = load_forest(model)?;
 
         if forest.n_features() != FEATURE_NAMES.len() {
             return Err(ScorerError::FeatureArity {
@@ -174,7 +162,6 @@ impl CmdlineScorer {
         let (bounds, threshold) = ModelMetadata::parse_optional(metadata)?;
 
         Ok(Self {
-            session,
             forest,
             bounds,
             threshold,
@@ -188,18 +175,15 @@ impl CmdlineScorer {
     ///
     /// # Errors
     ///
-    /// Returns [`ScorerError`] when the ONNX session cannot be built, the tree
-    /// structure cannot be parsed, or the model's feature arity does not match
+    /// Returns [`ScorerError`] when the tree
+    /// structure or the score head cannot be parsed, or the model's feature arity does not match
     /// the cmdline extractor.
     pub fn from_onnx_bytes(model: &[u8]) -> Result<Self, ScorerError> {
         Self::from_onnx_bytes_with_metadata(model, None)
     }
 
-    fn run(&mut self, features: &[f32; 9]) -> Result<f32, ScorerError> {
-        let input = Tensor::from_array(([1i64, features.len() as i64], features.to_vec()))?;
-        let outputs = self.session.run(ort::inputs!["X" => input])?;
-        let (_shape, scores) = outputs["scores"].try_extract_tensor::<f32>()?;
-        scores.first().copied().ok_or(ScorerError::NoScore)
+    fn run(&self, features: &[f32; 9]) -> Result<f32, ScorerError> {
+        Ok(self.forest.score(features)?)
     }
 
     /// The anomaly score of a command line (no attribution — the hot path for events
@@ -213,8 +197,8 @@ impl CmdlineScorer {
     ///
     /// Returns [`ScorerError::FeatureOutOfBounds`] if the feature vector falls
     /// outside training bounds (OOD detection, issue #46). Returns other
-    /// [`ScorerError`] variants when ONNX inference fails or produces no score.
-    pub fn score(&mut self, cmdline: &str) -> Result<Option<f32>, ScorerError> {
+    /// [`ScorerError`] variants when the score cannot be computed.
+    pub fn score(&self, cmdline: &str) -> Result<Option<f32>, ScorerError> {
         let features = cmdline::extract_features(cmdline);
 
         // OOD validation (if bounds available)
@@ -244,13 +228,9 @@ impl CmdlineScorer {
     ///
     /// Returns [`ScorerError::FeatureOutOfBounds`] if the feature vector falls
     /// outside training bounds (OOD detection, issue #46). Returns other
-    /// [`ScorerError`] variants when inference fails, produces no score, or the
+    /// [`ScorerError`] variants when the score cannot be computed or the
     /// attribution walk finds the model inconsistent with its parsed structure.
-    pub fn score_explained(
-        &mut self,
-        cmdline: &str,
-        k: usize,
-    ) -> Result<Option<Score>, ScorerError> {
+    pub fn score_explained(&self, cmdline: &str, k: usize) -> Result<Option<Score>, ScorerError> {
         let features = cmdline::extract_features(cmdline);
 
         // OOD validation
@@ -343,7 +323,7 @@ mod threshold_tests {
 
     #[test]
     fn legacy_model_without_threshold_always_returns_some() {
-        let mut scorer =
+        let scorer =
             CmdlineScorer::from_onnx_bytes(&fixture_model()).expect("fixture model must load");
 
         // Legacy model (no metadata) should always return Some(score)
@@ -363,7 +343,7 @@ mod threshold_tests {
         });
         let metadata_bytes = serde_json::to_vec(&metadata).unwrap();
 
-        let mut scorer =
+        let scorer =
             CmdlineScorer::from_onnx_bytes_with_metadata(&fixture_model(), Some(&metadata_bytes))
                 .expect("model with metadata must load");
 
@@ -384,7 +364,7 @@ mod threshold_tests {
         });
         let metadata_bytes = serde_json::to_vec(&metadata).unwrap();
 
-        let mut scorer =
+        let scorer =
             CmdlineScorer::from_onnx_bytes_with_metadata(&fixture_model(), Some(&metadata_bytes))
                 .expect("model with metadata must load");
 

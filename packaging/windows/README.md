@@ -22,15 +22,14 @@ Start-Process -FilePath "$env:TEMP\wix314.exe" -ArgumentList "/quiet" -Wait
 Then, from the repository root:
 
 ```powershell
-cargo build --release --no-default-features --features agent/dynamic-onnx -p agent -p watchdog
+cargo build --release --no-default-features -p agent -p watchdog
 .\packaging\windows\build.ps1
 ```
 
 The MSI is written to `packaging\windows\out\SynthaeaAgent.msi`.
 
 `--no-default-features` keeps the public test signing keys out of the package: the agent's
-default `test-key` feature embeds updater keys whose seeds are public. `--features
-agent/dynamic-onnx` restores the other default feature, the ONNX Runtime library. `build.ps1`
+default `test-key` feature embeds updater keys whose seeds are public. `build.ps1`
 scans both executables for the test-key marker and refuses to package a build that carries
 it.
 

@@ -2,7 +2,7 @@
 
 This page explains how build output becomes an installable, running agent on each OS: what each
 package installs, how it cooperates with the self-updater, which build constraints apply (static
-ONNX Runtime, embedded eBPF probes, no public test key), and how tagged releases are published.
+embedded eBPF probes, no public test key), and how tagged releases are published.
 
 Self-update itself is described in [Updates and releases](updates-and-releases.md). Building and
 testing during development is in [Development](development.md).
@@ -74,10 +74,7 @@ The script:
 
 1. pins `cargo-deb` to 3.8.0 and reinstalls any other version: the `#DEBHELPER#` snippet injected
    into `postinst` is cargo-deb's own template and changes between releases;
-2. builds ONNX Runtime from source unless `ORT_LIB_LOCATION` points at a musl static build, and
-   derives the extra link flags with [`ort-static-link-flags.sh`](../packaging/toolchain/ort-static-link-flags.sh)
-   (failing loudly if it produces none);
-3. runs the `ml` tests and builds `agent`, `watchdog`, `cli` for `x86_64-unknown-linux-musl` with
+2. runs the `ml` tests and builds `agent`, `watchdog`, `cli` for `x86_64-unknown-linux-musl` with
    `--no-default-features` and `+crt-static`;
 4. refuses any binary with a program interpreter, scans the binaries for the test key, checks that
    both eBPF probe objects were embedded, and runs `agent --help`;
@@ -97,8 +94,7 @@ throwaway `abuild` key, so it installs with `apk add --allow-untrusted`.
 
 ### `.rpm`
 
-[`build-rpm.sh`](../packaging/linux/build-rpm.sh) builds dynamically against the system ONNX Runtime
-(`--no-default-features --features agent/dynamic-onnx`), scans for the test key and runs `rpmbuild`
+[`build-rpm.sh`](../packaging/linux/build-rpm.sh) builds dynamically (`--no-default-features`), scans for the test key and runs `rpmbuild`
 with [`synthaea-agent.spec.template`](../packaging/linux/rpm/synthaea-agent.spec.template). No CI job
 runs it.
 
@@ -117,17 +113,17 @@ watchdog registers the `SynthaEDR` service itself instead of WiX's service eleme
 installed (`alerts.ndjson`, `alerts.heartbeat`, `events.jsonl`): uninstall must leave no residue, at
 the cost of the local logs' forensic value.
 
-Build: `cargo build --release --no-default-features --features agent/dynamic-onnx -p agent -p watchdog`
+Build: `cargo build --release --no-default-features -p agent -p watchdog`
 then [`build.ps1`](../packaging/windows/build.ps1), which refuses binaries carrying the test-key
 marker. There is no binary self-update on Windows yet
 ([#60](https://github.com/synthaea-lab/agent/issues/60)). The release signs `agent.exe` with
 Authenticode when the Azure Trusted Signing secrets are set ([Signing](release.md#signing)); the MSI
 is not built in CI yet ([#55](https://github.com/synthaea-lab/agent/issues/55)).
 
-[`windows-static-agent.yml`](../.github/workflows/windows-static-agent.yml) builds ONNX Runtime from
-source (cached by build-script hash), links the agent statically, and fails if
-[`check-pe-imports.py`](../tools/check-pe-imports.py) finds `onnxruntime.dll`, `directml.dll` or
-`d3d12.dll` among the imports.
+[`windows-static-agent.yml`](../.github/workflows/windows-static-agent.yml) builds the agent with
+`--no-default-features` and fails if [`check-pe-imports.py`](../tools/check-pe-imports.py) finds
+`onnxruntime.dll`, `directml.dll` or `d3d12.dll` among the imports (the agent no longer links
+onnxruntime, so their return would mean a runtime was added back).
 
 ## macOS
 
@@ -138,10 +134,10 @@ entitlement, a shared app group, and MDM payloads that pre-approve the extension
 Disk Access. The restricted entitlements require Apple's grant before any build can run them on a
 SIP-enabled host.
 
-[`macos-static-agent.yml`](../.github/workflows/macos-static-agent.yml) builds ONNX Runtime from
-source on Apple Silicon (Intel only on manual dispatch), runs the `ml` tests, links the agent
-statically and fails if [`check-macho-imports.py`](../tools/check-macho-imports.py) finds a non-OS
-library or one naming onnxruntime.
+[`macos-static-agent.yml`](../.github/workflows/macos-static-agent.yml) builds the agent with
+`--no-default-features` on Apple Silicon (Intel only on manual dispatch) and fails if
+[`check-macho-imports.py`](../tools/check-macho-imports.py) finds a non-OS library or one naming
+onnxruntime.
 
 ## Test-key exclusion
 
@@ -195,13 +191,11 @@ flowchart LR
 | --- | --- |
 | [`linux-toolchain.sh`](../packaging/toolchain/linux-toolchain.sh), [`arch-toolchain.sh`](../packaging/toolchain/arch-toolchain.sh), [`alpine-toolchain.sh`](../packaging/toolchain/alpine-toolchain.sh) | Provision a build/test machine (apt, dnf, pacman, apk): Rust, the eBPF nightly with `rust-src`, `bpf-linker`, and lab packages. Idempotent. If the `bpf-linker` download fails, the machine is replay-only. |
 | [`windows-toolchain.ps1`](../packaging/toolchain/windows-toolchain.ps1) | Same for Windows build machines. |
-| [`build-onnxruntime-static.sh`](../packaging/toolchain/build-onnxruntime-static.sh), [`.ps1`](../packaging/toolchain/build-onnxruntime-static.ps1) | Build ONNX Runtime 1.30.0 from source as static libraries (Linux glibc/musl, macOS, Windows MSVC). |
-| [`ort-static-link-flags.sh`](../packaging/toolchain/ort-static-link-flags.sh), [`.ps1`](../packaging/toolchain/ort-static-link-flags.ps1) | Emit the link flags `ort-sys` omits: it walks the build output for every static library actually produced (abseil, `utf8_range`, model package...) rather than maintaining a list. |
-| [`onnxruntime-static-build.md`](../packaging/toolchain/onnxruntime-static-build.md), [`onnxruntime-static-build-macos.md`](../packaging/toolchain/onnxruntime-static-build-macos.md) | Step-by-step guides and measurements. |
 
 The eBPF probe toolchain is pinned separately in [`packaging/toolchain/ebpf-toolchain.txt`](../packaging/toolchain/ebpf-toolchain.txt); the
 `bpf-linker` version and its SHA-256 are pinned in CI's `linux-ebpf` job and must match the
 provisioning scripts.
 
-Static linking of ONNX Runtime exists so the agent ships as one binary: no runtime shared library
-to hijack, and a release manifest that covers everything that executes.
+The agent ships as one binary: no runtime shared library to hijack, and a release manifest that
+covers everything that executes. That used to need onnxruntime built from source on every
+platform; the `ml` crate now scores from the model's trees and there is no such library.

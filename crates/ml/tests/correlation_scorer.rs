@@ -80,7 +80,7 @@ fn golden_lines() -> Vec<Value> {
 
 #[test]
 fn scores_match_onnxruntime_reference() {
-    let mut scorer = scorer();
+    let scorer = scorer();
     // f32 inference vs the f32 golden: only rounding should differ.
     const TOL: f32 = 1e-5;
     let mut scored = 0;
@@ -124,7 +124,7 @@ fn scores_match_onnxruntime_reference() {
 
 #[test]
 fn score_explained_agrees_with_score_and_attributes() {
-    let mut scorer = scorer();
+    let scorer = scorer();
     for row in golden_lines() {
         if row["score"].is_null() {
             continue;
@@ -156,7 +156,7 @@ fn score_explained_agrees_with_score_and_attributes() {
 
 #[test]
 fn gate_returns_none_before_the_model_runs() {
-    let mut scorer = scorer();
+    let scorer = scorer();
     let mut bus = EventBus::new(Duration::from_secs(3600));
     bus.push(event_from_json(
         &serde_json::json!({"type":"exec","pid":42,"ts_ns":0}),

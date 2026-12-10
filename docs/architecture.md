@@ -147,4 +147,3 @@ module stays in it when it needs a sensor crate or an OS call; everything else i
 
 - macOS runs no silence monitor and sends no health beacon. Its supplementary sources are not restarted when they exit. Tracked in [#34](https://github.com/synthaea-lab/agent/issues/34).
 - `apply-release` (binary self-update) is Linux only. Tracked in [#60](https://github.com/synthaea-lab/agent/issues/60). Nothing triggers `apply-release` or `apply-content-manifest` on a timer yet. Tracked in [#44](https://github.com/synthaea-lab/agent/issues/44).
-- The default dev build does not link on older glibc/libstdc++ distributions because of the prebuilt ONNX Runtime. Tracked in [#53](https://github.com/synthaea-lab/agent/issues/53).

@@ -21,14 +21,13 @@ if [ "$(uname -m)" != "x86_64" ]; then
     fail "the static .deb builder currently supports x86_64 only (found $(uname -m))"
 fi
 if [ ! -r /etc/alpine-release ] || [ ! -e /lib/ld-musl-x86_64.so.1 ]; then
-    fail "run this script on an x86_64 musl host (Alpine); the ONNX Runtime archives must be built for musl"
+    fail "run this script on an x86_64 musl host (Alpine): the package carries static musl binaries"
 fi
 command -v dpkg-deb >/dev/null || fail "install dpkg-deb (on Alpine: apk add dpkg)"
 command -v readelf >/dev/null || fail "install readelf (on Alpine: apk add binutils)"
 command -v bpf-linker >/dev/null || fail "install bpf-linker with packaging/toolchain/alpine-toolchain.sh"
 
-# cargo-deb only packages; build the exact musl artifacts ourselves so Cargo
-# cannot re-enable ml's default download-binaries feature.
+# cargo-deb only packages; build the exact musl artifacts ourselves.
 #
 # Pinned, not "whichever is already on PATH": cargo-deb's generated
 # #DEBHELPER# snippet (the systemd-sysusers/enable/start block injected into
@@ -54,31 +53,9 @@ if [ "$installed_version" != "$CARGO_DEB_VERSION" ]; then
     cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked --force
 fi
 
-if [ -z "${ORT_LIB_LOCATION:-}" ]; then
-    echo "Building static ONNX Runtime libraries from source on this musl host..."
-    "$REPO_ROOT/packaging/toolchain/build-onnxruntime-static.sh"
-    export ORT_LIB_LOCATION="$REPO_ROOT/onnxruntime/build/Linux/Release"
-fi
-[ -d "$ORT_LIB_LOCATION" ] || fail "ORT_LIB_LOCATION does not exist: $ORT_LIB_LOCATION"
-
-# ort-sys's pinned static-link list omits libraries produced by ONNX Runtime
-# 1.30.0; discover them from the source build rather than linking pyke's glibc archive.
-# Run through bash rather than by exec bit, and fail loudly: with the script at
-# mode 644 the `Permission denied` went to stderr, `eval` received an empty
-# string and the build carried on without any flag, then failed at the link on
-# the very symbols this script adds (abseil Cord, utf8_range, ModelPackage*;
-# #647 CI, 2026-10-05).
-ort_flags="$(bash "$REPO_ROOT/packaging/toolchain/ort-static-link-flags.sh")" \
-    || fail "ort-static-link-flags.sh failed: ONNX Runtime cannot be linked statically"
-case "$ort_flags" in
-    *"-l static="*) ;;
-    *) fail "ort-static-link-flags.sh produced no link flags" ;;
-esac
-eval "$ort_flags"
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
 rustup target add "$TARGET"
 
-# Real inference stays enabled; only the prebuilt, glibc-built download is disabled.
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER=env \
     cargo test --locked --release --target "$TARGET" --no-default-features -p ml

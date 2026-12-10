@@ -32,8 +32,8 @@ use crate::control_plane::ControlPlaneEndpoint;
 
 /// Hard ceiling on one release artifact. `ReleaseManifest` (unlike a content
 /// manifest) has no signed `size` per entry to bound a download with, so the
-/// bound is a constant: a statically linked agent with onnxruntime is on the
-/// order of 100MB, and this leaves headroom without accepting an unbounded
+/// bound is a constant: a statically linked agent was on the order of
+/// 100MB when it carried onnxruntime (it is smaller since), and this leaves headroom without accepting an unbounded
 /// allocation from a response.
 const MAX_RELEASE_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 

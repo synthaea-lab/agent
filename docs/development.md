@@ -28,11 +28,11 @@ cargo build -p agent --release
   them. CI and local commands pass `--workspace --exclude sensor-linux-ebpf`.
 - `tests/fuzz/` is excluded from the workspace; it needs nightly and libFuzzer
   (see [`tests/fuzz/README.md`](../tests/fuzz/README.md)).
-- `agent`'s default features are `dynamic-onnx` (download a prebuilt ONNX Runtime) and `test-key`
-  (the public updater test keys, plus the `--allow-test-key` flags). Packaged builds disable both
-  defaults; see [Packaging](packaging.md#test-key-exclusion). The prebuilt runtime needs a recent
-  libstdc++, so the default build does not link on Debian 12 or Ubuntu 22.04
-  ([#53](https://github.com/synthaea-lab/agent/issues/53)).
+- `agent`'s one default feature is `test-key` (the public updater test keys, plus the
+  `--allow-test-key` flags). Packaged builds disable it; see
+  [Packaging](packaging.md#test-key-exclusion). There is no ONNX runtime to download or link: the
+  `ml` crate walks the model's trees itself, so the default build links on Debian 12 and Ubuntu
+  22.04 ([#53](https://github.com/synthaea-lab/agent/issues/53)).
 
 ## Testing
 
@@ -111,7 +111,7 @@ Other workflows:
 | [`dco.yml`](../.github/workflows/dco.yml) | pull requests | every non-merge, non-bot commit has `Signed-off-by` with the author's email. |
 | [`fuzz.yml`](../.github/workflows/fuzz.yml) | twice a week; 30 s smoke when the fuzz setup changes | coverage-guided fuzzing resuming from a cached corpus; not a merge gate. |
 | [`linux-deb-portability.yml`](../.github/workflows/linux-deb-portability.yml), [`linux-apk-portability.yml`](../.github/workflows/linux-apk-portability.yml) | changes to the agent, Linux sensor, updater, packaging or toolchain | build, install and start the static packages. |
-| [`windows-static-agent.yml`](../.github/workflows/windows-static-agent.yml), [`macos-static-agent.yml`](../.github/workflows/macos-static-agent.yml) | `main`, and changes to `ml`, the ONNX Runtime scripts, the lockfile or toolchain | static ONNX Runtime link and import checks. |
+| [`windows-static-agent.yml`](../.github/workflows/windows-static-agent.yml), [`macos-static-agent.yml`](../.github/workflows/macos-static-agent.yml) | `main`, and changes to `ml`, the lockfile or toolchain | packaged build (`--no-default-features`), test-key scan and import checks. |
 | [`release-please.yml`](../.github/workflows/release-please.yml) | `main` | keeps the release PR open; tags when it is merged. See [Releasing](release.md). |
 | [`release.yml`](../.github/workflows/release.yml) | `v*` tags, or called by `release-please.yml` | builds, signs when configured, publishes. See [Releasing](release.md). |
 | [`distribute.yml`](../.github/workflows/distribute.yml) | after a release is published | Homebrew, apt/yum and winget, each only when its variables are set. See [Releasing](release.md#distribution-channels). |

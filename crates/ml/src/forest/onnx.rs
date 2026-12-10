@@ -17,9 +17,12 @@ pub(super) struct GraphNode<'a> {
 pub(super) struct ParsedGraph<'a> {
     pub(super) tree_nodes: Vec<GraphNode<'a>>,
     other_nodes: Vec<GraphNode<'a>>,
-    /// INT64 initializers by name (only kind we need: `Gather` column indices).
+    /// INT64 initializers by name (`Gather` column indices).
     int_initializers: Vec<(&'a [u8], Vec<i64>)>,
+    /// FLOAT initializers by name (the constants of the score head).
+    float_initializers: Vec<(&'a [u8], Vec<f32>)>,
     input_names: Vec<&'a [u8]>,
+    output_names: Vec<&'a [u8]>,
 }
 
 impl<'a> ParsedGraph<'a> {
@@ -57,7 +60,9 @@ pub(super) fn parse_graph(graph: &[u8]) -> Result<ParsedGraph<'_>, ParseError> {
         tree_nodes: Vec::new(),
         other_nodes: Vec::new(),
         int_initializers: Vec::new(),
+        float_initializers: Vec::new(),
         input_names: Vec::new(),
+        output_names: Vec::new(),
     };
     let mut reader = Reader::new(graph);
     while !reader.done() {
@@ -72,26 +77,34 @@ pub(super) fn parse_graph(graph: &[u8]) -> Result<ParsedGraph<'_>, ParseError> {
                 }
             }
             (5, Wire::Len) => {
-                if let Some(entry) = parse_int64_initializer(reader.bytes()?)? {
+                let tensor = reader.bytes()?;
+                if let Some(entry) = parse_int64_initializer(tensor)? {
                     parsed.int_initializers.push(entry);
+                } else if let Some(entry) = parse_float_initializer(tensor)? {
+                    parsed.float_initializers.push(entry);
                 }
             }
-            (11, Wire::Len) => {
-                // ValueInfoProto.name = 1.
-                let mut inner = Reader::new(reader.bytes()?);
-                while !inner.done() {
-                    let (f, w) = inner.tag()?;
-                    if f == 1 && w == Wire::Len {
-                        parsed.input_names.push(inner.bytes()?);
-                    } else {
-                        inner.skip(w)?;
-                    }
-                }
-            }
+            (11, Wire::Len) => parsed.input_names.push(value_info_name(reader.bytes()?)?),
+            (12, Wire::Len) => parsed.output_names.push(value_info_name(reader.bytes()?)?),
             _ => reader.skip(wire)?,
         }
     }
     Ok(parsed)
+}
+
+/// `ValueInfoProto.name` is field 1.
+fn value_info_name(info: &[u8]) -> Result<&[u8], ParseError> {
+    let mut name: &[u8] = b"";
+    let mut reader = Reader::new(info);
+    while !reader.done() {
+        let (field, wire) = reader.tag()?;
+        if field == 1 && wire == Wire::Len {
+            name = reader.bytes()?;
+        } else {
+            reader.skip(wire)?;
+        }
+    }
+    Ok(name)
 }
 
 /// `NodeProto`: input = 1, output = 2, `op_type` = 4, attribute = 5.
@@ -152,6 +165,47 @@ fn parse_int64_initializer(tensor: &[u8]) -> Result<Option<Int64Initializer<'_>>
                 .0
                 .iter()
                 .map(|c| i64::from_le_bytes(*c)),
+        );
+    }
+    Ok(Some((name, values)))
+}
+
+/// A FLOAT initializer: (tensor name, values).
+type FloatInitializer<'a> = (&'a [u8], Vec<f32>);
+
+/// `TensorProto`: `data_type` = 2, `float_data` = 4, name = 8, `raw_data` = 9.
+/// Returns `Some((name, values))` for FLOAT tensors, `None` for every other type.
+fn parse_float_initializer(tensor: &[u8]) -> Result<Option<FloatInitializer<'_>>, ParseError> {
+    const FLOAT: u64 = 1;
+    let mut name: &[u8] = b"";
+    let mut data_type = 0u64;
+    let mut values = Vec::new();
+    let mut raw: Option<&[u8]> = None;
+    let mut reader = Reader::new(tensor);
+    while !reader.done() {
+        let (field, wire) = reader.tag()?;
+        match (field, wire) {
+            (2, Wire::Varint) => data_type = reader.varint()?,
+            (4, _) => read_f32s(&mut values, &mut reader, wire)?,
+            (8, Wire::Len) => name = reader.bytes()?,
+            (9, Wire::Len) => raw = Some(reader.bytes()?),
+            _ => reader.skip(wire)?,
+        }
+    }
+    if data_type != FLOAT {
+        return Ok(None);
+    }
+    if values.is_empty()
+        && let Some(raw) = raw
+    {
+        if raw.len() % 4 != 0 {
+            return Err(ParseError::Malformed("FLOAT raw_data not 4-aligned"));
+        }
+        values.extend(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c)),
         );
     }
     Ok(Some((name, values)))
@@ -244,6 +298,119 @@ pub(super) fn leaf_encoders(
         }
     }
     Ok(encoders)
+}
+
+// ── Score head ────────────────────────────────────────────────────────────────
+
+/// The arithmetic skl2onnx wraps around the trees of an `IsolationForest`:
+/// `scores = offset - base^(-(sum of leaf values) / divisor)`, with `base` 2, `offset`
+/// 0.5 (sklearn's `decision_function`) and `divisor` the number of trees times the
+/// average path length of an unbuilt tree of `max_samples` samples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScoreHead {
+    pub(crate) offset: f32,
+    pub(crate) base: f32,
+    pub(crate) divisor: f32,
+}
+
+impl ScoreHead {
+    /// The score of an ensemble whose leaf values add up to `leaf_sum`.
+    pub(crate) fn apply(&self, leaf_sum: f64) -> f32 {
+        let exponent = -(leaf_sum / f64::from(self.divisor));
+        (f64::from(self.offset) - f64::from(self.base).powf(exponent)) as f32
+    }
+}
+
+/// The error for a graph tail that is not the shape [`score_head`] reproduces.
+const NOT_THE_HEAD: ParseError =
+    ParseError::Unsupported("score head is not the skl2onnx isolation-forest shape");
+
+/// The node producing `name`, when it is an `op`.
+fn producer_op<'g, 'a>(
+    graph: &'g ParsedGraph<'a>,
+    name: &[u8],
+    op: &[u8],
+) -> Result<&'g GraphNode<'a>, ParseError> {
+    graph
+        .producer_of(name)
+        .filter(|n| n.op_type == op)
+        .ok_or(NOT_THE_HEAD)
+}
+
+/// A one-element FLOAT initializer.
+fn scalar(graph: &ParsedGraph<'_>, name: &[u8]) -> Option<f32> {
+    graph
+        .float_initializers
+        .iter()
+        .find(|(n, _)| *n == name)
+        .and_then(|(_, v)| <[f32; 1]>::try_from(v.as_slice()).ok())
+        .map(|[v]| v)
+}
+
+/// The only input of a one-input node.
+fn only_input<'a>(node: &GraphNode<'a>) -> Result<&'a [u8], ParseError> {
+    match node.inputs.as_slice() {
+        [a] => Ok(*a),
+        _ => Err(NOT_THE_HEAD),
+    }
+}
+
+/// A two-input node as (scalar constant, the other input), the constant in either place.
+fn constant_and_other<'a>(
+    graph: &ParsedGraph<'a>,
+    node: &GraphNode<'a>,
+) -> Result<(f32, &'a [u8]), ParseError> {
+    match node.inputs.as_slice() {
+        [a, b] => match (scalar(graph, a), scalar(graph, b)) {
+            (Some(c), None) => Ok((c, *b)),
+            (None, Some(c)) => Ok((c, *a)),
+            _ => Err(NOT_THE_HEAD),
+        },
+        _ => Err(NOT_THE_HEAD),
+    }
+}
+
+/// Reads the score head back from the graph, walking from the `scores` output:
+/// `Add(Neg(Pow(base, Neg(Div(Sum(per-tree values), divisor)))), offset)`. Anything
+/// else is refused rather than guessed: a model this walk cannot reproduce must not
+/// silently score differently from the graph it came from.
+pub(super) fn score_head(graph: &ParsedGraph<'_>, n_trees: usize) -> Result<ScoreHead, ParseError> {
+    if !graph.output_names.contains(&b"scores".as_slice()) {
+        return Err(ParseError::Unsupported("model has no `scores` output"));
+    }
+    let add = producer_op(graph, b"scores", b"Add")?;
+    let (offset, negated_pow) = constant_and_other(graph, add)?;
+    let pow = producer_op(
+        graph,
+        only_input(producer_op(graph, negated_pow, b"Neg")?)?,
+        b"Pow",
+    )?;
+    // Pow(base, exponent): the base is the constant, in that order.
+    let [base_name, exponent] = pow.inputs.as_slice() else {
+        return Err(NOT_THE_HEAD);
+    };
+    let base = scalar(graph, base_name).ok_or(NOT_THE_HEAD)?;
+    let div = producer_op(
+        graph,
+        only_input(producer_op(graph, exponent, b"Neg")?)?,
+        b"Div",
+    )?;
+    // Div(sum, divisor): the divisor is the constant, in that order.
+    let [sum_name, divisor_name] = div.inputs.as_slice() else {
+        return Err(NOT_THE_HEAD);
+    };
+    let divisor = scalar(graph, divisor_name).ok_or(NOT_THE_HEAD)?;
+    let sum = producer_op(graph, sum_name, b"Sum")?;
+    if sum.inputs.len() != n_trees || !(divisor.is_finite() && divisor > 0.0) {
+        return Err(ParseError::Inconsistent(
+            "score head disagrees with the number of trees",
+        ));
+    }
+    Ok(ScoreHead {
+        offset,
+        base,
+        divisor,
+    })
 }
 
 // ── Tree construction ─────────────────────────────────────────────────────────

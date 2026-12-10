@@ -25,7 +25,7 @@ fn scorer() -> CmdlineScorer {
 
 #[test]
 fn scores_match_onnxruntime_reference() {
-    let mut scorer = scorer();
+    let scorer = scorer();
     // f32 inference vs the f32 golden: only rounding should differ.
     const TOL: f32 = 1e-5;
     for case in golden()["cases"].as_array().unwrap() {
@@ -44,7 +44,7 @@ fn scores_match_onnxruntime_reference() {
 
 #[test]
 fn score_explained_agrees_with_score_and_attributes() {
-    let mut scorer = scorer();
+    let scorer = scorer();
     for case in golden()["cases"].as_array().unwrap() {
         let cmdline = case["cmdline"].as_str().unwrap();
         let bare = scorer

@@ -111,7 +111,7 @@ echo "== bindgen-cli + aya-tool =="
 # (Rust's musl default) that can generate --version output fine but panics
 # the moment it actually needs libclang ("Unable to find libclang: ... Dynamic
 # loading not supported") — a static musl binary cannot dlopen anything at
-# runtime, no path config fixes that. Same class of bug as bpf-linker/ort
+# runtime, no path config fixes that. Same class of bug as bpf-linker
 # earlier in this script: rebuild dynamic. aya-tool, by contrast, generates
 # bindings straight from kernel BTF without touching libclang/dlopen — it
 # works fine static-pie, no rebuild needed.
@@ -129,7 +129,3 @@ echo
 echo "Known caveats not resolved by this script:"
 echo "  - nc is BusyBox's own applet (netcat-openbsd is not installed); scripts"
 echo "    that listen must handle both flag styles (nc -l -p PORT || nc -l PORT)."
-echo "  - The agent links ONNX Runtime statically, and Alpine ships only its .so:"
-echo "    build it first with packaging/toolchain/build-onnxruntime-static.sh and"
-echo "    export ORT_LIB_LOCATION=<onnxruntime>/build/Linux/Release, as the"
-echo "    linux-apk-portability workflow does."
