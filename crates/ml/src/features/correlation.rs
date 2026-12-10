@@ -52,7 +52,7 @@ pub const FEATURE_NAMES: [&str; 8] = [
 /// and `span_s` grow for any process with netlink traffic, not just the two fields
 /// `NetworkFlow` feeds below. `connect_count` (T1's `BehaviorVector`) is unaffected —
 /// it filters on `Event::Connect` explicitly, independent of this gate.
-fn is_modeled(event: &Event) -> bool {
+pub(crate) fn is_modeled(event: &Event) -> bool {
     matches!(
         event,
         Event::Exec(_) | Event::Connect(_) | Event::FileOpen(_) | Event::NetworkFlow(_)

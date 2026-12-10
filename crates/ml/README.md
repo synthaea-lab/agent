@@ -22,6 +22,8 @@ the training pipeline. A model scores correctly only if both sides build the sam
 the same input, so each extractor is pinned by a golden fixture that both repositories test
 against. Change a feature on both sides in step, and retrain the model.
 
+`agent ml-features` ([`src/export.rs`](src/export.rs)) writes the `cmdline` and `correlation` vectors for the Python training, so those two no longer need a Python copy; see [docs/detection/ml.md](../../docs/detection/ml.md#export-for-training-agent-ml-features).
+
 ## Scoring without a runtime
 
 The `.onnx` file is the exchange format with the training pipeline, and nothing executes it:

@@ -362,6 +362,13 @@ enum Command {
         #[arg(long, default_value = "ml/registry")]
         model_root: std::path::PathBuf,
     },
+    /// Writes feature vectors computed by the extractors the agent scores with, so the Python
+    /// training uses them instead of keeping a copy. JSON Lines in and out, nothing is
+    /// scanned or sent anywhere.
+    MlFeatures {
+        #[command(subcommand)]
+        kind: MlFeaturesKind,
+    },
     /// Lists or restores payloads automated quarantine moved aside (issue #25).
     /// The quarantine directory is derived from `--alerts` exactly as `run`
     /// derives it, so pass the same path the running agent was given.
@@ -372,6 +379,27 @@ enum Command {
         alerts: std::path::PathBuf,
         #[command(subcommand)]
         action: QuarantineAction,
+    },
+}
+
+/// What `ml-features` computes.
+#[derive(Subcommand)]
+enum MlFeaturesKind {
+    /// The 9 command-line features: reads one JSON string per line on the standard input (argv
+    /// separated by NUL), writes one 9-number array per line.
+    Cmdline,
+    /// The 8 correlation features of every process of an `events.jsonl` capture: one
+    /// `{pid, features, feature_names}` line per process, over its window at its last event.
+    Correlation {
+        /// The capture, as `run --events` records it.
+        #[arg(long)]
+        events: std::path::PathBuf,
+        /// Correlation window in seconds.
+        #[arg(long, default_value_t = 60.0)]
+        window: f64,
+        /// Leave out the processes with fewer modeled events than this in their window.
+        #[arg(long, default_value_t = 1)]
+        min_events: usize,
     },
 }
 
@@ -400,6 +428,13 @@ fn main() -> std::process::ExitCode {
 
 fn try_main() -> anyhow::Result<std::process::ExitCode> {
     let cli = Cli::parse();
+
+    // `ml-features` computes numbers from files and standard input: it needs no install, and
+    // the training machine that calls it has none. It runs before the configuration is read.
+    if let Command::MlFeatures { kind } = cli.command {
+        run_ml_features(kind)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
 
     // Load the local install configuration BEFORE anything else — logging
     // level, spool paths, and (soon) transport URLs all come from here, and
@@ -566,6 +601,7 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
                 );
             },
         ),
+        Command::MlFeatures { .. } => unreachable!("handled before the configuration is read"),
         Command::Quarantine { alerts, action } => match action {
             QuarantineAction::List => pipeline::quarantine_cmd::cmd_quarantine_list(
                 &alerts,
@@ -765,4 +801,44 @@ mod cli_tests {
         use clap::CommandFactory as _;
         Cli::command().debug_assert();
     }
+}
+
+/// `agent ml-features`: the extractors of the `ml` crate behind a pipe, for the training.
+fn run_ml_features(kind: MlFeaturesKind) -> anyhow::Result<()> {
+    use std::io::{BufReader, BufWriter, Write};
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    match kind {
+        MlFeaturesKind::Cmdline => {
+            ml::export::cmdline_vectors(std::io::stdin().lock(), &mut out)?;
+        }
+        MlFeaturesKind::Correlation {
+            events,
+            window,
+            min_events,
+        } => {
+            anyhow::ensure!(
+                window.is_finite() && window >= 0.0,
+                "--window must be a number of seconds, 0 or more"
+            );
+            let file = std::fs::File::open(&events)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", events.display()))?;
+            let summary = ml::export::correlation_vectors(
+                BufReader::new(file),
+                &mut out,
+                std::time::Duration::from_secs_f64(window),
+                min_events,
+            )?;
+            eprintln!(
+                "ml-features: {} events ({} modeled, {} lines skipped) -> {} vectors",
+                summary.events, summary.modeled, summary.skipped_lines, summary.vectors
+            );
+            anyhow::ensure!(
+                summary.modeled > 0,
+                "no usable events in {}",
+                events.display()
+            );
+        }
+    }
+    out.flush()?;
+    Ok(())
 }

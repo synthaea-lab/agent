@@ -31,6 +31,7 @@ tamper = { path = "../../crates/tamper" }
 inventory = { path = "../../crates/inventory" }
 delivery = { path = "../../crates/delivery" }
 pipeline = { path = "../../crates/pipeline", default-features = false }
+ml = { path = "../../crates/ml" }
 health = { path = "../../crates/health" }
 workers = { path = "../../crates/workers" }
 transport = { path = "../../crates/transport" }

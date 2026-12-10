@@ -33,6 +33,7 @@ dependencies = [
  "health",
  "inventory 0.0.1",
  "libc",
+ "ml",
  "pipeline",
  "policy",
  "redact",

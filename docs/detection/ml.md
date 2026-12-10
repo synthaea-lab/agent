@@ -60,6 +60,29 @@ Notes on the definitions:
   (`check_parent_suspect`), both in [`state.rs`](../../crates/rules/src/state.rs). The
   `lineage` extractor stays, parity-tested, so the measurement can be repeated.
 
+### Export for training: `agent ml-features`
+
+The training pipeline should not keep a second copy of each extractor, so the agent exports its
+own: `agent ml-features` reads files or the standard input and writes JSON Lines, and needs
+no configuration file (the training machine has no install).
+
+| Command | Input | Output |
+| --- | --- | --- |
+| `agent ml-features cmdline` | one JSON string per line (argv separated by NUL) | one 9-number array per line |
+| `agent ml-features correlation --events events.jsonl [--window 60] [--min-events 1]` | a capture as `run --events` records it | one `{pid, features, feature_names}` line per process, over its window at its last event |
+
+The `correlation` window is the Python aggregator's: `cutoff = last_ts - window`, events with
+`ts >= cutoff` kept, only exec, connect, file-open and network-flow events counted. Values are
+`f32`, the precision the model is scored in. Measured on the 97 lab captures of 2026-12-10: 5,542
+vectors and 3,402 distinct command lines, no difference from the Python extractors beyond `1e-4`
+relative. [`export_parity.rs`](../../crates/ml/tests/export_parity.rs) pins the same on the
+fixtures.
+
+Only `cmdline` and `correlation` are exported so far. The T1, lineage, rarity and behaviour
+extractors are still Python in the training pipeline, with their golden fixtures. Dropping them,
+and regenerating the datasets, means retraining every model, which waits on the decision about
+the ML term (agent#465).
+
 The golden fixtures live in the `ml` sibling repo and are read through the
 [`siblings`](../../crates/siblings/src/lib.rs) crate. The tolerance is `1e-4` relative: Python
 computes in f64 and Rust in f32.
