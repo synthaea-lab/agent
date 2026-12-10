@@ -1,5 +1,6 @@
 //! Correlation features for the T2 behaviour scorer — the "multi-events per pid"
-//! vector, Rust mirror of `ml/synthaea_ml/features/correlation.py`.
+//! vector. The only definition: the training reads it through `agent ml-features correlation`
+//! and `incarnations`, pinned by `tests/fixtures/capture_correlation_golden.jsonl`.
 //!
 //! A second, complementary signal to [`super::cmdline`], never merged into one model
 //! (2026-08-27 decision): the two vectors differ in temporal availability (a cmdline
@@ -28,7 +29,7 @@ fn is_file_write(event: &Event) -> bool {
     }
 }
 
-/// Feature names in output order — must match `correlation.py::FEATURE_NAMES`.
+/// Feature names in output order — must match the ONNX model's input layout.
 pub const FEATURE_NAMES: [&str; 8] = [
     "spawn_count",
     "connect_count",
@@ -52,7 +53,7 @@ pub const FEATURE_NAMES: [&str; 8] = [
 /// and `span_s` grow for any process with netlink traffic, not just the two fields
 /// `NetworkFlow` feeds below. `connect_count` (T1's `BehaviorVector`) is unaffected —
 /// it filters on `Event::Connect` explicitly, independent of this gate.
-fn is_modeled(event: &Event) -> bool {
+pub(crate) fn is_modeled(event: &Event) -> bool {
     matches!(
         event,
         Event::Exec(_) | Event::Connect(_) | Event::FileOpen(_) | Event::NetworkFlow(_)
@@ -60,8 +61,8 @@ fn is_modeled(event: &Event) -> bool {
 }
 
 /// The 8-feature correlation vector for `pid` over the bus's current window, in
-/// [`FEATURE_NAMES`] order. Pid filtering happens here (mirror of the Python side
-/// taking the whole window), via [`EventBus::events_for_pid`].
+/// [`FEATURE_NAMES`] order. Pid filtering happens here (the caller hands over the whole
+/// window), via [`EventBus::events_for_pid`].
 #[must_use]
 pub fn extract_features(bus: &EventBus, pid: u32, generation: Option<u64>) -> [f32; 8] {
     let events: Vec<&Event> = bus
@@ -109,7 +110,9 @@ pub fn extract_features(bus: &EventBus, pid: u32, generation: Option<u64>) -> [f
         events.iter().map(|e| e.meta().timestamp_ns).min(),
         events.iter().map(|e| e.meta().timestamp_ns).max(),
     ) {
-        (Some(min), Some(max)) => (max - min) as f32 / 1_000_000_000.0,
+        // In f64, rounded once: `ns as f32 / 1e9` rounds twice and is off by one ulp for many
+        // spans (12_322_250_000 ns gave 12.322249, not 12.32225).
+        (Some(min), Some(max)) => ((max - min) as f64 / 1_000_000_000.0) as f32,
         _ => 0.0,
     };
 
@@ -183,6 +186,15 @@ mod tests {
     fn empty_vector_for_absent_pid() {
         let bus = EventBus::new(Duration::from_secs(60));
         assert_eq!(extract_features(&bus, 1234, None), [0.0; 8]);
+    }
+
+    #[test]
+    fn span_s_is_the_seconds_rounded_once() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(exec(5, 1_000));
+        bus.push(connect(5, 1_000 + 12_322_250_000, 443));
+        let f = extract_features(&bus, 5, None);
+        assert_eq!(f[6].to_bits(), 12.32225_f32.to_bits(), "span_s");
     }
 
     #[test]

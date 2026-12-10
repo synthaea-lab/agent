@@ -16,7 +16,7 @@ use ml::features::{
 };
 use serde_json::Value;
 
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// In this crate's `tests/fixtures/`.
 const GOLDEN_PATH: &str = "tests/fixtures/common_set_snapshot_golden.json";
 
 fn unhex(s: &str) -> Vec<u8> {

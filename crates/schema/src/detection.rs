@@ -120,8 +120,8 @@ pub enum IocKind {
 /// attribution is joinable to the feature definition on both sides of the seam.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoreAttribution {
-    /// Feature name as defined in the parity fixtures (identical string in
-    /// `crates/ml` and `ml/synthaea_ml/features/`).
+    /// Feature name as `crates/ml` defines it (the names the training reads from
+    /// `agent ml-features names`).
     pub feature: String,
     /// The extracted value the model saw.
     pub value: f64,

@@ -6,7 +6,7 @@
 use ml::features::{common_set::CommonSetSnapshot, rarity::CommonSet};
 use serde_json::Value;
 
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// In this crate's `tests/fixtures/`.
 const GOLDEN_PATH: &str = "tests/fixtures/common_set_snapshot_golden.json";
 
 /// The golden snapshots' bytes, or `None` (the test skips) without the `ml` sibling.

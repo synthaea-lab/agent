@@ -1,14 +1,13 @@
-//! Python/Rust parity for the T1 behavior vector (issue #617).
+//! Golden test for the T1 behavior vector (issue #617).
 //!
-//! Consumes `ml/tests/fixtures/t1_events.jsonl` (the agent's wire format) and
-//! `ml/tests/fixtures/t1_golden.jsonl` (`{pid, process_generation, features[17]}` per
-//! incarnation), both written by `ml/tests/fixtures/generators/gen_t1_golden.py`. The Python
-//! counterpart is `ml/tests/test_t1_parity.py`.
+//! Consumes `tests/fixtures/t1_events.jsonl` (the agent's wire format) and
+//! `tests/fixtures/t1_golden.jsonl` (`{pid, process_generation, features[17]}` per incarnation),
+//! first written by the Python extractor the ml repo had and kept here as a snapshot of the
+//! values (the training now reads the agent's own vectors, `agent ml-features incarnations`).
 //!
-//! A break here means `ml::features::t1` (or one of the three blocks it assembles, or the
-//! `EventBus` incarnation filter) has drifted from `synthaea_ml.features.t1`: a T1 model
-//! would score vectors it never saw in training. Fix the divergence, or, if the change is
-//! intentional, regenerate the fixtures AND retrain.
+//! A break here means `ml::features::t1` (or one of the blocks it assembles, or the
+//! `EventBus` incarnation filter) changed: a T1 model was trained on the old vectors. If the
+//! change is intentional, update the fixtures AND retrain.
 
 use std::time::Duration;
 
@@ -16,9 +15,15 @@ use event_window::EventBus;
 use ml::features::t1::{FEATURE_COUNT, FEATURE_NAMES, extract_features};
 use schema::Event;
 
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// A fixture of this crate's `tests/fixtures/`, pinned here since the Python extractors that
+/// used to generate it are gone.
+fn fixture(path: &str) -> String {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
+}
+
 const EVENTS_PATH: &str = "tests/fixtures/t1_events.jsonl";
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// In this crate's `tests/fixtures/`.
 const GOLDEN_PATH: &str = "tests/fixtures/t1_golden.jsonl";
 
 /// The golden file is f64 (Python); Rust computes in f32.
@@ -29,8 +34,8 @@ fn close(got: f32, expected: f64) -> bool {
 
 #[test]
 fn vectors_match_the_python_t1_features() {
-    let events = siblings::require!("ml", EVENTS_PATH);
-    let golden = siblings::require!("ml", GOLDEN_PATH);
+    let events = fixture(EVENTS_PATH);
+    let golden = fixture(GOLDEN_PATH);
     // One 60 s window: every fixture event fits, so no eviction and the per-incarnation
     // windows agree with the Python dataset builder's.
     let mut bus = EventBus::new(Duration::from_secs(60));

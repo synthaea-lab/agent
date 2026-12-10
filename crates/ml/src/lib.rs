@@ -10,6 +10,8 @@
 //!   shared golden fixture;
 //! - [`forest`] — tree structure parsed back out of the ONNX model, for per-feature
 //!   attribution (the explanation side of "never a bare score", `docs/detection/ml.md`);
+//! - [`export`] — the extractors behind `agent ml-features`, which the Python training calls
+//!   instead of keeping its own copy;
 //! - [`bounds`] — out-of-distribution detection (issue #46);
 //! - [`scorer`] — [`CmdlineScorer`] (T0), [`BehaviorScorer`] (T1) and [`CorrelationScorer`] (T2), which run a
 //!   model with [`Forest::score`] and pair each score with its attribution.
@@ -17,6 +19,7 @@
 mod proto;
 
 pub mod bounds;
+pub mod export;
 pub mod features;
 pub mod forest;
 pub mod scorer;

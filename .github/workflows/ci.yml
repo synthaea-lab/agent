@@ -150,6 +150,7 @@ jobs:
       - name: release-tool PKCS#11 signing, against SoftHSM (Linux)
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends softhsm2 jq
           tools/test-pkcs11.sh
       # The ipc end-to-end test needs root / an elevated process to pass peer-auth, and

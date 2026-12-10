@@ -362,6 +362,13 @@ enum Command {
         #[arg(long, default_value = "ml/registry")]
         model_root: std::path::PathBuf,
     },
+    /// Writes feature vectors computed by the extractors the agent scores with, so the Python
+    /// training uses them instead of keeping a copy. JSON Lines in and out, nothing is
+    /// scanned or sent anywhere.
+    MlFeatures {
+        #[command(subcommand)]
+        kind: MlFeaturesKind,
+    },
     /// Lists or restores payloads automated quarantine moved aside (issue #25).
     /// The quarantine directory is derived from `--alerts` exactly as `run`
     /// derives it, so pass the same path the running agent was given.
@@ -372,6 +379,67 @@ enum Command {
         alerts: std::path::PathBuf,
         #[command(subcommand)]
         action: QuarantineAction,
+    },
+}
+
+/// What `ml-features` computes.
+#[derive(Subcommand)]
+enum MlFeaturesKind {
+    /// The 9 command-line features: reads one JSON string per line on the standard input (argv
+    /// separated by NUL), writes one 9-number array per line.
+    Cmdline,
+    /// The feature names of every extractor and the lineage word lists, as one JSON object.
+    Names,
+    /// The 6 lineage features: reads one `{parent_comm?, parent_image_path?}` object per line
+    /// on the standard input, writes one 6-number array per line.
+    Lineage,
+    /// The 2 rarity features: reads one `{sha256, snapshot, min_hosts}` object per line on the
+    /// standard input (`snapshot` is an id of `--snapshots`, or null), writes one 2-number array
+    /// per line.
+    Rarity {
+        /// JSON Lines of `{id, hosts_covered, common}`: the snapshots the lines refer to.
+        #[arg(long)]
+        snapshots: std::path::PathBuf,
+    },
+    /// One record per process incarnation (pid and process generation) of a capture: its exec
+    /// fields, the 8 correlation features of its window and, with an exec, the 17 T1 features.
+    Incarnations {
+        /// The capture, as `run --events` records it.
+        #[arg(long)]
+        events: std::path::PathBuf,
+        /// Window in seconds, ending at the incarnation's last event and holding the pid's events.
+        /// Without it, the incarnation's own events, all of them.
+        #[arg(long)]
+        window: Option<f64>,
+        /// Leave out the incarnations with fewer events than this in their window.
+        #[arg(long, default_value_t = 1)]
+        min_events: usize,
+        /// Leave out the incarnations that never exec'd.
+        #[arg(long)]
+        require_exec: bool,
+    },
+    /// The 9 behaviour features of the LLR calibration: one `{pid, vectors}` line per process,
+    /// one vector per window of `--window` seconds.
+    Behavior {
+        /// The capture, as `run --events` records it.
+        #[arg(long)]
+        events: std::path::PathBuf,
+        /// Window in seconds.
+        #[arg(long, default_value_t = 60.0)]
+        window: f64,
+    },
+    /// The 8 correlation features of every process of an `events.jsonl` capture: one
+    /// `{pid, features, feature_names}` line per process, over its window at its last event.
+    Correlation {
+        /// The capture, as `run --events` records it.
+        #[arg(long)]
+        events: std::path::PathBuf,
+        /// Correlation window in seconds.
+        #[arg(long, default_value_t = 60.0)]
+        window: f64,
+        /// Leave out the processes with fewer modeled events than this in their window.
+        #[arg(long, default_value_t = 1)]
+        min_events: usize,
     },
 }
 
@@ -400,6 +468,13 @@ fn main() -> std::process::ExitCode {
 
 fn try_main() -> anyhow::Result<std::process::ExitCode> {
     let cli = Cli::parse();
+
+    // `ml-features` computes numbers from files and standard input: it needs no install, and
+    // the training machine that calls it has none. It runs before the configuration is read.
+    if let Command::MlFeatures { kind } = cli.command {
+        run_ml_features(kind)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
 
     // Load the local install configuration BEFORE anything else — logging
     // level, spool paths, and (soon) transport URLs all come from here, and
@@ -566,6 +641,7 @@ fn try_main() -> anyhow::Result<std::process::ExitCode> {
                 );
             },
         ),
+        Command::MlFeatures { .. } => unreachable!("handled before the configuration is read"),
         Command::Quarantine { alerts, action } => match action {
             QuarantineAction::List => pipeline::quarantine_cmd::cmd_quarantine_list(
                 &alerts,
@@ -765,4 +841,92 @@ mod cli_tests {
         use clap::CommandFactory as _;
         Cli::command().debug_assert();
     }
+}
+
+/// `agent ml-features`: the extractors of the `ml` crate behind a pipe, for the training.
+fn run_ml_features(kind: MlFeaturesKind) -> anyhow::Result<()> {
+    use std::io::{BufReader, BufWriter, Write};
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    match kind {
+        MlFeaturesKind::Cmdline => {
+            ml::export::cmdline_vectors(std::io::stdin().lock(), &mut out)?;
+        }
+        MlFeaturesKind::Names => {
+            serde_json::to_writer_pretty(&mut out, &ml::export::names())?;
+            writeln!(out)?;
+        }
+        MlFeaturesKind::Lineage => {
+            ml::export::lineage_vectors(std::io::stdin().lock(), &mut out)?;
+        }
+        MlFeaturesKind::Rarity { snapshots } => {
+            let file = std::fs::File::open(&snapshots)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", snapshots.display()))?;
+            ml::export::rarity_vectors(BufReader::new(file), std::io::stdin().lock(), &mut out)?;
+        }
+        MlFeaturesKind::Incarnations {
+            events,
+            window,
+            min_events,
+            require_exec,
+        } => {
+            let window = window.map(seconds).transpose()?;
+            let summary = ml::export::incarnation_records(
+                open_capture(&events)?,
+                &mut out,
+                ml::export::IncarnationOptions {
+                    window,
+                    min_events,
+                    require_exec,
+                },
+            )?;
+            eprintln!(
+                "ml-features: {} events ({} modeled, {} lines skipped) -> {} records",
+                summary.events, summary.modeled, summary.skipped_lines, summary.records
+            );
+        }
+        MlFeaturesKind::Behavior { events, window } => {
+            let summary = pipeline::ml_export::behavior_vectors(
+                open_capture(&events)?,
+                &mut out,
+                seconds(window)?,
+            )?;
+            eprintln!(
+                "ml-features: {} events ({} used, {} lines skipped) -> {} processes",
+                summary.events, summary.used, summary.skipped_lines, summary.pids
+            );
+        }
+        MlFeaturesKind::Correlation {
+            events,
+            window,
+            min_events,
+        } => {
+            let summary = ml::export::correlation_vectors(
+                open_capture(&events)?,
+                &mut out,
+                seconds(window)?,
+                min_events,
+            )?;
+            eprintln!(
+                "ml-features: {} events ({} modeled, {} lines skipped) -> {} vectors",
+                summary.events, summary.modeled, summary.skipped_lines, summary.vectors
+            );
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// A number of seconds from the command line, as a duration.
+fn seconds(value: f64) -> anyhow::Result<std::time::Duration> {
+    anyhow::ensure!(
+        value.is_finite() && value >= 0.0,
+        "a window is a number of seconds, 0 or more"
+    );
+    Ok(std::time::Duration::from_secs_f64(value))
+}
+
+/// A capture file, buffered; the error names the file.
+fn open_capture(path: &std::path::Path) -> anyhow::Result<std::io::BufReader<std::fs::File>> {
+    let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    Ok(std::io::BufReader::new(file))
 }

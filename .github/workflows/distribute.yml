@@ -224,6 +224,7 @@ jobs:
           shopt -s nullglob
           rpms=(yum/x86_64/*.rpm)
           if [ "${#rpms[@]}" -gt 0 ]; then
+            sudo apt-get update -q
             sudo apt-get install -y --no-install-recommends createrepo-c
             createrepo_c --update yum/x86_64
             sign --armor --detach-sign --output yum/x86_64/repodata/repomd.xml.asc yum/x86_64/repodata/repomd.xml

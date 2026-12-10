@@ -38,8 +38,8 @@ pub const O_TRUNC: u32 = 0o1000;
 /// (`O_ACCMODE`), not independent bits, and the `0o3` combination is invalid —
 /// `open(2)` refuses it with `EINVAL`, so no write can result and counting it
 /// would let crafted always-failing opens inflate behavioral write counts.
-/// The Python mirror (`synthaea_ml.features.posix.has_write_intent`) must match
-/// this exactly — parity-tested against shared fixtures.
+/// The training reads the vectors this feeds from the agent (`agent ml-features`), so
+/// there is no other copy of it.
 ///
 /// Lives in `schema` deliberately: a pure helper on a field this crate
 /// defines, additive to the semi-frozen surface (no serialization impact),

@@ -27,6 +27,7 @@ mod host;
 pub mod integrity;
 pub mod inventory;
 pub mod ipc_handler;
+pub mod ml_export;
 mod own_traffic;
 pub mod protected;
 pub mod quarantine_cmd;
