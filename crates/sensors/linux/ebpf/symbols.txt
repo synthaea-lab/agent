@@ -65,6 +65,7 @@ map maps RECVFROM_ARGS
 map maps REMOVEXATTR_SCRATCH
 map maps RENAME_SCRATCH
 map maps RING_DROPS
+map maps RLIMIT_EVENTS
 map maps SETXATTR_SCRATCH
 map maps SET_TIME_SCRATCH
 map maps SIGNAL_EVENTS
@@ -105,6 +106,7 @@ program raw_tp/sys_enter raw_file_open_filter
 program raw_tp/sys_enter raw_file_removexattr_filter
 program raw_tp/sys_enter raw_file_rename_filter
 program raw_tp/sys_enter raw_file_setxattr_filter
+program raw_tp/sys_enter raw_prlimit_enter
 program raw_tp/sys_enter raw_sys_enter
 program raw_tp/sys_enter raw_sys_enter_tc
 program raw_tp/sys_exit raw_sys_exit
