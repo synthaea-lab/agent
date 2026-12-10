@@ -89,7 +89,9 @@ evaluation keeps one child process open and asks one string at a time.
   incarnation is all of its own events (the robustness evaluation). `behavior` opens a window at
   a process's first event and closes it at the first event more than `window` later.
 - **Precision.** Values are written as `f32`, the precision the model is scored in, in their
-  shortest form (`2.5216405`, not the f64 they widen to).
+  shortest form (`2.5216405`, not the f64 they widen to). The entropy and the time spans
+  (`span_s`, the behaviour delays) are computed in f64 and rounded once, which is also what the
+  Python extractors fed the trainers (f64, cast to float32).
 - **Bad input.** A capture line that is not a `schema::Event` is skipped and counted on stderr; a
   byte that is not UTF-8 is replaced (U+FFFD) and the line kept. A line-oriented op stops at a
   line it cannot parse and names its number. An empty capture gives no output and exit status 0.
@@ -101,6 +103,15 @@ lineage cases, the 25 rarity cases and 5,183 incarnation records, with no differ
 also flags `/tmp/`, `/var/tmp/` and `/dev/shm/`, which the Python copy did not (44 vectors). The
 Bayes filter runs on the Rust definition, so the LLR table calibrated on the Python vectors was
 calibrated on a different feature 5; re-running `calibrate_llr` fixes it.
+
+The same check end to end, on the three captures of 2026-12-07 (3.8 million lines): the
+correlation, T1 and behaviour datasets built by the old Python path and through `ml-features`
+are equal as float32 (behaviour feature 5 aside), and `train_linux`, `train_windows`,
+`train_behavior` and `train_correlation` write byte-identical `model.onnx` and
+`model_metadata.json` from either (with `PYTHONHASHSEED` fixed: skl2onnx orders the opset
+imports of the file by hash, so the bytes of two runs can differ without the model changing). A
+regenerated dataset file is still not the same file: the numbers are written in their f32 form,
+so its sha256, which a model record binds, changes.
 
 The golden fixtures are this crate's own (`crates/ml/tests/fixtures/`, and
 `crates/correlator/tests/fixtures/behavior_golden.jsonl`): first written by the Python
