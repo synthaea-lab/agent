@@ -180,6 +180,60 @@ jobs:
             exit 1
           fi
 
+      # The router line above says the tail-call router attached, not that each file handler
+      # reaches its filter program: a tail call to an empty FILE_FILTER_PROGS slot falls through
+      # and the event goes out unfiltered (#526). So the installed agent runs by hand with an
+      # event log, and one process opens what the open filter keeps and what it drops. The two
+      # dropped kinds stay at zero only if `raw_file_open_filter` ran; the kept one shows the
+      # zeros are not a sensor that emits nothing.
+      - name: Check that file events reach their tail-called filter
+        run: |
+          sudo systemctl stop synthaea-agent
+          events="$RUNNER_TEMP/events.ndjson"
+          log="$RUNNER_TEMP/agent-manual.log"
+          sudo /var/lib/synthaea/current/agent run --standalone \
+            --alerts "$RUNNER_TEMP/alerts.ndjson" --events "$events" >"$log" 2>&1 &
+          agent=$!
+          ready=""
+          for i in $(seq 1 30); do
+            ready="$(grep -o \
+              -e "sys_enter router filters file events through tail calls" \
+              -e "tail-call sys_enter router refused" "$log" | tail -n 1)" || true
+            [ -n "$ready" ] && break
+            sleep 1
+          done
+          if [ "$ready" != "sys_enter router filters file events through tail calls" ]; then
+            echo "the manual agent did not attach the tail-call router: ${ready:-no router line}"
+            tail -n 80 "$log"; exit 1
+          fi
+          sleep 2
+          # One process with its own comm: an absolute read the filter keeps (/etc/shadow), a
+          # /proc read it drops by prefix and a relative sysfs read it drops by descriptor (#334).
+          sudo python3 - <<'PY'
+          import ctypes, os
+          ctypes.CDLL(None).prctl(15, b"tcprobe", 0, 0, 0)  # PR_SET_NAME
+          os.close(os.open("/etc/shadow", os.O_RDONLY))
+          for _ in range(20):
+              os.close(os.open("/proc/self/status", os.O_RDONLY))
+          net = os.open("/sys/class/net/lo", os.O_RDONLY | os.O_DIRECTORY)
+          for _ in range(20):
+              os.close(os.open("uevent", os.O_RDONLY, dir_fd=net))
+          PY
+          sleep 5
+          # sudo passes the signal on to the agent it started.
+          sudo kill -TERM "$agent" || true
+          sleep 2
+          probe='select(.type == "file_open" and .meta.comm == "tcprobe")'
+          kept="$(sudo jq -c "$probe | select(.path == \"/etc/shadow\")" "$events" | wc -l)"
+          proc="$(sudo jq -c "$probe | select(.path | startswith(\"/proc/\"))" "$events" | wc -l)"
+          sysfs="$(sudo jq -c "$probe | select(.path | endswith(\"uevent\"))" "$events" | wc -l)"
+          echo "tcprobe file_open events: /etc/shadow=$kept /proc=$proc sysfs uevent=$sysfs"
+          if [ "$kept" -lt 1 ] || [ "$proc" -ne 0 ] || [ "$sysfs" -ne 0 ]; then
+            echo "expected /etc/shadow >= 1, /proc = 0 and sysfs uevent = 0"
+            sudo jq -c "$probe" "$events" | head -n 20
+            tail -n 40 "$log"; exit 1
+          fi
+
       # Only when release.yml calls this workflow: the .deb that the steps above built,
       # installed and started is the one that ships.
       - name: Upload the .deb for the release
