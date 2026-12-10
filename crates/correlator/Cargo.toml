@@ -18,8 +18,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# Cross-repo contract fixture (the `ml` sibling checkout), skipped when absent.
-siblings = { path = "../siblings" }
 serde_json = { workspace = true }
 schema = { path = "../schema", features = ["test-fixtures"] }
 proptest = "1.11.0"

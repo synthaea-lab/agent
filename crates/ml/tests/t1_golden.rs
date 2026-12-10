@@ -16,9 +16,17 @@ use event_window::EventBus;
 use ml::features::t1::{FEATURE_COUNT, FEATURE_NAMES, extract_features};
 use schema::Event;
 
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// In this crate's `tests/fixtures/`.
+
+/// A fixture of this crate's `tests/fixtures/`, pinned here since the Python extractors that
+/// used to generate it are gone.
+fn fixture(path: &str) -> String {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
+}
+
 const EVENTS_PATH: &str = "tests/fixtures/t1_events.jsonl";
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// In this crate's `tests/fixtures/`.
 const GOLDEN_PATH: &str = "tests/fixtures/t1_golden.jsonl";
 
 /// The golden file is f64 (Python); Rust computes in f32.
@@ -29,8 +37,8 @@ fn close(got: f32, expected: f64) -> bool {
 
 #[test]
 fn vectors_match_the_python_t1_features() {
-    let events = siblings::require!("ml", EVENTS_PATH);
-    let golden = siblings::require!("ml", GOLDEN_PATH);
+    let events = fixture(EVENTS_PATH);
+    let golden = fixture(GOLDEN_PATH);
     // One 60 s window: every fixture event fits, so no eviction and the per-incarnation
     // windows agree with the Python dataset builder's.
     let mut bus = EventBus::new(Duration::from_secs(60));

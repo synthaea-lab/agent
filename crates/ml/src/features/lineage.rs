@@ -14,7 +14,7 @@
 use schema::ExecEvent;
 
 /// See `lineage.py::SHELL_COMMS` — keep in sync.
-const SHELL_COMMS: &[&str] = &[
+pub const SHELL_COMMS: &[&str] = &[
     "bash",
     "sh",
     "zsh",
@@ -30,7 +30,7 @@ const SHELL_COMMS: &[&str] = &[
 // One entry per line so each comment stays on its own name; rustfmt would pack
 // these short strings and pull the comments onto the wrong entries.
 #[rustfmt::skip]
-const WEBSERVER_COMMS: &[&str] = &[
+pub const WEBSERVER_COMMS: &[&str] = &[
     "httpd",
     "nginx",
     "apache2",
@@ -45,7 +45,7 @@ const WEBSERVER_COMMS: &[&str] = &[
 ];
 
 /// See `lineage.py::OFFICE_COMMS` — keep in sync.
-const OFFICE_COMMS: &[&str] = &[
+pub const OFFICE_COMMS: &[&str] = &[
     "winword.exe",
     "excel.exe",
     "powerpnt.exe",
@@ -60,7 +60,7 @@ const OFFICE_COMMS: &[&str] = &[
 
 /// See `lineage.py::SYSTEM_PATHS` — keep in sync.
 /// Unix and Windows system directories where legitimate parent processes reside.
-const SYSTEM_PATHS: &[&str] = &[
+pub const SYSTEM_PATHS: &[&str] = &[
     "/usr/bin/",
     "/bin/",
     "/sbin/",
@@ -78,7 +78,7 @@ const SYSTEM_PATHS: &[&str] = &[
 
 /// See `lineage.py::SUSPICIOUS_PATHS` — keep in sync.
 /// Directories where malware droppers commonly execute from.
-const SUSPICIOUS_PATHS: &[&str] = &[
+pub const SUSPICIOUS_PATHS: &[&str] = &[
     "/tmp/",
     "/var/tmp/",
     "/dev/shm/",
@@ -124,40 +124,26 @@ fn matches_path_ci(path: &str, needles: &[&str]) -> bool {
 /// scoring is deferred to a future issue (#44 + #49 dependencies).
 #[must_use]
 pub fn extract_features(event: &ExecEvent) -> [f32; 6] {
-    let has_parent = event.parent_comm.is_some() || event.parent_image_path.is_some();
+    extract_from_parts(
+        event.parent_comm.as_deref(),
+        event.parent_image_path.as_deref(),
+    )
+}
 
-    let parent_comm_is_shell = event
-        .parent_comm
-        .as_ref()
-        .is_some_and(|comm| matches_comm_ci(comm, SHELL_COMMS));
-
-    let parent_comm_is_webserver = event
-        .parent_comm
-        .as_ref()
-        .is_some_and(|comm| matches_comm_ci(comm, WEBSERVER_COMMS));
-
-    let parent_comm_is_office = event
-        .parent_comm
-        .as_ref()
-        .is_some_and(|comm| matches_comm_ci(comm, OFFICE_COMMS));
-
-    let parent_path_is_system = event
-        .parent_image_path
-        .as_ref()
-        .is_some_and(|path| matches_path_ci(path, SYSTEM_PATHS));
-
-    let parent_path_is_suspicious = event
-        .parent_image_path
-        .as_ref()
-        .is_some_and(|path| matches_path_ci(path, SUSPICIOUS_PATHS));
+/// [`extract_features`] from the two fields it reads, for a caller that has no `ExecEvent`
+/// (the training export, which is handed a record with just these).
+#[must_use]
+pub fn extract_from_parts(parent_comm: Option<&str>, parent_image_path: Option<&str>) -> [f32; 6] {
+    let has_parent = parent_comm.is_some() || parent_image_path.is_some();
+    let flag = |on: bool| if on { 1.0 } else { 0.0 };
 
     [
-        if has_parent { 1.0 } else { 0.0 },
-        if parent_comm_is_shell { 1.0 } else { 0.0 },
-        if parent_comm_is_webserver { 1.0 } else { 0.0 },
-        if parent_comm_is_office { 1.0 } else { 0.0 },
-        if parent_path_is_system { 1.0 } else { 0.0 },
-        if parent_path_is_suspicious { 1.0 } else { 0.0 },
+        flag(has_parent),
+        flag(parent_comm.is_some_and(|comm| matches_comm_ci(comm, SHELL_COMMS))),
+        flag(parent_comm.is_some_and(|comm| matches_comm_ci(comm, WEBSERVER_COMMS))),
+        flag(parent_comm.is_some_and(|comm| matches_comm_ci(comm, OFFICE_COMMS))),
+        flag(parent_image_path.is_some_and(|path| matches_path_ci(path, SYSTEM_PATHS))),
+        flag(parent_image_path.is_some_and(|path| matches_path_ci(path, SUSPICIOUS_PATHS))),
     ]
 }
 

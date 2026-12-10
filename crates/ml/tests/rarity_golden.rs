@@ -14,7 +14,15 @@ use std::collections::HashSet;
 use ml::features::rarity::{CommonSet, FEATURE_COUNT, FEATURE_NAMES, extract_features};
 use serde_json::Value;
 
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// In this crate's `tests/fixtures/`.
+
+/// A fixture of this crate's `tests/fixtures/`, pinned here since the Python extractors that
+/// used to generate it are gone.
+fn fixture(path: &str) -> String {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
+}
+
 const GOLDEN_PATH: &str = "tests/fixtures/rarity_golden.jsonl";
 
 /// A snapshot as a plain set: the extractor only needs a membership test and the coverage.
@@ -52,7 +60,7 @@ fn snapshot_from_json(value: &Value) -> Option<Snapshot> {
 
 #[test]
 fn parity_with_rarity_py() {
-    let golden = siblings::require!("ml", GOLDEN_PATH);
+    let golden = fixture(GOLDEN_PATH);
     let mut cases = 0;
     for line in golden.lines().filter(|l| !l.trim().is_empty()) {
         let row: Value = serde_json::from_str(line).expect("invalid golden line");

@@ -56,7 +56,8 @@ impl BehaviorVector {
     /// Computes the vector for the events of a single PID (already filtered by the
     /// caller). Returns `None` if the slice is empty — a PID with no events has no
     /// behavior.
-    pub(crate) fn from_window(events: &[&Event]) -> Option<Self> {
+    #[must_use]
+    pub fn from_window(events: &[&Event]) -> Option<Self> {
         if events.is_empty() {
             return None;
         }
@@ -220,7 +221,8 @@ mod golden_tests {
 
     use super::BehaviorVector;
 
-    /// In the `ml` sibling repo; read at run time, the test skips without it.
+    /// In this crate's `tests/fixtures/`, pinned here since the Python extractor that generated
+    /// it is gone.
     const GOLDEN_PATH: &str = "tests/fixtures/behavior_golden.jsonl";
 
     /// The golden file is f64 (Python); the Rust side computes in f32. Tolerance is loose
@@ -281,8 +283,11 @@ mod golden_tests {
     }
 
     #[test]
-    fn parity_with_behavior_py() {
-        let golden = siblings::require!("ml", GOLDEN_PATH);
+    fn behavior_vectors_match_the_pinned_golden() {
+        let golden = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN_PATH),
+        )
+        .expect("tests/fixtures/behavior_golden.jsonl");
         let mut cases = 0;
         for line in golden.lines().filter(|l| !l.trim().is_empty()) {
             let row: Value = serde_json::from_str(line).expect("invalid golden line");

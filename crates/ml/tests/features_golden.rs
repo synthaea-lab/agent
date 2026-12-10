@@ -13,7 +13,15 @@
 
 use ml::features::cmdline::{FEATURE_NAMES, extract_features};
 
-/// In the `ml` sibling repo; read at run time, the test skips without it.
+/// In this crate's `tests/fixtures/`.
+
+/// A fixture of this crate's `tests/fixtures/`, pinned here since the Python extractors that
+/// used to generate it are gone.
+fn fixture(path: &str) -> String {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
+}
+
 const GOLDEN_PATH: &str = "tests/fixtures/features_golden.jsonl";
 
 /// The golden file is f64 (Python); the Rust side computes in f32. Tolerance is loose
@@ -25,7 +33,7 @@ fn close(got: f32, expected: f64) -> bool {
 
 #[test]
 fn parity_with_cmdline_py() {
-    let golden = siblings::require!("ml", GOLDEN_PATH);
+    let golden = fixture(GOLDEN_PATH);
     let mut cases = 0;
     for line in golden.lines().filter(|l| !l.trim().is_empty()) {
         let row: serde_json::Value = serde_json::from_str(line).expect("invalid golden line");
