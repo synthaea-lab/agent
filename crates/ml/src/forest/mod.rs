@@ -39,7 +39,10 @@
 
 mod onnx;
 
-use onnx::{build_trees, find_graph, leaf_encoders, parse_graph, resolve_column_mapping};
+use onnx::{
+    ScoreHead, build_trees, find_graph, leaf_encoders, parse_graph, resolve_column_mapping,
+    score_head,
+};
 
 /// Model files come from the update channel; parsing must fail closed and loudly.
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +96,9 @@ pub(crate) struct Tree {
 pub struct Forest {
     trees: Vec<Tree>,
     n_features: usize,
+    /// The arithmetic around the trees, when the graph has the shape [`Forest::score`]
+    /// reproduces; `None` leaves the forest usable for attribution only.
+    head: Option<ScoreHead>,
 }
 
 /// One input's per-feature attribution (see module docs for the semantics).
@@ -149,7 +155,12 @@ impl Forest {
                 "no TreeEnsembleRegressor node in graph",
             ));
         }
-        Ok(Forest { trees, n_features })
+        let head = score_head(&parsed, trees.len()).ok();
+        Ok(Forest {
+            trees,
+            n_features,
+            head,
+        })
     }
 
     /// Number of input features the ensemble reads (highest referenced index + 1).
@@ -163,6 +174,61 @@ impl Forest {
     #[must_use]
     pub fn n_trees(&self) -> usize {
         self.trees.len()
+    }
+
+    /// `true` when [`Forest::score`] can reproduce the graph's `scores` output.
+    #[must_use]
+    pub fn can_score(&self) -> bool {
+        self.head.is_some()
+    }
+
+    /// The model's `scores` output for `x`: sklearn's `IsolationForest.decision_function`
+    /// (negative is anomalous, positive is normal), computed from the tree walk and the
+    /// constants read back out of the graph, so no ONNX runtime is needed.
+    ///
+    /// The graph computes in `f32`; this sums the leaf values in `f64` and rounds once,
+    /// so the two agree to a few units of the last `f32` digit, not bit for bit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::Unsupported`] when the graph's tail is not the shape the
+    /// head reader knows, and [`ParseError::Inconsistent`] when `x` is shorter than the
+    /// model's feature space.
+    pub fn score(&self, x: &[f32]) -> Result<f32, ParseError> {
+        let head = self.head.ok_or(ParseError::Unsupported(
+            "score head is not the skl2onnx isolation-forest shape",
+        ))?;
+        if x.len() < self.n_features {
+            return Err(ParseError::Inconsistent(
+                "input shorter than the feature space",
+            ));
+        }
+        let mut leaf_sum = 0.0f64;
+        for tree in &self.trees {
+            let mut current = 0usize;
+            loop {
+                let node = &tree.nodes[current];
+                match node.kind {
+                    NodeKind::Leaf => {
+                        leaf_sum += node.expected;
+                        break;
+                    }
+                    NodeKind::Branch {
+                        feature,
+                        threshold,
+                        true_child,
+                        false_child,
+                    } => {
+                        current = if x[feature] <= threshold {
+                            true_child as usize
+                        } else {
+                            false_child as usize
+                        };
+                    }
+                }
+            }
+        }
+        Ok(head.apply(leaf_sum))
     }
 
     /// Walks every tree with `x` and returns the per-feature attribution.
