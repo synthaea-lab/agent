@@ -3,9 +3,9 @@
 //!
 //! ## Why the structure is parsed at all
 //!
-//! Inference runs through onnxruntime, which executes the graph as a black
-//! box and returns only the score. The "explanations at detection time" commitment
-//! (`docs/detection/ml.md`) needs the *walk*, not just the result — so this module
+//! The agent executes no ONNX graph: the score is computed from this parse
+//! ([`Forest::score`]), and the "explanations at detection time" commitment
+//! (`docs/detection/ml.md`) needs the *walk*, not just the result. So this module
 //! reads the tree structure back out of the model file itself: an `ai.onnx.ml`
 //! `TreeEnsembleRegressor` node stores its trees as flat attribute arrays
 //! (`nodes_featureids`, `nodes_values`, children, modes). skl2onnx emits one such

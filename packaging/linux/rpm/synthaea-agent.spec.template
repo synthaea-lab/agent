@@ -31,7 +31,7 @@ ML-based anomaly detection, and response capabilities.
 # lab releases) would put that key into the agent (tools/check-no-test-key.sh).
 # Honour CARGO_TARGET_DIR (a small build host may keep its target directory elsewhere);
 # %install reads the same variable.
-cargo build --release --bins -p agent -p watchdog -p cli --no-default-features --features agent/dynamic-onnx
+cargo build --release --bins -p agent -p watchdog -p cli --no-default-features
 
 %install
 # Binaries to bootstrap directory

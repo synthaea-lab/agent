@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""List the DLLs a Windows executable imports, and fail on the ones a static ONNX
-Runtime build must not need (#337).
+"""List the DLLs a Windows executable imports, and fail on the ones a packaged build
+must not need (#337).
 
 `dumpbin /dependents` needs a Visual Studio developer prompt; this reads the PE
 import tables directly (regular and delay-load) with the standard library, so it
@@ -13,11 +13,10 @@ Patterns with `*` or `?` are expanded by the script (PowerShell and cmd do not).
 `--forbid` adds a DLL to the default list and can be repeated; put `--` before the
 files when it is the last option.
 
-Exits 1 if any file imports a forbidden DLL (default: onnxruntime.dll, the shared
-build; directml.dll and d3d12.dll, the DirectML execution provider the prebuilt
-download links and the agent never uses). dxgi.dll is not forbidden: it is an OS
-component that onnxruntime's own device discovery imports even in a CPU-only build,
-so it stays in a source build too. Exits 2 on a file that is not a 64-bit PE.
+Exits 1 if any file imports a forbidden DLL (default: onnxruntime.dll, directml.dll and
+d3d12.dll: the agent used to link onnxruntime and none of them is a dependency any more,
+so their return would mean a runtime was added back). Exits 2 on a file that is not a
+64-bit PE.
 """
 
 import argparse

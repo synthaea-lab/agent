@@ -1,9 +1,10 @@
 # On-device ML (`ml`)
 
 The [`ml`](../../crates/ml/src/lib.rs) crate turns events into feature vectors and scores them
-with Isolation Forest models trained by the Python pipeline in the public `ml` repo. Inference
-runs through onnxruntime ([`ort`](../../crates/ml/src/scorer.rs)). Every score can come with a
-per-feature attribution, computed from the same model bytes.
+with Isolation Forest models trained by the Python pipeline in the public `ml` repo. The model
+file is ONNX, the exchange format with that pipeline, and no ONNX runtime executes it: the agent
+parses the trees out of the file and walks them itself ([`Forest::score`](../../crates/ml/src/forest/mod.rs)).
+Every score can come with a per-feature attribution, computed from the same parsed trees.
 
 Models are data. They are read from disk at load time, never embedded in the binary. A model
 that is missing or broken degrades the agent to "no ML evidence"; it never stops detection.
@@ -69,21 +70,24 @@ All three scorers follow the same shape:
 
 ```mermaid
 flowchart LR
-    B[model.onnx bytes] --> S[ort Session]
-    B --> F[Forest::from_onnx_bytes]
+    B[model.onnx bytes] --> F[Forest::from_onnx_bytes]
     M[model_metadata.json] --> T[threshold]
     M --> FB[FeatureBounds]
     X[features] --> OOD{FeatureBounds::validate}
     OOD -->|outside| E[Err FeatureOutOfBounds]
-    OOD -->|inside| R[session.run → score]
+    OOD -->|inside| R[Forest::score]
     R --> TH{score >= threshold?}
     TH -->|yes: normal| N[Ok None]
     TH -->|no: anomalous| Y[Ok Some score]
     Y -.score_explained.-> A[Forest::attribute → top-k]
 ```
 
-- **Score.** The model computes `IsolationForest.decision_function`: negative is anomalous,
-  positive is normal.
+- **Score.** `Forest::score` computes `IsolationForest.decision_function`: negative is anomalous,
+  positive is normal. It sums the leaf values of the trees and applies the arithmetic skl2onnx
+  puts after them (`0.5 - 2^(-sum / divisor)`), with the constants read back out of the graph.
+  A graph whose tail is not that shape is refused at load, never scored with other arithmetic
+  (`ScorerError::Parse`). The walk is pinned against onnxruntime by
+  [`forest_score_parity.rs`](../../crates/ml/tests/forest_score_parity.rs).
 - **Conformal threshold.** `threshold` in `model_metadata.json` is calibrated in the pipeline
   against a false-positive budget on held-out benign data. A score at or above it returns
   `Ok(None)`. A normal point contributes nothing, so the budget is enforced on the device.
@@ -102,14 +106,13 @@ flowchart LR
 - **T2 gate.** `CorrelationScorer::score` returns `None` while the pid's window holds fewer
   than [`MIN_EVENT_COUNT`](../../crates/ml/src/scorer/correlation.rs) (3) events. The vector is
   then almost all zeros, and training excluded such points too.
-- **One runtime environment.** onnxruntime allows one environment per process, so the
-  scorers share one created on first use (`session_builder`).
+- **No `&mut`.** Scoring reads the parsed trees and changes nothing, so `score` takes `&self`.
 
 ### Attribution
 
 [`forest/`](../../crates/ml/src/forest/mod.rs) parses the tree structure back out of the ONNX
-file. onnxruntime returns only the score, and an explanation needs the path through the trees.
-The parser reads `ai.onnx.ml` `TreeEnsembleRegressor` nodes as skl2onnx emits them for an
+file. The score and its explanation both need the path through the trees, so one parse feeds
+both. The parser reads `ai.onnx.ml` `TreeEnsembleRegressor` nodes as skl2onnx emits them for an
 `IsolationForest`: one node per tree behind a `Gather` that selects input columns, and the two
 `LabelEncoder`s that map a leaf to its path length and its training-sample count.
 
@@ -222,17 +225,19 @@ provisional.
 
 ## Build
 
-The default `dynamic-onnx` feature downloads a prebuilt onnxruntime for development builds.
-Release builds use `--no-default-features` and link a static onnxruntime from
-`ORT_LIB_LOCATION` ([`Cargo.toml`](../../crates/ml/Cargo.toml)). The prebuilt library needs a
-recent libstdc++ and does not link on older distributions
-([#53](https://github.com/synthaea-lab/agent/issues/53)).
+There is no ONNX runtime to build, download or link: the default and the packaged builds
+(`--no-default-features`, which only drops the test signing key) compile the same `ml` crate.
+Until the walk replaced it, the agent linked onnxruntime through `ort`, built from source on
+every platform for a release; that was the cause of
+[#53](https://github.com/synthaea-lab/agent/issues/53) (the prebuilt library needed a recent
+libstdc++).
 
 ## Testing
 
 | Test | What it pins |
 | --- | --- |
-| [`scorer.rs`](../../crates/ml/tests/scorer.rs) | T0: Rust extraction through `ort` reproduces the Python/onnxruntime scores (`scorer_golden.json`) |
+| [`scorer.rs`](../../crates/ml/tests/scorer.rs) | T0: Rust extraction and scoring reproduce the Python/onnxruntime scores (`scorer_golden.json`) |
+| [`forest_score_parity.rs`](../../crates/ml/tests/forest_score_parity.rs) | `Forest::score` against what onnxruntime scored for the fixture models (`forest_score_reference.jsonl`, regenerated by `tools/gen-forest-score-reference.py`): 300 inputs each, NaN and out-of-range values included, tolerance 1e-6. When the walk replaced onnxruntime it was run live on 8 models, 4,000 inputs each: worst difference 1.9e-7 |
 | [`correlation_scorer.rs`](../../crates/ml/tests/correlation_scorer.rs) | T2: scores from an `EventBus` window match the Python reference, including the `MIN_EVENT_COUNT` gate |
 | [`t1_scorer.rs`](../../crates/ml/tests/t1_scorer.rs) | T1: score parity, recycled pids scored as their own incarnation, threshold, out-of-bounds error, metadata strictness |
 | golden tests above | Rust/Python feature parity, attribution parity, snapshot format |

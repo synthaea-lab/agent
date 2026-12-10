@@ -63,9 +63,9 @@ Windows and macOS.
 
 - [rustup](https://rustup.rs). The compiler version is pinned in
   [rust-toolchain.toml](rust-toolchain.toml), and rustup installs it on the first build.
-- The default build downloads a prebuilt ONNX Runtime, which needs a recent C++ runtime: it
-  does not link on Debian 12 or Ubuntu 22.04. The static build that packages use is
-  described in [docs/packaging.md](docs/packaging.md).
+- No ONNX runtime is downloaded or linked: the `ml` crate scores from the model's own trees, so
+  the default build links on Debian 12 as well. The packaged build is described in
+  [docs/packaging.md](docs/packaging.md).
 - On Linux, the eBPF probes are compiled only when the eBPF toolchain and `bpf-linker` are
   installed. [packaging/toolchain/linux-toolchain.sh](packaging/toolchain/linux-toolchain.sh)
   provisions them. Without them the build still succeeds: `agent status` reports the

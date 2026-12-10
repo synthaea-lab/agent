@@ -17,7 +17,7 @@ echo "Version: $VERSION"
 
 # Build binaries
 echo "Building release binaries..."
-cargo build --release --bins -p agent -p watchdog -p cli --no-default-features --features agent/dynamic-onnx
+cargo build --release --bins -p agent -p watchdog -p cli --no-default-features
 
 # The shipped artifacts: no public test signing key.
 tools/assert-no-test-key.sh target/release/agent target/release/watchdog target/release/cli

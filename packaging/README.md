@@ -2,15 +2,15 @@
 
 Everything that turns build output into an installable agent running as a service.
 [docs/packaging.md](../docs/packaging.md) explains the design in full: what each package
-installs, how it cooperates with the self-updater, and the build constraints (static ONNX
-Runtime, embedded eBPF probes, no public test key).
+installs, how it cooperates with the self-updater, and the build constraints (static binaries,
+embedded eBPF probes, no public test key).
 
 | Folder | Artifacts | Service integration |
 | --- | --- | --- |
 | [`linux/`](linux/README.md) | static musl `.deb` and `.apk`; `.rpm` | systemd unit, sysusers and tmpfiles; OpenRC on Alpine |
 | [`windows/`](windows/README.md) | MSI (WiX v3) | Windows service registered by the watchdog |
 | [`macos/`](macos/README.md) | app bundle and `.pkg` (design only) | launchd daemon and a network system extension |
-| [`toolchain/`](toolchain) | build-machine provisioning, static ONNX Runtime build | none |
+| [`toolchain/`](toolchain) | build-machine provisioning | none |
 
 Rules every package follows:
 

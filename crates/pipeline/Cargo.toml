@@ -10,8 +10,6 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["dynamic-onnx"]
-dynamic-onnx = ["ml/dynamic-onnx"]
 # Seams for the tests of the binary that wires the pipeline.
 test-fixtures = []
 # The public test signing key set; see `delivery`.

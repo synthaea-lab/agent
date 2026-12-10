@@ -1,7 +1,7 @@
 # ml
 
 On-device machine learning for the agent: feature extraction from `schema` events and
-Isolation Forest scoring through ONNX Runtime ([`ort`](https://crates.io/crates/ort)).
+Isolation Forest scoring, computed in Rust from the trees of the exported ONNX model.
 The models are trained, calibrated and exported by
 [synthaea-lab/ml](https://github.com/synthaea-lab/ml) and loaded from disk at start-up; a
 missing or invalid model leaves the agent running without ML evidence.
@@ -22,33 +22,13 @@ the training pipeline. A model scores correctly only if both sides build the sam
 the same input, so each extractor is pinned by a golden fixture that both repositories test
 against. Change a feature on both sides in step, and retrain the model.
 
-## ONNX Runtime linking
+## Scoring without a runtime
 
-The default `dynamic-onnx` feature downloads a prebuilt ONNX Runtime, which keeps
-development builds fast. Packaged builds use `--no-default-features` and link ONNX Runtime
-1.30.0 statically, so the agent ships as one binary with no shared library to load.
-
-Static build on Linux or macOS:
-
-```sh
-./packaging/toolchain/build-onnxruntime-static.sh
-export ORT_LIB_LOCATION="$PWD/onnxruntime/build/Linux/Release"   # on macOS: build/MacOS/Release
-eval "$(./packaging/toolchain/ort-static-link-flags.sh)"
-cargo test -p ml --release --no-default-features
-```
-
-Static build on Windows (MSVC), from PowerShell:
-
-```powershell
-.\packaging\toolchain\build-onnxruntime-static.ps1
-$env:ORT_LIB_LOCATION = "$PWD\onnxruntime\build\Windows\Release\Release"
-.\packaging\toolchain\ort-static-link-flags.ps1 | Invoke-Expression
-cargo test -j 1 -p ml --release --no-default-features
-```
-
-Prerequisites, build times and platform notes are in
-[onnxruntime-static-build.md](../../packaging/toolchain/onnxruntime-static-build.md) and
-[onnxruntime-static-build-macos.md](../../packaging/toolchain/onnxruntime-static-build-macos.md).
+The `.onnx` file is the exchange format with the training pipeline, and nothing executes it:
+[`Forest`](src/forest/mod.rs) parses the trees and the constants of the score head out of the
+file and [`Forest::score`](src/forest/mod.rs) walks them, so there is no ONNX Runtime to build,
+link or ship. `tests/forest_score_parity.rs` pins that walk against onnxruntime (see the
+test for how, and how to add a model to it).
 
 ## Testing
 

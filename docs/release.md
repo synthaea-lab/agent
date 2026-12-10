@@ -105,8 +105,8 @@ for the input.
    from the Actions tab.
 3. Check the PR: `CHANGELOG.md`, `version = "0.0.1"` in `Cargo.toml`, the three packaging files,
    and the `Cargo.lock` commit from the `lockfile` job.
-4. Merge it. The tag `v0.0.1` and a draft release appear; `release.yml` builds for a few hours
-   (a cold ONNX Runtime build dominates on Windows and macOS).
+4. Merge it. The tag `v0.0.1` and a draft release appear; `release.yml` builds the per-OS
+   artifacts (the packaging jobs dominate the time).
 5. With no signing secrets set, the result is the pre-release **"v0.0.1 — Alpha (unsigned)"**,
    whose notes open with a warning listing which platforms are unsigned.
 

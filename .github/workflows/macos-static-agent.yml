@@ -1,21 +1,14 @@
 name: macOS static agent
 
-# The release posture of the model-delivery design on macOS (#338): onnxruntime built from source and linked
-# statically, so the agent loads no libonnxruntime.dylib. The default `dynamic-onnx` build
-# that ci.yml runs never exercises this link, so without this job a shared-library dependency
-# could come back unnoticed. Same posture as the Windows and Linux static jobs: on main and on
-# the changes that can break the link, not on every PR.
-#
-# Written without a Mac, then run on a hosted Apple Silicon runner (macos-15, 2026-10-12): every
-# step passed on the first run. The measurements and what each assumption turned out to be are in
-# packaging/toolchain/onnxruntime-static-build-macos.md.
+# The release posture on macOS (#338): the packaged build (`--no-default-features`) loads no
+# dynamic library beyond the system's. ci.yml builds the default features; this job builds the
+# packaged ones and checks what the binary imports, so a shared-library dependency could not
+# come back unnoticed. On main and on the changes that can break it, not on every PR.
 on:
   pull_request:
     paths:
       - "apps/agent/Cargo.toml"
       - "crates/ml/**"
-      - "packaging/toolchain/build-onnxruntime-static.sh"
-      - "packaging/toolchain/ort-static-link-flags.sh"
       - "tools/check-macho-imports.py"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -27,8 +20,6 @@ on:
     paths:
       - "apps/agent/Cargo.toml"
       - "crates/ml/**"
-      - "packaging/toolchain/build-onnxruntime-static.sh"
-      - "packaging/toolchain/ort-static-link-flags.sh"
       - "tools/check-macho-imports.py"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -62,8 +53,8 @@ permissions:
 
 jobs:
   build-and-check-static-agent:
-    # Pinned images, not macos-latest: the SDK and the Xcode toolchain decide what
-    # onnxruntime's build produces, so a runner image moving is a deliberate change here.
+    # Pinned images, not macos-latest: the SDK and the Xcode toolchain decide what the
+    # linker records, so a runner image moving is a deliberate change here.
     # Apple Silicon always; Intel only when asked for (a runner label that does not exist
     # leaves a job queued for ever, and that must not hold up every PR).
     runs-on: ${{ matrix.os }}
@@ -71,12 +62,9 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.intel && '["macos-15","macos-15-intel"]' || '["macos-15"]') }}
-    # A cold onnxruntime build has no measured duration on a hosted macOS runner (3 to 4
-    # cores). Once the libraries are cached the job is the agent link alone.
-    timeout-minutes: 240
+    timeout-minutes: 60
     env:
-      # One deployment target for onnxruntime and for the agent that links it
-      # (build-onnxruntime-static.sh sets the same default).
+      # The deployment target of the agent (checked after the build).
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,98 +72,16 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref }}
 
-      # Part of the cache key below: libraries built with another Xcode or SDK, or for another
-      # deployment target, must not be reused (the script's hash covers neither).
-      - name: Xcode and SDK versions
-        id: xcode
-        run: |
-          echo "id=$(xcodebuild -version | tr -s ' \n' '--')-sdk$(xcrun --show-sdk-version)" >> "$GITHUB_OUTPUT"
-
       - name: Toolchain versions (for the log)
         run: |
           uname -m
           sw_vers
           xcodebuild -version || true
-          cmake --version
           python3 --version
           rustup show active-toolchain
 
-      # Only the .a files are cached, staged with their relative paths (the link needs
-      # nothing else; the same trick as the Windows job, where a glob over the whole build
-      # tree tripped the cache action). The onnxruntime version is pinned inside the build
-      # script, so hashing the script covers a version bump. The key carries the
-      # architecture: arm64 and x86_64 archives must never be mixed.
-      - name: Restore onnxruntime static libraries
-        id: ort-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ort-static
-          key: ort-static-macos-${{ runner.arch }}-${{ matrix.os }}-${{ steps.xcode.outputs.id }}-dt${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('packaging/toolchain/build-onnxruntime-static.sh') }}
-
-      # onnxruntime's CMake downloads its dependencies (protobuf's protoc, cpuinfo, abseil, ...)
-      # from GitHub while it configures, and a download that answers HTTP 504 stops the whole
-      # build (seen on both legs of the first manual run, 2026-10-12, a minute and a half in).
-      # A second attempt reuses the checkout and whatever was already fetched.
-      - name: Build onnxruntime from source
-        if: steps.ort-cache.outputs.cache-hit != 'true'
-        run: |
-          for attempt in 1 2 3; do
-            if ./packaging/toolchain/build-onnxruntime-static.sh --jobs "$(sysctl -n hw.ncpu)"; then
-              exit 0
-            fi
-            echo "onnxruntime build attempt $attempt failed" >&2
-            sleep 60
-          done
-          exit 1
-
-      # `ort-static/Release` mirrors `build/MacOS/Release`, so the link-flags script finds
-      # the same tree a cached run does. The build tree is removed afterwards.
-      - name: Stage the libraries for the cache
-        if: steps.ort-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          from="$PWD/onnxruntime/build/MacOS/Release"
-          to="$PWD/ort-static/Release"
-          mkdir -p "$to"
-          (cd "$from" && find . -name 'lib*.a' | cpio -pdm "$to")
-          count="$(find "$to" -name 'lib*.a' | wc -l | tr -d ' ')"
-          echo "Staged $count libraries"
-          [ "$count" -gt 0 ] || { echo "no .a files to stage" >&2; exit 1; }
-          rm -rf onnxruntime
-
-      # Saved right after the build, not at the end of the job: a later link or import
-      # failure must not throw away the onnxruntime build.
-      - name: Save onnxruntime static libraries
-        if: steps.ort-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ort-static
-          key: ${{ steps.ort-cache.outputs.cache-primary-key }}
-
-      - name: Generate the static link flags
-        run: |
-          set -euo pipefail
-          export ORT_LIB_LOCATION="$PWD/ort-static/Release"
-          eval "$(./packaging/toolchain/ort-static-link-flags.sh)"
-          echo "ORT_LIB_LOCATION=$ORT_LIB_LOCATION" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=$RUSTFLAGS" >> "$GITHUB_ENV"
-
-      # The tests of the ml crate against the static libraries (the issue's "all ML tests
-      # pass"), then the imports of each test binary, then the agent.
-      - name: Test the ml crate with static onnxruntime
-        run: cargo test -p ml --release --no-default-features
-
-      - name: Check the ml test binaries' imports
-        run: |
-          set -euo pipefail
-          binaries="$(find target/release/deps -maxdepth 1 -type f -perm -u+x -name 'ml-*' ! -name '*.d')"
-          [ -n "$binaries" ] || { echo "no ml test binary found" >&2; exit 1; }
-          echo "$binaries" | xargs python3 tools/check-macho-imports.py
-
-      # The agent alone: it is the only binary that links `ml`. `-j 2` because every
-      # binary links all onnxruntime libraries and several links at once are memory-hungry.
-      - name: Build the agent with static onnxruntime
-        run: cargo build -j 2 --release --no-default-features -p agent
+      - name: Build the agent
+        run: cargo build --release --no-default-features -p agent
 
       # The packaged build must not carry the public test signing key (https://github.com/synthaea-lab/agent/issues/43).
       - name: Check the agent carries no test signing key
@@ -191,13 +97,9 @@ jobs:
           python3 tools/check-macho-imports.py target/release/agent
           # Captured first: `otool | grep -q` under pipefail reports "no match" when grep
           # exits early and otool dies of SIGPIPE.
-          if grep -qi onnxruntime <<<"$libs"; then
-            echo "otool sees onnxruntime in the agent's imports" >&2
-            exit 1
-          fi
 
-      # The deployment target onnxruntime and the agent were meant to share (13.0), as the
-      # linker recorded it, and the size, in the log (a job summary is not kept with it).
+      # The deployment target (13.0) as the linker recorded it, and the size, in the log (a
+      # job summary is not kept with it).
       - name: Deployment target and size
         run: |
           set -euo pipefail
@@ -211,9 +113,9 @@ jobs:
           ./target/release/agent --help > /dev/null
           lipo -archs target/release/agent
           size="$(du -m target/release/agent | cut -f1)"
-          echo "agent (static onnxruntime, $(uname -m)): ${size} MB" >> "$GITHUB_STEP_SUMMARY"
+          echo "agent ($(uname -m)): ${size} MB" >> "$GITHUB_STEP_SUMMARY"
 
-      # Only when release.yml calls this workflow: the static agent checked above, as a
+      # Only when release.yml calls this workflow: the agent checked above, as a
       # tarball so the executable bit survives the artifact store. Not a .pkg (no package
       # script yet, packaging/macos/README.md) and not signed or notarized.
       - name: Package the agent for the release
