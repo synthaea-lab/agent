@@ -402,6 +402,40 @@ fn the_same_evidence_seen_again_does_not_raise_the_belief() {
     );
 }
 
+/// #381: a pid's belief grew with its event rate, the whole window re-added at each event.
+/// Before #408 this process crossed `BAYES_THRESHOLD` on its fourth connection
+/// (`log_odds` 4.30) though nothing it does is suspicious: a program under Program Files
+/// talking to one LAN host. Its vector settles in the 5-14 connection band, whose evidence
+/// is counted once however many events keep it there.
+#[test]
+fn a_chatty_lan_client_on_a_normal_path_never_raises_a_bayes_alert() {
+    let mut engine = CorrelationEngine::new();
+    let s = 1_000_000_000u64;
+    engine.on_event(exec_with_meta(
+        meta_full(500, 50, "Spotify.exe", 0),
+        "C:\\Program Files\\Spotify\\Spotify.exe",
+    ));
+    let mut highest = PRIOR_LOG_ODDS;
+    for i in 1..=10u64 {
+        let alerts = engine.on_event(connect_to(
+            meta_full(500, 50, "Spotify.exe", i * s),
+            [192, 168, 1, 10],
+            443,
+        ));
+        let log_odds = engine.belief_for_pid(500).unwrap().log_odds;
+        highest = highest.max(log_odds);
+        assert!(
+            !alerts.iter().any(|a| a.technique == "BAYES"),
+            "BAYES alert on connection {i} (log_odds={log_odds})"
+        );
+    }
+    let settled = engine.belief_for_pid(500).unwrap().log_odds;
+    assert!(
+        (settled - highest).abs() < 0.01,
+        "once the vector stops changing the belief stops rising: highest {highest}, now {settled}"
+    );
+}
+
 #[test]
 fn a_quiet_sibling_of_the_same_name_does_not_lower_the_belief() {
     let mut engine = CorrelationEngine::new();
