@@ -22,7 +22,6 @@
 //! `docs/detection/correlation.md`.
 
 use event_window::EventBus;
-use ort::{session::Session, value::Tensor};
 
 use super::{ModelMetadata, Score, ScorerError};
 use crate::{
@@ -42,7 +41,6 @@ pub const MIN_EVENT_COUNT: f32 = 3.0;
 
 /// Scores a pid's recent behaviour against one correlation Isolation Forest.
 pub struct CorrelationScorer {
-    session: Session,
     forest: Forest,
     bounds: Option<FeatureBounds>,
     /// Conformal threshold: anomaly if score < threshold (issue #46).
@@ -58,15 +56,14 @@ impl CorrelationScorer {
     ///
     /// # Errors
     ///
-    /// Returns [`ScorerError`] when the ONNX session cannot be built, the tree
-    /// structure cannot be parsed, the model's feature arity does not match the
+    /// Returns [`ScorerError`] when the tree
+    /// structure or the score head cannot be parsed, the model's feature arity does not match the
     /// correlation extractor, or the metadata JSON is malformed.
     pub fn from_onnx_bytes_with_metadata(
         model: &[u8],
         metadata: Option<&[u8]>,
     ) -> Result<Self, ScorerError> {
-        let session = super::session_builder()?.commit_from_memory(model)?;
-        let forest = Forest::from_onnx_bytes(model)?;
+        let forest = super::load_forest(model)?;
 
         if forest.n_features() != FEATURE_NAMES.len() {
             return Err(ScorerError::FeatureArity {
@@ -78,7 +75,6 @@ impl CorrelationScorer {
         let (bounds, threshold) = ModelMetadata::parse_optional(metadata)?;
 
         Ok(Self {
-            session,
             forest,
             bounds,
             threshold,
@@ -91,18 +87,15 @@ impl CorrelationScorer {
     ///
     /// # Errors
     ///
-    /// Returns [`ScorerError`] when the ONNX session cannot be built, the tree
-    /// structure cannot be parsed, or the model's feature arity does not match the
+    /// Returns [`ScorerError`] when the tree
+    /// structure or the score head cannot be parsed, or the model's feature arity does not match the
     /// correlation extractor.
     pub fn from_onnx_bytes(model: &[u8]) -> Result<Self, ScorerError> {
         Self::from_onnx_bytes_with_metadata(model, None)
     }
 
-    fn run(&mut self, features: &[f32; 8]) -> Result<f32, ScorerError> {
-        let input = Tensor::from_array(([1i64, features.len() as i64], features.to_vec()))?;
-        let outputs = self.session.run(ort::inputs!["X" => input])?;
-        let (_shape, scores) = outputs["scores"].try_extract_tensor::<f32>()?;
-        scores.first().copied().ok_or(ScorerError::NoScore)
+    fn run(&self, features: &[f32; 8]) -> Result<f32, ScorerError> {
+        Ok(self.forest.score(features)?)
     }
 
     /// The anomaly score of `pid`'s behaviour over the bus's current window, or
@@ -121,7 +114,7 @@ impl CorrelationScorer {
     /// outside training bounds (OOD detection, issue #46). Returns other
     /// [`ScorerError`] variants when ONNX inference fails or produces no score.
     pub fn score(
-        &mut self,
+        &self,
         bus: &EventBus,
         pid: u32,
         generation: Option<u64>,
@@ -161,7 +154,7 @@ impl CorrelationScorer {
     /// [`ScorerError`] variants when inference fails, produces no score, or the
     /// attribution walk finds the model inconsistent with its parsed structure.
     pub fn score_explained(
-        &mut self,
+        &self,
         bus: &EventBus,
         pid: u32,
         generation: Option<u64>,

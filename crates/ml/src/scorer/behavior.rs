@@ -14,7 +14,6 @@
 //! for a model trained on a real capture (#617).
 
 use event_window::EventBus;
-use ort::{session::Session, value::Tensor};
 
 use super::{ModelMetadata, Score, ScorerError};
 use crate::{
@@ -25,7 +24,6 @@ use crate::{
 
 /// Scores a process incarnation's behavior against one T1 Isolation Forest.
 pub struct BehaviorScorer {
-    session: Session,
     forest: Forest,
     bounds: Option<FeatureBounds>,
     /// Conformal threshold: anomaly if score < threshold (issue #46).
@@ -45,8 +43,8 @@ impl BehaviorScorer {
     ///
     /// # Errors
     ///
-    /// Returns [`ScorerError`] when the ONNX session cannot be built, the tree
-    /// structure cannot be parsed, the model is not 17 features wide (a T0 or T2 model
+    /// Returns [`ScorerError`] when the tree
+    /// structure or the score head cannot be parsed, the model is not 17 features wide (a T0 or T2 model
     /// shipped to this scorer), the metadata JSON is malformed or lacks the threshold or
     /// the feature bounds, or its feature bounds are not for exactly the T1 features, in
     /// this order (bounds for fewer features would skip the out-of-distribution guard on
@@ -55,8 +53,7 @@ impl BehaviorScorer {
         model: &[u8],
         metadata: Option<&[u8]>,
     ) -> Result<Self, ScorerError> {
-        let session = super::session_builder()?.commit_from_memory(model)?;
-        let forest = Forest::from_onnx_bytes(model)?;
+        let forest = super::load_forest(model)?;
 
         if forest.n_features() != FEATURE_COUNT {
             return Err(ScorerError::FeatureArity {
@@ -91,7 +88,6 @@ impl BehaviorScorer {
         };
 
         Ok(Self {
-            session,
             forest,
             bounds,
             threshold,
@@ -108,17 +104,14 @@ impl BehaviorScorer {
         Self::from_onnx_bytes_with_metadata(model, None)
     }
 
-    fn run(&mut self, features: &[f32; FEATURE_COUNT]) -> Result<f32, ScorerError> {
-        let input = Tensor::from_array(([1i64, FEATURE_COUNT as i64], features.to_vec()))?;
-        let outputs = self.session.run(ort::inputs!["X" => input])?;
-        let (_shape, scores) = outputs["scores"].try_extract_tensor::<f32>()?;
-        scores.first().copied().ok_or(ScorerError::NoScore)
+    fn run(&self, features: &[f32; FEATURE_COUNT]) -> Result<f32, ScorerError> {
+        Ok(self.forest.score(features)?)
     }
 
     /// The vector to score, or `None` when there is nothing to score or the model's
     /// calibration says the process is normal (see [`Self::score`]).
     fn scorable(
-        &mut self,
+        &self,
         bus: &EventBus,
         pid: u32,
         generation: Option<u64>,
@@ -149,7 +142,7 @@ impl BehaviorScorer {
     /// bounds: treat it as "no score available", not as "benign". Other [`ScorerError`]
     /// variants when inference fails or yields no score.
     pub fn score(
-        &mut self,
+        &self,
         bus: &EventBus,
         pid: u32,
         generation: Option<u64>,
@@ -165,7 +158,7 @@ impl BehaviorScorer {
     /// As [`Self::score`], plus [`ScorerError::Parse`] when the attribution walk finds
     /// the model inconsistent with its parsed structure.
     pub fn score_explained(
-        &mut self,
+        &self,
         bus: &EventBus,
         pid: u32,
         generation: Option<u64>,
