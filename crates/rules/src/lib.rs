@@ -83,7 +83,6 @@ pub(crate) use stateless::{
     check_security_process_signal, check_service_install_persistence,
     check_service_unusual_outbound, check_systemd_service_persistence, check_truncated_cmdline,
 };
-pub use wmi_subscription::evaluate_wmi_binding;
 // The contract is the two dispatchers — callers (agent) route every event
 // through them. The individual checks are implementation detail, re-exported
 // crate-internally for the tests under `src/tests/`.
@@ -93,6 +92,7 @@ pub use stateless::{
     evaluate_kernel_module, evaluate_log_cleared, evaluate_process_vm_write,
     evaluate_raw_volume_open, evaluate_signal,
 };
+pub use wmi_subscription::evaluate_wmi_binding;
 
 /// A detection finding from a stateless or stateful rule. Carries the technique, an analyst-
 /// facing severity and a message; it never triggers a response by itself.
