@@ -1,5 +1,6 @@
-//! Registry autostart locations: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004) and
-//! IFEO-DEBUGGER (T1546.012, T1546.008 on a logon-screen accessibility program).
+//! Registry autostart locations: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004),
+//! IFEO-DEBUGGER (T1546.012, T1546.008 on a logon-screen accessibility program), the other
+//! autostart locations and COM-HIJACK (T1546.015).
 
 use schema::{RegistryKey, RegistrySetEvent, detection::Severity};
 
@@ -400,6 +401,93 @@ fn the_configuration_values_beside_the_other_autostart_locations_stay_quiet() {
         ),
         (format!(r"{MACHINE_SOFTWARE}\NetSh\Sub"), "helper"),
     ] {
+        assert!(
+            state
+                .on_registry_set(&write_under(resolved(&key), value, 0))
+                .is_empty(),
+            r"{key}\{value} alerted"
+        );
+    }
+}
+
+const USER_CLASSES: &str = r"HKU\S-1-5-21-3644723679-829971130-2971406760-1001_Classes";
+const SCENARIO_CLASS: &str = r"CLSID\{5A7F1E52-0D1B-4C59-9E1D-5C3E1A0B7E15}";
+
+#[test]
+fn a_per_user_com_server_alerts_com_hijacking_medium_naming_the_key_and_writer() {
+    let key = format!(r"{USER_CLASSES}\{SCENARIO_CLASS}\InprocServer32");
+    let mut state = state_with_writer();
+    let alerts = state.on_registry_set(&write_under(resolved(&key), "", 0));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].technique, "T1546.015");
+    assert_eq!(alerts[0].severity, Severity::Medium);
+    for part in ["value (Default)", &key, REG_EXE] {
+        assert!(
+            alerts[0].message.contains(part),
+            "{part} missing from {}",
+            alerts[0].message
+        );
+    }
+}
+
+#[test]
+fn every_per_user_com_server_and_redirection_alerts_com_hijacking_in_either_name_of_the_hive() {
+    for key in [
+        format!(r"{USER_CLASSES}\{SCENARIO_CLASS}\LocalServer32"),
+        format!(r"{USER_CLASSES}\{SCENARIO_CLASS}\InprocHandler32"),
+        format!(r"{USER_CLASSES}\{SCENARIO_CLASS}\TreatAs"),
+        format!(r"{USER_CLASSES}\Wow6432Node\{SCENARIO_CLASS}\InprocServer32"),
+        format!(r"HKU\S-1-5-21-1\Software\Classes\{SCENARIO_CLASS}\INPROCSERVER32"),
+    ] {
+        assert_eq!(
+            single_alert(&key, "").technique,
+            "T1546.015",
+            "{key} is not COM hijacking"
+        );
+    }
+}
+
+#[test]
+fn a_com_class_registered_for_the_machine_stays_quiet() {
+    for key in [
+        format!(r"HKLM\SOFTWARE\Classes\{SCENARIO_CLASS}\InprocServer32"),
+        format!(r"HKLM\SOFTWARE\Classes\Wow6432Node\{SCENARIO_CLASS}\LocalServer32"),
+        format!(r"HKLM\SOFTWARE\WOW6432Node\Classes\{SCENARIO_CLASS}\TreatAs"),
+    ] {
+        let mut state = RuleState::new();
+        assert!(
+            state
+                .on_registry_set(&write_under(resolved(&key), "", 0))
+                .is_empty(),
+            "{key} alerted"
+        );
+    }
+}
+
+#[test]
+fn a_com_class_key_whose_hive_the_sensor_did_not_see_stays_quiet() {
+    let mut state = RuleState::new();
+    let key = unresolved(&format!(
+        r"Software\Classes\{SCENARIO_CLASS}\InprocServer32"
+    ));
+    assert!(state.on_registry_set(&write_under(key, "", 0)).is_empty());
+}
+
+#[test]
+fn the_other_values_of_a_per_user_com_class_stay_quiet() {
+    for (key, value) in [
+        (
+            format!(r"{USER_CLASSES}\{SCENARIO_CLASS}\InprocServer32"),
+            "ThreadingModel",
+        ),
+        (format!(r"{USER_CLASSES}\{SCENARIO_CLASS}"), ""),
+        (format!(r"{USER_CLASSES}\{SCENARIO_CLASS}\ProgID"), ""),
+        (
+            format!(r"{USER_CLASSES}\Synthaea.Scenario\InprocServer32"),
+            "",
+        ),
+    ] {
+        let mut state = RuleState::new();
         assert!(
             state
                 .on_registry_set(&write_under(resolved(&key), value, 0))
