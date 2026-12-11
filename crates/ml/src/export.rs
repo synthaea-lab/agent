@@ -10,7 +10,10 @@
 //! - [`correlation_vectors`]: an `events.jsonl` capture in, one `{pid, features, feature_names}`
 //!   object per process out, each computed over the process's window at its last event (the
 //!   semantics of the Python `aggregate_correlation`: `cutoff = last_ts - window`, keep
-//!   `ts >= cutoff`).
+//!   `ts >= cutoff`);
+//! - [`correlation_snapshots`]: the same vector at several instants of each process incarnation
+//!   (`pid`, process generation), the way the agent scores a process while it runs: the model
+//!   is asked at each connect and at intervals, not only once at the process's end.
 //!
 //! Values are written as `f32`, the precision the model is scored in at inference, so the
 //! training set holds exactly the numbers the agent will compute.
@@ -162,6 +165,152 @@ pub fn correlation_vectors(
         serde_json::to_writer(&mut out, &row)?;
         out.write_all(b"\n")?;
         summary.vectors += 1;
+    }
+    Ok(summary)
+}
+
+/// Which instants of a process incarnation [`correlation_snapshots`] writes a vector for.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotOptions {
+    /// Correlation window: the vector at an instant holds the incarnation's events of the
+    /// `window` ending there.
+    pub window: Duration,
+    /// Leave out the instants with fewer modeled events than this in their window.
+    pub min_events: usize,
+    /// The first this many connect events of an incarnation are instants: the model is asked at
+    /// every connect, and an incarnation's first connections are where its score moves most.
+    pub connect_instants: usize,
+    /// This many instants, evenly spaced over the incarnation's events (first and last
+    /// included), on top of the connects.
+    pub regular_instants: usize,
+}
+
+impl SnapshotOptions {
+    /// The 60 s window, the first 40 connects and 25 regular instants of the earlier
+    /// `lrmeasure.py`, so measures made before and after the move stay comparable.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            window: Duration::from_secs(60),
+            min_events: 1,
+            connect_instants: 40,
+            regular_instants: 25,
+        }
+    }
+}
+
+/// What a snapshot export read and wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotSummary {
+    /// Lines that parsed as an event of any kind.
+    pub events: usize,
+    /// Of those, the exec, connect, file-open and network-flow events the features count.
+    pub modeled: usize,
+    /// Lines that are not a `schema::Event` (blank lines are not counted).
+    pub skipped_lines: usize,
+    /// Process incarnations with at least one modeled event.
+    pub incarnations: usize,
+    /// Vectors written.
+    pub vectors: usize,
+}
+
+/// One output line of [`correlation_snapshots`].
+#[derive(Serialize)]
+struct SnapshotRow<'a> {
+    pid: u32,
+    /// The process generation the sensor stamped, `null` for an event without one.
+    generation: Option<u64>,
+    /// The instant: the timestamp of the event the vector was taken at.
+    ts_ns: u64,
+    features: [f32; 8],
+    feature_names: &'a [&'a str; 8],
+}
+
+/// The indices of `events` a snapshot is taken at: the first `connect_instants` connects, the
+/// `regular_instants` evenly spaced ones and the last event, in ascending order.
+fn snapshot_indices(events: &[Event], options: &SnapshotOptions) -> Vec<usize> {
+    let n = events.len();
+    let mut picked: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::Connect(_)))
+        .map(|(i, _)| i)
+        .take(options.connect_instants)
+        .collect();
+    let regular = n.min(options.regular_instants);
+    if regular == 1 {
+        picked.push(0);
+    } else if regular > 1 {
+        // `floor(k * (n - 1) / (regular - 1))`: numpy's `linspace(0, n - 1, regular)` cast to int.
+        picked.extend((0..regular).map(|k| k * (n - 1) / (regular - 1)));
+    }
+    picked.push(n - 1);
+    picked.sort_unstable();
+    picked.dedup();
+    picked
+}
+
+/// Writes the correlation vector of every process incarnation at several instants of its life,
+/// one `{pid, generation, ts_ns, features, feature_names}` line each, grouped by incarnation
+/// (pid, then generation) and ascending in time.
+///
+/// An incarnation is a pid and the process generation the sensor stamped on its events, so a
+/// reused pid is two processes, not one. The vector at an instant is
+/// [`correlation::extract_features`] over the incarnation's events of the `window` ending there,
+/// the number the agent computes when it scores the process at that event. The instants are
+/// chosen by [`SnapshotOptions`].
+///
+/// # Errors
+/// I/O failures, or a feature that is not finite.
+pub fn correlation_snapshots(
+    input: impl BufRead,
+    mut out: impl Write,
+    options: &SnapshotOptions,
+) -> Result<SnapshotSummary, ExportError> {
+    let capture = read_capture(input)?;
+    let mut summary = SnapshotSummary {
+        events: capture.events,
+        modeled: capture.modeled.len(),
+        skipped_lines: capture.skipped_lines,
+        incarnations: 0,
+        vectors: 0,
+    };
+    let mut by_incarnation: BTreeMap<(u32, Option<u64>), Vec<Event>> = BTreeMap::new();
+    for event in capture.modeled {
+        let meta = event.meta();
+        by_incarnation
+            .entry((meta.pid, meta.process_generation))
+            .or_default()
+            .push(event);
+    }
+
+    let window_ns = u64::try_from(options.window.as_nanos()).unwrap_or(u64::MAX);
+    for ((pid, generation), mut events) in by_incarnation {
+        // Stable: events with one timestamp keep their order in the log.
+        events.sort_by_key(|e| e.meta().timestamp_ns);
+        summary.incarnations += 1;
+        for index in snapshot_indices(&events, options) {
+            let ts_ns = events[index].meta().timestamp_ns;
+            let cutoff = ts_ns.saturating_sub(window_ns);
+            let start = events[..=index].partition_point(|e| e.meta().timestamp_ns < cutoff);
+            if index + 1 - start < options.min_events {
+                continue;
+            }
+            let mut bus = EventBus::new(options.window);
+            for event in &events[start..=index] {
+                bus.push(event.clone());
+            }
+            let row = SnapshotRow {
+                pid,
+                generation,
+                ts_ns,
+                features: correlation::extract_features(&bus, pid, generation),
+                feature_names: &correlation::FEATURE_NAMES,
+            };
+            serde_json::to_writer(&mut out, &row)?;
+            out.write_all(b"\n")?;
+            summary.vectors += 1;
+        }
     }
     Ok(summary)
 }

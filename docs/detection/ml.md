@@ -76,6 +76,7 @@ needs no configuration file (the training machine has no install). The ml repo c
 | `lineage` | one `{parent_comm?, parent_image_path?}` per line | one 6-number array per line |
 | `rarity --snapshots FILE` | one `{sha256, snapshot, min_hosts}` per line; the file holds `{id, hosts_covered, common}` lines | one 2-number array per line |
 | `correlation --events F [--window 60] [--min-events 1]` | a capture as `run --events` records it | one `{pid, features, feature_names}` per process, over its window at its last event |
+| `snapshots --events F [--window 60] [--min-events 1] [--connect-instants 40] [--regular-instants 25]` | a capture | one `{pid, generation, ts_ns, features, feature_names}` per instant of each `(pid, process_generation)`: its first connects, evenly spaced events and its last event, each over the window ending there |
 | `incarnations --events F [--window S] [--min-events 1] [--require-exec]` | a capture | one record per `(pid, process_generation)`: the exec's fields, `correlation_features` and the 17 T1 `features` |
 | `behavior --events F [--window 60]` | a capture | one `{pid, vectors}` per process: the Bayes filter's 9-feature vectors, one per window |
 | `names` | nothing | the feature names of every vector and the lineage word lists |
@@ -83,6 +84,12 @@ needs no configuration file (the training machine has no install). The ml repo c
 The line-oriented ops (`cmdline`, `lineage`, `rarity`) flush each answer, so the robustness
 evaluation keeps one child process open and asks one string at a time.
 
+- **Instants.** The agent scores a process while it runs, at each of its events, and keeps the
+  strongest ML term it sees. `snapshots` gives the vector the scorer would have seen at some of
+  those instants, so a measure can ask whether a process was ever flagged, not only whether its
+  last vector is. Its last snapshot of an incarnation equals the `correlation` vector of the pid
+  (a test pins it). The default 40 connects and 25 regular instants keep the cost of a long
+  process bounded: a 2.5-million-line capture is read in seconds.
 - **Windows.** `correlation` cuts `last_ts - window` at a pid's last event. `incarnations` with
   `--window` ends the window at the incarnation's last event, keeps every event of the pid from
   then on and reads the incarnation out of it (the T1 training set). Without `--window` an
