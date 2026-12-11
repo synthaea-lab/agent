@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "aya",
@@ -31,7 +31,7 @@ dependencies = [
  "enrich",
  "getrandom 0.4.3",
  "health",
- "inventory 0.0.1",
+ "inventory 0.0.2",
  "libc",
  "ml",
  "pipeline",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "bounded-lines"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "bstr"
@@ -626,7 +626,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -655,7 +655,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "config"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "tempfile",
@@ -706,7 +706,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "correlator"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "event-window",
  "policy",
@@ -1031,7 +1031,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "deception"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "policy",
  "schema",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "delivery"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "config",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "enrich"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "file-hash",
  "schema",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "event-window"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
 ]
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "file-hash"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "sha2 0.11.3",
 ]
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "health"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
  "tracing",
@@ -1685,7 +1685,7 @@ checksum = "8eca9188c1b20836bb561bc09bb2f54e9ca99b271031b5f3ff183a00c08c98c8"
 
 [[package]]
 name = "intel"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "schema",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "inventory"
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "ml"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "event-window",
  "schema",
@@ -2192,7 +2192,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pipeline"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "config",
@@ -2203,7 +2203,7 @@ dependencies = [
  "getrandom 0.4.3",
  "health",
  "intel",
- "inventory 0.0.1",
+ "inventory 0.0.2",
  "ipc",
  "libc",
  "ml",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "policy"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ring",
  "serde",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "redact"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "schema",
@@ -2538,7 +2538,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "release-tool"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2551,7 +2551,7 @@ dependencies = [
 
 [[package]]
 name = "response"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "file-hash",
  "libc",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "rules"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "event-window",
  "policy",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "schema"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "aya",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-audit"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "schema",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-container"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
  "serde",
@@ -2814,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-ebpf"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aya-ebpf",
  "aya-log-ebpf",
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-journal"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bounded-lines",
  "md-5",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-logs"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
  "serde_json",
@@ -2847,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-lsm"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aya",
  "aya-obj",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-netlink"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "schema",
@@ -2866,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-procmem"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "tempfile",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-uprobes"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "aya",
@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-linux-wire"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "tracing",
@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-macos"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cc",
  "plist",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-macos-network-extension"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bounded-lines",
  "schema",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-macos-sockets"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cc",
  "schema",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-macos-unifiedlog"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bounded-lines",
  "schema",
@@ -2950,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-windows"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ferrisetw",
  "proptest",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-windows-eventlog"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "schema",
@@ -2977,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-windows-minifilter"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "schema",
@@ -2988,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "sensor-windows-sockets"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
  "thiserror 2.0.21",
@@ -3103,11 +3103,11 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "siblings"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "sigma"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "regex",
@@ -3155,7 +3155,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sinks"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
  "serde",
@@ -3196,7 +3196,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "store"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
  "serde",
@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "tamper"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "file-hash",
  "schema",
@@ -3541,7 +3541,7 @@ dependencies = [
 
 [[package]]
 name = "transport"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rcgen",
  "rustls",
@@ -3587,7 +3587,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "updater"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "file-hash",
  "ring",
@@ -3670,7 +3670,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "verdict"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schema",
  "store",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "workers"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "tracing",
 ]
@@ -4274,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "yara"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "schema",
