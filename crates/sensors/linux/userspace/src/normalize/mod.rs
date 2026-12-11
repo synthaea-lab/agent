@@ -25,7 +25,7 @@ pub use self::{
     privilege::{bpf_operation, cap_set, identity_change, kernel_module, namespace, prctl},
     process::{
         SignalParties, exec, memfd_create, process_vm_read, process_vm_write, ptrace, rlimit,
-        signal, signals_lost,
+        signal, signals_lost, tool_moved_out,
     },
 };
 

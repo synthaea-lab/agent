@@ -175,6 +175,45 @@ pub fn signals_lost(lost: u64, agent_pid: u32, timestamp_ns: u64) -> Event {
     })
 }
 
+/// A process of a listed security unit found outside its unit's cgroup (#358, T1562.001): the
+/// sensor's own report, from the rescan, not a signal. Root moves the tool into a cgroup it owns
+/// and freezes or starves it there, with no signal and no write to the unit's own files.
+///
+/// It is a `SignalEvent` so the schema does not change: `signal` is 0 with a `target_unit`,
+/// which no kernel event has (`raw_signal_generate` drops `kill -0` for a tool, and the
+/// `kill`/`tgkill` probes watch only the agent's pid, which is in no listed unit), and
+/// `signals_lost` is 0. The destination cgroup and its freeze and limits are not carried (they are
+/// in the agent's log, `unit_procs`). The sender is the agent: who moved the process is not
+/// known. `timestamp_ns` is wall-clock time.
+#[must_use]
+pub fn tool_moved_out(
+    target_pid: u32,
+    target_unit: &str,
+    target_image_path: Option<String>,
+    agent_pid: u32,
+    timestamp_ns: u64,
+) -> Event {
+    Event::Signal(SignalEvent {
+        meta: schema::EventMeta {
+            pid: agent_pid,
+            ppid: 0,
+            user: schema::User::Unknown,
+            timestamp_ns,
+            comm: "unit_procs".to_owned(),
+            container: None,
+            process_generation: None,
+            parent_process_generation: None,
+        },
+        signal: 0,
+        target_pid,
+        target_image_path,
+        target_unit: Some(target_unit.to_owned()),
+        sender_is_watchdog: false,
+        sender_unreliable: false,
+        signals_lost: 0,
+    })
+}
+
 /// Maps a `wire::PtraceEvent` to `Event::Ptrace`. `request`, `addr` and `data` are the raw `ptrace(2)`
 /// arguments, unfiltered. `boot_epoch_offset_ns` and `container` as in [`file_open`](super::file_open).
 #[must_use]
@@ -564,6 +603,22 @@ mod tests {
         };
         assert_eq!((e.signals_lost, e.signal, e.target_pid), (40, 0, 0));
         assert_eq!((e.meta.pid, e.meta.timestamp_ns), (1234, 5));
+    }
+
+    /// #358: the report of a tool moved out of its unit is the agent's, with no signal, the tool
+    /// as target and its unit, the shape the rule reads and no kernel event has.
+    #[test]
+    fn a_tool_moved_out_becomes_a_signal_event_with_no_signal_and_the_unit() {
+        let Event::Signal(e) =
+            tool_moved_out(612, "auditd", Some("/usr/sbin/auditd".to_owned()), 1234, 5)
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!((e.signal, e.signals_lost, e.target_pid), (0, 0, 612));
+        assert_eq!(e.target_unit.as_deref(), Some("auditd"));
+        assert_eq!(e.target_image_path.as_deref(), Some("/usr/sbin/auditd"));
+        assert_eq!((e.meta.pid, e.meta.timestamp_ns), (1234, 5));
+        assert_eq!(e.meta.comm, "unit_procs");
     }
 
     #[test]

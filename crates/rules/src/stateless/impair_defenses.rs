@@ -401,6 +401,36 @@ pub(crate) fn check_signal_events_lost(event: &schema::SignalEvent) -> Option<Al
     })
 }
 
+/// TOOL-MOVED-OUT (T1562.001, #358, Linux): a process of a listed security unit was found outside
+/// its unit's cgroup. Root moves it with `echo <pid> > <cgroup>/cgroup.procs` into a cgroup it
+/// owns, then freezes or starves it there: no signal, and no write to the unit's own files, so
+/// neither the signal rule nor the cgroup-write rule sees it. systemd does not move a unit's
+/// processes out of that unit. **Medium**, like the other ways to limit a tool.
+///
+/// Read from the sensor's own report, a `SignalEvent` with `signal: 0` and a `target_unit`, which
+/// no kernel event has (the tool probe drops `kill -0`, and the `kill`/`tgkill` probes watch only
+/// the agent's pid, in no listed unit). The report names the tool, not who moved it, nor the
+/// destination or whether it is frozen or limited: those are in the agent's log. The sensor finds
+/// the move at its next rescan (5 s), so a move and a kill inside one rescan is missed.
+#[must_use]
+pub(crate) fn check_tool_moved_out(event: &schema::SignalEvent) -> Option<Alert> {
+    if event.signal != 0 || event.signals_lost != 0 || event.target_pid == 0 {
+        return None;
+    }
+    let unit = event.target_unit.as_deref()?;
+    Some(Alert {
+        technique: "T1562.001",
+        severity: Severity::Medium,
+        message: format!(
+            "pid={} ({}) of the security unit {unit} was moved out of its unit's cgroup: a \
+             cgroup the mover owns can freeze or starve it with no signal (who moved it is not \
+             known; the destination and its limits are in the agent's log)",
+            event.target_pid,
+            event.target_image_path.as_deref().unwrap_or("?"),
+        ),
+    })
+}
+
 /// AGENT-PIN-REMOVED (T1562.001, #356): a pin in the agent's bpffs directory removed. The pin
 /// is what keeps a `SIGKILL` of the agent attributable after its restart (#362), so removing it
 /// first and killing second leaves the kill with no sender: this alert is what remains.

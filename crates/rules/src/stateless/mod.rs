@@ -28,7 +28,7 @@ pub(crate) use execution::{
 pub(crate) use impact::check_recovery_inhibit;
 pub(crate) use impair_defenses::{
     check_agent_pin_removed, check_apparmor_profile_removed, check_event_logging_disable_exec,
-    check_security_process_signal, check_signal_events_lost,
+    check_security_process_signal, check_signal_events_lost, check_tool_moved_out,
 };
 pub(crate) use indicator_removal::{
     check_log_clear_exec, check_log_file_delete, is_initramfs_builder, is_initramfs_staging_path,
@@ -119,6 +119,7 @@ pub fn evaluate_signal(event: &schema::SignalEvent) -> Vec<Alert> {
     check_security_process_signal(event)
         .into_iter()
         .chain(check_signal_events_lost(event))
+        .chain(check_tool_moved_out(event))
         .collect()
 }
 
