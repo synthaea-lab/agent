@@ -144,7 +144,9 @@ long as they block, and an LRU keeps new inserts succeeding instead of blinding 
 handler also keeps its own per-call arguments in its own map (`ACCEPT_ARGS`, `RECVFROM_ARGS`,
 `SOCKET_CREATE_ARGS` are LRUs of 1024, `MEMFD_ARGS` a hash of 1024). Two per-CPU counters record
 the failure cases: `PENDING_SYSCALL_EXIT_DROPPED` (insert failed even after eviction) and
-`PENDING_EXIT_MISMATCH_DROPPED`. Neither is read by the agent yet; `bpftool map dump` shows them.
+`PENDING_EXIT_MISMATCH_DROPPED`. The agent reads both every 10 s, logs each cause that grew and
+reports their sum in the health beacon as `syscall_exit_dropped` (#89). An entry the LRU evicted
+while its thread still blocked is not counted.
 
 ## BTF-patched offsets
 

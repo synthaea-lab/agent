@@ -52,10 +52,12 @@ pub(crate) struct EbpfSensorTotals {
     pub(crate) parent_image_evicted_live: u64,
     /// Entries the cap dropped whose process had already exited.
     pub(crate) parent_image_evicted_dead: u64,
-    /// Events lost to full ring buffers, every ring (#335).
+    /// Events lost to full ring buffers, every ring (#335), the uprobe sensor's included (#89).
     pub(crate) ring_dropped: u64,
     /// The part of it lost from the exec ring.
     pub(crate) exec_ring_dropped: u64,
+    /// Exit-built syscall events dropped because the exit could not be paired with the entry (#89).
+    pub(crate) syscall_exit_dropped: u64,
 }
 
 /// Reads the [`EbpfSensorTotals`]. Linux eBPF only: the audit fallback and other platforms give
@@ -177,6 +179,7 @@ impl HostCountersSource for AgentHostCounters {
             alerts_dropped: self.sink.alert_log().dropped_writes(),
             ring_dropped: sensor.ring_dropped,
             exec_ring_dropped: sensor.exec_ring_dropped,
+            syscall_exit_dropped: sensor.syscall_exit_dropped,
             reorder_late: self.reorder.as_ref().map_or(0, |counters| counters.late()),
             reorder_forced: self
                 .reorder
@@ -337,6 +340,7 @@ mod tests {
                 parent_image_evicted_dead: 209_000,
                 ring_dropped: 51_064_213,
                 exec_ring_dropped: 7,
+                syscall_exit_dropped: 12,
             }))
             .host_counters();
         assert_eq!(
@@ -344,9 +348,10 @@ mod tests {
                 with.parent_image_evicted_live,
                 with.parent_image_evicted_dead,
                 with.ring_dropped,
-                with.exec_ring_dropped
+                with.exec_ring_dropped,
+                with.syscall_exit_dropped
             ),
-            (13, 209_000, 51_064_213, 7)
+            (13, 209_000, 51_064_213, 7, 12)
         );
 
         let without =
@@ -356,9 +361,10 @@ mod tests {
                 without.parent_image_evicted_live,
                 without.parent_image_evicted_dead,
                 without.ring_dropped,
-                without.exec_ring_dropped
+                without.exec_ring_dropped,
+                without.syscall_exit_dropped
             ),
-            (0, 0, 0, 0)
+            (0, 0, 0, 0, 0)
         );
     }
 

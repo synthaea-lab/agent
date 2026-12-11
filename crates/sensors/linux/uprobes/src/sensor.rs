@@ -6,7 +6,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicU64},
+    time::Duration,
 };
 
 use aya::{
@@ -24,8 +25,12 @@ use crate::{
     budget::SlidingBudget,
     config::{TlsConfig, UprobesConfig},
     normalize,
+    ring_drops::RingDrops,
     symbol_resolver::{self, SymbolInfo},
 };
+
+/// How often the uprobe rings' drop counters are read, as often as the primary sensor's.
+const RING_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 fn err(msg: String) -> SensorError {
     msg.into()
@@ -451,6 +456,7 @@ fn dns_probes(symbol: &str) -> &'static [&'static str] {
 pub struct UprobesSensor {
     stop: Arc<Notify>,
     config: UprobesConfig,
+    ring_dropped: Arc<AtomicU64>,
 }
 
 impl Default for UprobesSensor {
@@ -466,6 +472,7 @@ impl UprobesSensor {
         Self {
             stop: Arc::new(Notify::new()),
             config: UprobesConfig::new(),
+            ring_dropped: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -475,7 +482,18 @@ impl UprobesSensor {
         Self {
             stop: Arc::new(Notify::new()),
             config,
+            ring_dropped: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Publishes the running total of events the uprobes lost to full ring buffers (#89) into
+    /// `total`, for the agent's health beacon. This sensor's eBPF object is its own instance, so
+    /// these losses are not in the primary sensor's totals. The caller keeps a clone: the sensor
+    /// is usually built on its own thread, after the beacon's reader was made.
+    #[must_use]
+    pub fn with_ring_dropped(mut self, total: Arc<AtomicU64>) -> Self {
+        self.ring_dropped = total;
+        self
     }
 
     async fn run_async(&mut self, sink: Box<dyn EventSink>) -> Result<(), SensorError> {
@@ -561,6 +579,9 @@ impl UprobesSensor {
             None
         };
 
+        let mut ring_drops = RingDrops::take(&mut ebpf, Arc::clone(&self.ring_dropped))?;
+        let mut ring_drop_report = tokio::time::interval(RING_DROP_REPORT_INTERVAL);
+
         info!("sensor-linux-uprobes: listening for uprobe events");
 
         let ctrl_c = tokio::signal::ctrl_c();
@@ -569,6 +590,7 @@ impl UprobesSensor {
             tokio::select! {
                 _ = &mut ctrl_c => break,
                 _ = self.stop.notified() => break,
+                _ = ring_drop_report.tick() => ring_drops.report(),
                 guard = async {
                     if let Some(ref mut rb) = tls_ring_buf {
                         rb.readable_mut().await

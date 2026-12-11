@@ -203,12 +203,19 @@ fn supervising_watchdog_pid() -> Option<u32> {
     Some(std::os::unix::process::parent_id())
 }
 
+/// Events the uprobe sensor lost to full ring buffers (#89). That sensor loads its own instance of
+/// the eBPF object, so its losses are not in the primary sensor's totals; it is built on its own
+/// thread after the beacon's reader, and there is at most one per process, hence one shared total.
+static UPROBE_RING_DROPPED: std::sync::LazyLock<Arc<std::sync::atomic::AtomicU64>> =
+    std::sync::LazyLock::new(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+
 /// Selects sensor: eBPF if available, audit fallback otherwise.
 /// Returns (sensor, `sensor_name`) for correct telemetry.
 ///
 /// The third value reads the eBPF sensor's loss totals for the health beacon: what its
-/// parent-image cache dropped (#863) and what its probes lost to full rings (#335). The audit
-/// fallback has neither.
+/// parent-image cache dropped (#863), what its probes lost to full rings (#335), the uprobe
+/// sensor's rings included, and the exit-built syscall events it dropped (#89). The audit
+/// fallback has none of them.
 fn select_sensor(
     enable_dns_capture: bool,
     state_dir: &std::path::Path,
@@ -225,6 +232,7 @@ fn select_sensor(
             .with_watchdog_pid(supervising_watchdog_pid());
         let evictions = sensor.parent_image_evictions();
         let ring_drops = sensor.ring_drop_totals();
+        let uprobe_ring_dropped = Arc::clone(&UPROBE_RING_DROPPED);
         return (
             Box::new(sensor),
             "linux-ebpf",
@@ -233,8 +241,11 @@ fn select_sensor(
                 crate::host_counters::EbpfSensorTotals {
                     parent_image_evicted_live: evictions.live(),
                     parent_image_evicted_dead: evictions.dead(),
-                    ring_dropped,
+                    ring_dropped: ring_dropped.saturating_add(
+                        uprobe_ring_dropped.load(std::sync::atomic::Ordering::Relaxed),
+                    ),
                     exec_ring_dropped,
+                    syscall_exit_dropped: ring_drops.syscall_exit_dropped(),
                 }
             })),
         );
@@ -1249,7 +1260,8 @@ fn spawn_uprobes_sensor(
         if captures.dns {
             config = config.with_dns_enabled();
         }
-        let mut sensor = sensor_linux_uprobes::UprobesSensor::with_config(config);
+        let mut sensor = sensor_linux_uprobes::UprobesSensor::with_config(config)
+            .with_ring_dropped(Arc::clone(&UPROBE_RING_DROPPED));
         if let Err(e) = sensor.run(Box::new(PulsingSink::new(sink, heartbeat))) {
             tracing::warn!(error = %e, "uprobes sensor failed");
         }

@@ -90,8 +90,8 @@ static PENDING_SYSCALL_EXIT: LruHashMap<u64, u64> = LruHashMap::with_max_entries
 
 /// Counts a `PENDING_SYSCALL_EXIT` insert that still failed — shed, not silently
 /// lost (the LRU's own eviction keeps steady-state inserts succeeding; this is
-/// the rarer case of failing even after eviction). Per-CPU, summed by
-/// `bpftool map dump`; not wired into agent-side health yet.
+/// the rarer case of failing even after eviction). Per-CPU; userspace sums it every 10 s
+/// into the health beacon's `syscall_exit_dropped` (#89).
 #[map]
 static PENDING_SYSCALL_EXIT_DROPPED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 

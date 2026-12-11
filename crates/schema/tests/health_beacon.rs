@@ -151,17 +151,22 @@ fn the_alert_log_loss_counter_round_trips() {
 fn a_beacon_from_an_agent_without_the_ring_loss_counters_parses_with_zero() {
     let beacon: HealthBeacon = serde_json::from_str(&beacon_json("")).unwrap();
     assert_eq!((beacon.ring_dropped, beacon.exec_ring_dropped), (0, 0));
+    assert_eq!(beacon.syscall_exit_dropped, 0);
 }
 
 #[test]
 fn the_ring_loss_counters_round_trip() {
     let beacon: HealthBeacon = serde_json::from_str(&beacon_json(
-        r#","ring_dropped":51064213,"exec_ring_dropped":7"#,
+        r#","ring_dropped":51064213,"exec_ring_dropped":7,"syscall_exit_dropped":12"#,
     ))
     .unwrap();
     assert_eq!(
-        (beacon.ring_dropped, beacon.exec_ring_dropped),
-        (51_064_213, 7)
+        (
+            beacon.ring_dropped,
+            beacon.exec_ring_dropped,
+            beacon.syscall_exit_dropped
+        ),
+        (51_064_213, 7, 12)
     );
     let back: HealthBeacon =
         serde_json::from_str(&serde_json::to_string(&beacon).unwrap()).unwrap();
