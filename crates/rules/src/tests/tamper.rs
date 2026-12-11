@@ -345,6 +345,49 @@ fn lost_signals_to_security_tools_are_a_high_finding() {
     assert!(evaluate_signal(&event).is_empty());
 }
 
+/// TOOL-MOVED-OUT (#358): the sensor's report of a tool found outside its unit's cgroup, a
+/// `SignalEvent` with `signal: 0` and a `target_unit`. One Medium alert, and not read as a signal.
+#[test]
+fn a_tool_moved_out_of_its_unit_is_a_medium_finding() {
+    let mut event = signal_event(0);
+    event.meta.comm = "unit_procs".into();
+    event.target_pid = 612;
+    event.target_image_path = Some("/usr/sbin/auditd".into());
+    event.target_unit = Some("auditd".into());
+    let alerts = evaluate_signal(&event);
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].technique, "T1562.001");
+    assert_eq!(alerts[0].severity, crate::Severity::Medium);
+    assert_eq!(
+        alerts[0].message,
+        "pid=612 (/usr/sbin/auditd) of the security unit auditd was moved out of its unit's \
+         cgroup: a cgroup the mover owns can freeze or starve it with no signal (who moved it is \
+         not known; the destination and its limits are in the agent's log)"
+    );
+}
+
+/// Only that report: a real signal to a tool, a `kill -0` to the agent (no unit) and the loss
+/// report raise no TOOL-MOVED-OUT.
+#[test]
+fn only_the_sensors_report_reads_as_a_tool_moved_out() {
+    let moved = |alerts: Vec<crate::Alert>| alerts.iter().any(|a| a.message.contains("moved out"));
+    let mut event = signal_event(0);
+    event.target_unit = Some("auditd".into());
+    assert!(moved(evaluate_signal(&event)));
+
+    event.signal = 15;
+    assert!(!moved(evaluate_signal(&event)), "a signal to the tool");
+    event.signal = 0;
+    event.target_unit = None;
+    assert!(evaluate_signal(&event).is_empty(), "kill -0 to the agent");
+    event.target_unit = Some("auditd".into());
+    event.target_pid = 0;
+    assert!(evaluate_signal(&event).is_empty(), "no target");
+    event.target_pid = 612;
+    event.signals_lost = 3;
+    assert!(!moved(evaluate_signal(&event)), "the loss report");
+}
+
 /// `O_TMPFILE | O_RDWR` is `0x0049_0002`: it contains `0x0040_0000`, the bit the first cut used to
 /// carry the loss on a `FileOpenEvent`, and any process can open it (glibc `tmpfile()`, mariadbd).
 /// The loss no longer travels on `FileOpenEvent::flags`, so such an open must not alert.

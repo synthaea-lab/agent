@@ -455,7 +455,10 @@ They must fail closed when the target is wrong.
   and on a tool restarted since the last scan of the watch (up to 5 s). A memory, task or CPU limit
   set over D-Bus (`SetUnitProperties`, which no command line shows) is read since [#533](https://github.com/synthaea-lab/agent/issues/533)
   from the drop-in the system manager writes for it (Medium), without the caller or the value;
-  `FreezeUnit` writes no file and is not seen. The path case includes a
+  `FreezeUnit` writes no file and is not seen. A tool's process moved into a cgroup the mover owns
+  (`cgroup.procs`), then frozen or limited there, is reported since [#358](https://github.com/synthaea-lab/agent/issues/358) at the next
+  rescan of the watch (up to 5 s, Medium), without who moved it; a move and a kill inside one
+  rescan is missed (lab-run on Debian 12 with a frozen destination). The path case includes a
   bare file name after a `cd` into the unit's cgroup (`cd <cgroup> && echo 1 > cgroup.freeze`): the
   open reached the event stream but carried no unit, and the event had no working directory
   (lab-run on kernels 5.14 and 7.2). Since `WIRE_VERSION` 30 the open event carries the directory

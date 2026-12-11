@@ -66,6 +66,19 @@ pub(crate) struct UnitProc {
     pub sig_cgt: Option<u64>,
 }
 
+/// A watched process found outside its unit's cgroup (#358): root moved it with
+/// `echo <pid> > <cgroup>/cgroup.procs`, which is how a tool is frozen or starved through a
+/// cgroup the attacker owns, with no write to the unit's own files and no signal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MovedOut {
+    pub pid: u32,
+    /// The unit and exe recorded while it was still in the unit.
+    pub proc: UnitProc,
+    /// The cgroup it is in now, from `/proc/<pid>/cgroup` (`/attacker` for
+    /// `/sys/fs/cgroup/attacker`).
+    pub destination: String,
+}
+
 /// Resolves the listed units to their processes.
 pub(crate) struct UnitResolver {
     cgroup_root: PathBuf,
@@ -146,6 +159,35 @@ impl UnitResolver {
         known.start.is_some() && self.start_of(pid) == known.start
     }
 
+    /// The cgroup `pid` is in, from `/proc/<pid>/cgroup`: the cgroup v2 line (`0::<path>`), or
+    /// the `name=systemd` line of the hybrid v1 layout. `None` when the process is gone.
+    pub(crate) fn cgroup_of(&self, pid: u32) -> Option<String> {
+        let lines = fs::read_to_string(self.proc_root.join(pid.to_string()).join("cgroup")).ok()?;
+        let path_of = |prefix: &str| {
+            lines
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .map(str::to_owned)
+        };
+        path_of("0::").or_else(|| {
+            lines.lines().find_map(|line| {
+                line.split_once(":name=systemd:")
+                    .map(|(_, path)| path.to_owned())
+            })
+        })
+    }
+
+    /// What the agent's log says about a destination cgroup: `cgroup.freeze`, `memory.max` and
+    /// `pids.max` (cgroup v2), each `None` when it cannot be read.
+    fn destination_limits(&self, destination: &str) -> [Option<String>; 3] {
+        let dir = self.cgroup_root.join(destination.trim_start_matches('/'));
+        ["cgroup.freeze", "memory.max", "pids.max"].map(|file| {
+            fs::read_to_string(dir.join(file))
+                .ok()
+                .map(|v| v.trim().to_owned())
+        })
+    }
+
     /// `SigCgt:` of `/proc/<pid>/status`, a hex mask with bit `sig - 1` per caught signal.
     fn sig_cgt_of(&self, pid: u32) -> Option<u64> {
         let status =
@@ -167,6 +209,17 @@ impl UnitResolver {
         let target = fs::read_link(self.proc_root.join(pid.to_string()).join("exe")).ok()?;
         Some(target.to_string_lossy().into_owned())
     }
+}
+
+/// Whether `cgroup` (a path from `/proc/<pid>/cgroup`) is `unit`'s own cgroup or one below it.
+/// A process that exited but is not reaped yet still reads its unit's cgroup there, so it is not
+/// taken for a process moved out.
+fn in_unit_cgroup(cgroup: &str, unit: &str) -> bool {
+    let own = format!("/system.slice/{unit}.service");
+    cgroup == own
+        || cgroup
+            .strip_prefix(&own)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The tgids of `dir/cgroup.procs` and of the cgroups below `dir`, in file order.
@@ -275,6 +328,8 @@ pub(crate) struct ToolWatch<S> {
     /// The moved-out processes kept at the last scan: they keep their place under
     /// [`MAX_MOVED_OUT`] before any newcomer.
     moved_kept: std::collections::BTreeSet<u32>,
+    /// Processes found moved out since the last [`Self::take_moved_out`], each once.
+    moved_out: Vec<MovedOut>,
     procs: ToolProcs,
 }
 
@@ -287,8 +342,16 @@ impl<S: WatchSet> ToolWatch<S> {
             previous_scan: BTreeMap::new(),
             moved_logged: std::collections::BTreeSet::new(),
             moved_kept: std::collections::BTreeSet::new(),
+            moved_out: Vec::new(),
             procs: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// The processes [`Self::refresh`] found outside their unit's cgroup since the last call,
+    /// each reported once while it lives (#358). The scan interval is the latency: a move and an
+    /// exit inside one interval is not seen.
+    pub(crate) fn take_moved_out(&mut self) -> Vec<MovedOut> {
+        std::mem::take(&mut self.moved_out)
     }
 
     /// The cache to enrich from; the same one after every [`Self::refresh`].
@@ -317,22 +380,39 @@ impl<S: WatchSet> ToolWatch<S> {
         moved.sort_by_key(|(pid, known)| (!self.moved_kept.contains(pid), known.start, *pid));
         let mut kept = std::collections::BTreeSet::new();
         for (pid, known) in moved {
+            // Reported once, and only when `/proc` names another cgroup: a process that exited
+            // and is not reaped yet left `cgroup.procs` but still reads its unit's cgroup. Before
+            // the cap: a tool evicted from the watch below was still moved out, and is reported.
+            if !self.moved_logged.contains(&pid)
+                && let Some(destination) = self.resolver.cgroup_of(pid)
+                && !in_unit_cgroup(&destination, &known.unit)
+            {
+                let [frozen, memory_max, pids_max] = self.resolver.destination_limits(&destination);
+                tracing::warn!(
+                    pid,
+                    unit = %known.unit,
+                    destination = %destination,
+                    frozen = ?frozen,
+                    memory_max = ?memory_max,
+                    pids_max = ?pids_max,
+                    "unit_procs: a security tool process left its unit's cgroup"
+                );
+                self.moved_logged.insert(pid);
+                self.moved_out.push(MovedOut {
+                    pid,
+                    proc: known.clone(),
+                    destination,
+                });
+            }
             if kept.len() >= MAX_MOVED_OUT {
-                // Not gated on `moved_logged`: the pid was logged as "still watched" before, and an
-                // eviction must still be said. It leaves `applied`, so this is logged once.
+                // Not gated on `moved_logged`: the move was logged above, and an eviction must
+                // still be said. It leaves `applied`, so this is logged once.
                 tracing::warn!(
                     pid,
                     unit = %known.unit,
                     "unit_procs: too many processes moved out of the units' cgroups, one is no longer watched"
                 );
                 continue;
-            }
-            if self.moved_logged.insert(pid) {
-                tracing::warn!(
-                    pid,
-                    unit = %known.unit,
-                    "unit_procs: a security tool process left its unit's cgroup, still watched"
-                );
             }
             kept.insert(pid);
             next.insert(pid, known.clone());
@@ -435,6 +515,13 @@ mod tests {
                 format!("Name:\ttool\nSigBlk:\t0000000000000000\nSigCgt:\t{mask:016x}\n"),
             )
             .unwrap();
+        }
+
+        /// `/proc/<pid>/cgroup`, as cgroup v2 writes it.
+        fn in_cgroup(&self, pid: u32, path: &str) {
+            let dir = self.root.join("proc").join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cgroup"), format!("0::{path}\n")).unwrap();
         }
 
         /// The process exits: its `/proc/<pid>` is gone.
@@ -925,9 +1012,120 @@ mod tests {
         );
         // The squatters stay kept; the tool leaves the unit after the cap is full.
         host.unit("system.slice", "auditd.service", &[]);
+        host.in_cgroup(9000, "/attacker");
         assert_eq!(watch.refresh(), MAX_MOVED_OUT);
         assert!(!watch.set.pids.contains(&9000), "the tool is evicted");
         assert!(low.iter().all(|pid| watch.set.pids.contains(pid)));
+        // No longer watched, but its move is still reported (#358).
+        let moved: Vec<u32> = watch.take_moved_out().iter().map(|m| m.pid).collect();
+        assert_eq!(moved, [9000]);
+    }
+
+    /// #358: root moves the tool into a cgroup of its own. The move is reported once, with the
+    /// unit and exe recorded in the unit and the destination `/proc` gives.
+    #[test]
+    fn a_tool_moved_out_is_reported_once_with_its_destination() {
+        let host = Host::new();
+        let mut set = FakeSet::default();
+        host.unit("system.slice", "auditd.service", &[612]);
+        host.exe(612, "/usr/sbin/auditd");
+        host.in_cgroup(612, "/system.slice/auditd.service");
+        let mut watch = ToolWatch::new(host.resolver(&["auditd"]), &mut set);
+        watch.refresh();
+        assert!(watch.take_moved_out().is_empty(), "in its unit");
+
+        host.unit("system.slice", "auditd.service", &[]);
+        host.in_cgroup(612, "/attacker");
+        assert_eq!(watch.refresh(), 1);
+        assert_eq!(
+            watch.take_moved_out(),
+            [MovedOut {
+                pid: 612,
+                proc: UnitProc {
+                    unit: "auditd".to_owned(),
+                    exe: Some("/usr/sbin/auditd".to_owned()),
+                    start: Some(1000),
+                    sig_cgt: None,
+                },
+                destination: "/attacker".to_owned(),
+            }]
+        );
+        watch.refresh();
+        assert!(watch.take_moved_out().is_empty(), "reported once");
+    }
+
+    /// A process that exited and is not reaped yet is gone from `cgroup.procs` but still reads its
+    /// unit's cgroup in `/proc`: not a move. If it is moved later, that is reported.
+    #[test]
+    fn a_process_still_reading_its_units_cgroup_is_not_reported() {
+        let host = Host::new();
+        let mut set = FakeSet::default();
+        host.unit("system.slice", "auditd.service", &[612]);
+        host.exe(612, "/usr/sbin/auditd");
+        let mut watch = ToolWatch::new(host.resolver(&["auditd"]), &mut set);
+        watch.refresh();
+        host.unit("system.slice", "auditd.service", &[]);
+        host.in_cgroup(612, "/system.slice/auditd.service/worker");
+        watch.refresh();
+        assert!(watch.take_moved_out().is_empty());
+        // No `/proc/<pid>/cgroup` at all: nothing said either.
+        fs::remove_file(host.root.join("proc/612/cgroup")).unwrap();
+        watch.refresh();
+        assert!(watch.take_moved_out().is_empty());
+
+        host.in_cgroup(612, "/system.slice/frozen.scope");
+        watch.refresh();
+        assert_eq!(watch.take_moved_out().len(), 1);
+    }
+
+    #[test]
+    fn a_units_cgroup_is_its_own_path_or_one_below_it() {
+        assert!(in_unit_cgroup("/system.slice/auditd.service", "auditd"));
+        assert!(in_unit_cgroup("/system.slice/auditd.service/sub", "auditd"));
+        assert!(!in_unit_cgroup("/system.slice/auditd.service-x", "auditd"));
+        assert!(!in_unit_cgroup("/system.slice", "auditd"));
+        assert!(!in_unit_cgroup(
+            "/attacker/system.slice/auditd.service",
+            "auditd"
+        ));
+    }
+
+    #[test]
+    fn the_cgroup_is_read_from_the_v2_line_or_the_v1_systemd_line() {
+        let host = Host::new();
+        let resolver = host.resolver(&["auditd"]);
+        let dir = host.root.join("proc/612");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("cgroup"),
+            "12:memory:/x\n1:name=systemd:/system.slice/auditd.service\n0::/attacker\n",
+        )
+        .unwrap();
+        assert_eq!(resolver.cgroup_of(612).as_deref(), Some("/attacker"));
+        fs::write(
+            dir.join("cgroup"),
+            "12:memory:/x\n1:name=systemd:/system.slice/auditd.service\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolver.cgroup_of(612).as_deref(),
+            Some("/system.slice/auditd.service")
+        );
+        assert_eq!(resolver.cgroup_of(613), None);
+    }
+
+    #[test]
+    fn the_destinations_freeze_and_limits_are_read_for_the_log() {
+        let host = Host::new();
+        let dir = host.root.join("cgroup/attacker");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.freeze"), "1\n").unwrap();
+        fs::write(dir.join("memory.max"), "1048576\n").unwrap();
+        let limits = host.resolver(&["auditd"]).destination_limits("/attacker");
+        assert_eq!(
+            limits,
+            [Some("1".to_owned()), Some("1048576".to_owned()), None]
+        );
     }
 
     /// Moved out in the same scan, from two units (root can create the cgroup of a listed unit that

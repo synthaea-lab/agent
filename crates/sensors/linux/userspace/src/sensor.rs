@@ -450,6 +450,16 @@ impl LinuxSensor {
                 _ = ring_drop_report.tick() => ring_drops.report(),
                 _ = tool_rescan.tick() => {
                     tool_watch.refresh();
+                    // A tool moved out of its unit's cgroup (#358): reported once per process.
+                    for moved in tool_watch.take_moved_out() {
+                        sink.on_event(normalize::tool_moved_out(
+                            moved.pid,
+                            &moved.proc.unit,
+                            moved.proc.exe,
+                            own_pid,
+                            schema::time::now_ns(),
+                        ));
+                    }
                     // Tool signals lost to a full ring: counted in the kernel, reported when it grows.
                     if let Ok(per_cpu) = tool_drops.get(&0, 0) {
                         let total: u64 = per_cpu.iter().sum();
