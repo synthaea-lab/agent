@@ -268,7 +268,8 @@ that names a machine or host is read, not skipped, because `-M .host` and `-H lo
 this host; `prlimit --pid <pid> --cpu|--as`, with `--pid` abbreviated
 to `--p` or `--pi`, is Medium when the pid is a listed tool, from its comm or image name, and Low
 otherwise; the `prlimit64(2)` call of any other program on a listed tool is read at the syscall,
-Medium, [#529](https://github.com/synthaea-lab/agent/issues/529)), or a write to a cgroup limit file of a listed unit. The kill that a memory limit then
+Medium, [#529](https://github.com/synthaea-lab/agent/issues/529); a memory, task or CPU limit set over D-Bus, from the
+drop-in the system manager writes for it, Medium, [#533](https://github.com/synthaea-lab/agent/issues/533)), or a write to a cgroup limit file of a listed unit. The kill that a memory limit then
 causes is not reported ([#49](https://github.com/synthaea-lab/agent/issues/49)). The full
 mask-wait-exit flow is not unit-tested because it terminates the test runner; only the
 pure helpers are.

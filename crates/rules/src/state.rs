@@ -167,6 +167,10 @@ pub struct RuleState {
     /// Security-unit stops waiting to be judged, and what execs did to those units, for
     /// UNEXPLAINED-UNIT-STOP (T1562.001, #1085): see [`crate::unitstop`].
     unit_stops: crate::unitstop::UnitStops,
+    /// Control drop-ins the manager wrote for listed units, waiting to be judged, and the
+    /// `systemctl set-property` execs that explain them, for SET-PROPERTY-DROPIN (T1562.001,
+    /// agent#533): see [`crate::securitytool::ControlDropins`].
+    control_dropins: crate::securitytool::ControlDropins,
     /// Lineage → its last SERVICE-STOP-BURST finding, so a T1486 finding from the same lineage
     /// can say it was preceded by one (#973). Read for the message only. LRU-bounded.
     burst_marks: BoundedMap<crate::recon::Lineage, crate::impactctx::BurstMark>,
@@ -264,6 +268,7 @@ impl RuleState {
             security_discovery: BoundedMap::new(COUNTER_CAP),
             service_stop: BoundedMap::new(COUNTER_CAP),
             unit_stops: crate::unitstop::UnitStops::new(),
+            control_dropins: crate::securitytool::ControlDropins::new(),
             burst_marks: BoundedMap::new(COUNTER_CAP),
             impact_marks: BoundedMap::new(COUNTER_CAP),
             drift: DriftState::new(),
@@ -1041,6 +1046,7 @@ impl RuleState {
             |pid| self.names_of_pid(pid),
         ));
         self.unit_stops.on_exec(event);
+        self.control_dropins.on_exec(event);
         alerts.extend(self.check_shutdown_context(event, lineage));
         alerts.extend(crate::stateless::check_ld_preload_hijack(
             event,
@@ -1456,8 +1462,30 @@ impl RuleState {
         self.downloads.record_motw_stream_rename(event);
         self.downloads
             .on_browser_download_rename(event, &self.pid_image_path);
+        self.control_dropins.on_file_rename(event);
         let mut alerts = self.impact.on_file_rename(event, &self.pid_image_path);
         self.note_t1486(&event.meta, &mut alerts);
+        alerts
+    }
+
+    /// SET-PROPERTY-DROPIN (T1562.001, agent#533), see [`crate::securitytool::ControlDropins`]:
+    /// the manager's control drop-ins for listed units whose wait is over, judged, each with its
+    /// own rename. `now_ns` moves the stream clock like [`Self::take_due_set_times`]'s; the sink
+    /// calls this after every event.
+    pub fn take_due_control_dropins(&mut self, now_ns: u64) -> Vec<(FileRenameEvent, Alert)> {
+        self.control_dropins.take_due(now_ns)
+    }
+
+    /// [`Self::on_file_rename`], then every waiting control drop-in judged as if its wait were
+    /// over: what the sink sees once the clock has moved on.
+    #[cfg(test)]
+    pub(crate) fn on_file_rename_settled(&mut self, event: &FileRenameEvent) -> Vec<Alert> {
+        let mut alerts = self.on_file_rename(event);
+        alerts.extend(
+            self.take_due_control_dropins(u64::MAX)
+                .into_iter()
+                .map(|(_, alert)| alert),
+        );
         alerts
     }
 

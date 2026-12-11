@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 
-use schema::{FileOpenEvent, FileSetTimeEvent};
+use schema::{FileOpenEvent, FileRenameEvent, FileSetTimeEvent};
 
 /// How long past a request the stream clock must be before it is judged (5 s, as the identity
 /// requests').
@@ -39,6 +39,12 @@ impl Stamped for FileSetTimeEvent {
 }
 
 impl Stamped for FileOpenEvent {
+    fn timestamp_ns(&self) -> u64 {
+        self.meta.timestamp_ns
+    }
+}
+
+impl Stamped for FileRenameEvent {
     fn timestamp_ns(&self) -> u64 {
         self.meta.timestamp_ns
     }

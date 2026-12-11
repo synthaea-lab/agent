@@ -14,14 +14,16 @@
 //! treats as explained, so one `systemctl stop falco` is one finding.
 
 use schema::{
-    ExecEvent, FileOpenEvent, RLIMIT_AS, RLIMIT_CPU, RlimitEvent, SECURITY_SERVICES,
-    detection::Severity, has_write_intent,
+    ExecEvent, FileOpenEvent, FileRenameEvent, RLIMIT_AS, RLIMIT_CPU, RlimitEvent,
+    SECURITY_SERVICES, detection::Severity, has_write_intent,
 };
+use store::BoundedMap;
 
 use crate::{
     Alert,
     recon::{args, args_cased, program},
     servicestop::services_stopped,
+    settime::ExecWaitQueue,
 };
 
 /// launchd label prefixes of macOS security tooling: a vendor's namespace, so any daemon
@@ -648,9 +650,248 @@ pub(crate) fn check_security_tool_cgroup_write(event: &FileOpenEvent) -> Option<
     })
 }
 
+/// The directories systemd persists a `SetUnitProperties` call in: `/etc` for a persistent one,
+/// `/run` for a runtime one (`systemctl set-property --runtime`, or `runtime=true` over D-Bus).
+const CONTROL_DIRS: &[&str] = &[
+    "/etc/systemd/system.control/",
+    "/run/systemd/system.control/",
+];
+
+/// The unit-file settings of a control drop-in that end or starve a unit, as systemd names the
+/// file after them (`50-<Setting>.conf`): the same limits as [`LIMIT_PROPERTIES`] and the CPU
+/// quota. The file is named after the setting, not the D-Bus property: a `CPUQuotaPerSecUSec`
+/// call writes `50-CPUQuota.conf` (systemd 252, Debian 12).
+const CONTROL_DROPIN_SETTINGS: &[&str] = &["MemoryMax", "MemoryHigh", "TasksMax", "CPUQuota"];
+
+/// How long before a drop-in's rename a `systemctl set-property` of the same unit and setting
+/// may have run for the drop-in to be its work. `systemctl` waits for the manager's reply, and
+/// the manager writes the file before it replies (under a second in the lab); the rest is margin
+/// for a loaded host. A choice, not a measurement.
+pub(crate) const SET_PROPERTY_LOOKBACK_NS: u64 = 30_000_000_000;
+
+/// Clock margin on the other side: an exec stamped a moment after the rename it caused.
+const SET_PROPERTY_SKEW_NS: u64 = 5_000_000_000;
+
+/// One alert per unit within this window: one D-Bus call that sets two limits writes two files.
+const DROPIN_ALERT_WINDOW_NS: u64 = 5_000_000_000;
+
+/// Listed units tracked for their `set-property` execs and alerts.
+const DROPIN_UNIT_CAP: usize = 64;
+
+/// `set-property` settings kept per unit, oldest dropped.
+const SET_PROPERTIES_PER_UNIT: usize = 16;
+
+/// The listed unit (lowercase, without `.service`) and the setting a control drop-in path names:
+/// `/etc/systemd/system.control/auditd.service.d/50-MemoryMax.conf` is `("auditd",
+/// "MemoryMax")`. Only the absolute paths the manager writes are read; it never writes another
+/// form. The temporary file it writes first (`.#50-MemoryMax.conf<random>`) is not a match.
+fn control_dropin(path: &str) -> Option<(String, &'static str)> {
+    let rest = CONTROL_DIRS.iter().find_map(|dir| path.strip_prefix(dir))?;
+    let (dir, file) = rest.split_once('/')?;
+    let unit = dir.strip_suffix(".service.d")?.to_ascii_lowercase();
+    let setting = file.strip_prefix("50-")?.strip_suffix(".conf")?;
+    let setting = CONTROL_DROPIN_SETTINGS
+        .iter()
+        .find(|known| **known == setting)?;
+    SECURITY_SERVICES
+        .contains(&unit.as_str())
+        .then_some((unit, *setting))
+}
+
+/// The listed unit a `systemctl set-property` exec names (lowercase, no `.service`) and the
+/// [`CONTROL_DROPIN_SETTINGS`] it sets, whatever their values: an exec the throttle rule judged
+/// harmless (`CPUQuota=50%`) explains its drop-in as well as one it alerted on. Only the
+/// settings it names: a `systemctl set-property auditd TasksMax=50` does not explain a
+/// `50-CPUQuota.conf` written a moment later (lab, agent#533: keyed on the unit alone, it hid a
+/// D-Bus call made seven seconds after an unrelated `systemctl`).
+fn set_property_settings(event: &ExecEvent) -> Option<(String, Vec<&'static str>)> {
+    if program(event) != "systemctl" {
+        return None;
+    }
+    let args = args_cased(event);
+    let mut positional = positional_arguments(&args).into_iter();
+    if !positional.next()?.eq_ignore_ascii_case("set-property") {
+        return None;
+    }
+    let rest: Vec<&String> = positional.collect();
+    let unit = unit_base(&rest.iter().find(|a| !a.contains('='))?.to_ascii_lowercase());
+    if !SECURITY_SERVICES.contains(&unit.as_str()) {
+        return None;
+    }
+    let settings = rest
+        .iter()
+        .filter_map(|a| a.split_once('='))
+        .filter_map(|(key, _)| {
+            CONTROL_DROPIN_SETTINGS
+                .iter()
+                .find(|setting| setting.eq_ignore_ascii_case(key))
+                .copied()
+        })
+        .collect();
+    Some((unit, settings))
+}
+
+/// SET-PROPERTY-DROPIN (T1562.001, agent#533): the manager (pid 1) persisting a limit on a
+/// listed unit that no `systemctl set-property` asked for, which is a `SetUnitProperties` call
+/// over D-Bus (`busctl call … SetUnitProperties`, a script's D-Bus binding). The command never
+/// reaches an exec, so [`check_security_tool_throttle`] does not see it; what is seen is the
+/// file the manager writes to keep the setting, a temporary file renamed to
+/// `{/etc,/run}/systemd/system.control/<unit>.service.d/50-<Setting>.conf` (seen on Fedora 43
+/// for `systemctl set-property`, and on Debian 12, systemd 252, for `systemctl` and `busctl`
+/// alike).
+///
+/// The rename is queued and judged once the stream clock is past it, since the exec and file
+/// events do not arrive in order: a trusted `systemctl set-property` of the same unit and
+/// setting within [`SET_PROPERTY_LOOKBACK_NS`] before it explains it, and the exec rule has
+/// already judged the command. Anything else is **Medium**, at most once per unit per
+/// [`DROPIN_ALERT_WINDOW_NS`].
+///
+/// What it cannot tell: **who** called (the manager writes the file, the D-Bus caller is not in
+/// the event), and the **value** (`MemoryMax=infinity` lifts a limit and writes the same file);
+/// so an administrator's console or a configuration-management agent setting a limit over D-Bus
+/// looks the same. Not covered: `FreezeUnit` (no file), and a property set on a transient unit
+/// (its drop-ins go under `/run/systemd/transient`).
+pub(crate) struct ControlDropins {
+    pending: ExecWaitQueue<FileRenameEvent>,
+    /// Listed unit → the settings recent `systemctl set-property` execs set, and when.
+    set_property_execs: BoundedMap<String, Vec<(&'static str, u64)>>,
+    /// Listed unit → when it last alerted.
+    last_alert: BoundedMap<String, u64>,
+}
+
+impl ControlDropins {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: ExecWaitQueue::default(),
+            set_property_execs: BoundedMap::new(DROPIN_UNIT_CAP),
+            last_alert: BoundedMap::new(DROPIN_UNIT_CAP),
+        }
+    }
+
+    /// An exec: record the settings a `systemctl set-property` of a listed unit sets. It
+    /// suppresses an alert, so it counts only from a system image path or an unknown one, as
+    /// `unitstop`'s claims do.
+    pub(crate) fn on_exec(&mut self, event: &ExecEvent) {
+        self.pending.advance_clock(event.meta.timestamp_ns);
+        if !policy::name_exclusion_applies(Some(&event.image_path)) {
+            return;
+        }
+        if let Some((unit, settings)) = set_property_settings(event) {
+            let times = self.set_property_execs.get_or_insert_with(unit, Vec::new);
+            for setting in settings {
+                if times.len() >= SET_PROPERTIES_PER_UNIT {
+                    times.remove(0);
+                }
+                times.push((setting, event.meta.timestamp_ns));
+            }
+        }
+    }
+
+    /// A rename: queued when it is pid 1's rename into a listed unit's control drop-in.
+    pub(crate) fn on_file_rename(&mut self, event: &FileRenameEvent) {
+        if event.meta.pid == 1 && control_dropin(&event.new_path).is_some() {
+            self.pending.push(event.clone());
+        } else {
+            self.pending.advance_clock(event.meta.timestamp_ns);
+        }
+    }
+
+    /// The queued renames whose wait is over, judged; `now_ns` moves the stream clock.
+    pub(crate) fn take_due(&mut self, now_ns: u64) -> Vec<(FileRenameEvent, Alert)> {
+        self.pending.advance_clock(now_ns);
+        let mut judged = Vec::new();
+        for event in self.pending.take_due() {
+            if let Some(alert) = self.judge(&event) {
+                judged.push((event, alert));
+            }
+        }
+        judged
+    }
+
+    fn judge(&mut self, event: &FileRenameEvent) -> Option<Alert> {
+        let (unit, setting) = control_dropin(&event.new_path)?;
+        let at = event.meta.timestamp_ns;
+        let window =
+            at.saturating_sub(SET_PROPERTY_LOOKBACK_NS)..=at.saturating_add(SET_PROPERTY_SKEW_NS);
+        let explained = self.set_property_execs.peek(&unit).is_some_and(|times| {
+            times
+                .iter()
+                .any(|&(set, ts)| set == setting && window.contains(&ts))
+        });
+        if explained {
+            return None;
+        }
+        if self
+            .last_alert
+            .peek(&unit)
+            .is_some_and(|&last| at.abs_diff(last) < DROPIN_ALERT_WINDOW_NS)
+        {
+            return None;
+        }
+        self.last_alert.insert(unit.clone(), at);
+        Some(Alert {
+            technique: "T1562.001",
+            severity: Severity::Medium,
+            message: format!(
+                "pid={} comm={}: the system manager persisted {setting} for the security tool \
+                 {unit} with no `systemctl set-property` of it (a SetUnitProperties call over \
+                 D-Bus; the caller is not known): {}",
+                event.meta.pid, event.meta.comm, event.new_path,
+            ),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_security_tool, unit_pattern_matches};
+    use super::{control_dropin, is_security_tool, unit_pattern_matches};
+
+    #[test]
+    fn control_dropins_are_read_from_the_managers_paths_only() {
+        for (path, unit, setting) in [
+            (
+                "/etc/systemd/system.control/auditd.service.d/50-MemoryMax.conf",
+                "auditd",
+                "MemoryMax",
+            ),
+            (
+                "/run/systemd/system.control/auditd.service.d/50-TasksMax.conf",
+                "auditd",
+                "TasksMax",
+            ),
+            (
+                "/etc/systemd/system.control/falco.service.d/50-CPUQuota.conf",
+                "falco",
+                "CPUQuota",
+            ),
+            (
+                "/run/systemd/system.control/osqueryd.service.d/50-MemoryHigh.conf",
+                "osqueryd",
+                "MemoryHigh",
+            ),
+        ] {
+            assert_eq!(
+                control_dropin(path),
+                Some((unit.to_owned(), setting)),
+                "{path}"
+            );
+        }
+        for path in [
+            // the manager's temporary file, before the rename
+            "/etc/systemd/system.control/auditd.service.d/.#50-MemoryMax.confep1QFc",
+            // an unlisted unit, a setting that starves nothing, another directory
+            "/etc/systemd/system.control/nginx.service.d/50-MemoryMax.conf",
+            "/etc/systemd/system.control/auditd.service.d/50-Nice.conf",
+            "/etc/systemd/system/auditd.service.d/50-MemoryMax.conf",
+            "/run/systemd/transient/auditd.service.d/50-MemoryMax.conf",
+            // a slice, a nested path, an administrator's own drop-in name
+            "/etc/systemd/system.control/system.slice.d/50-MemoryMax.conf",
+            "/etc/systemd/system.control/auditd.service.d/x/50-MemoryMax.conf",
+            "/etc/systemd/system.control/auditd.service.d/override.conf",
+        ] {
+            assert_eq!(control_dropin(path), None, "{path}");
+        }
+    }
 
     #[test]
     fn unit_patterns_match_as_fnmatch_does() {

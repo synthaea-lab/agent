@@ -846,3 +846,200 @@ fn an_unlimited_hard_value_is_printed_as_prlimit_does() {
         alerts[0].message
     );
 }
+
+// SET-PROPERTY-DROPIN (agent#533): the manager's control drop-in for a listed unit, judged once
+// its wait is over, explained by a `systemctl set-property` of the same unit.
+
+const DROPIN: &str = "/etc/systemd/system.control/auditd.service.d/50-MemoryMax.conf";
+const SECOND: u64 = 1_000_000_000;
+
+/// pid 1's rename of the manager's temporary file onto `new_path`, at `ts`.
+fn manager_rename(new_path: &str, ts: u64) -> schema::FileRenameEvent {
+    let old_path = new_path.replace("/50-", "/.#50-") + "ep1QFc";
+    let mut event = file_rename_event_full(1, "systemd", &old_path, new_path, ts);
+    event.executable_path = Some("/usr/lib/systemd/systemd".to_owned());
+    event
+}
+
+fn dropin_alerts(alerts: Vec<crate::Alert>) -> Vec<crate::Alert> {
+    alerts
+        .into_iter()
+        .filter(|a| a.message.contains("persisted"))
+        .collect()
+}
+
+#[test]
+fn a_dropin_with_no_set_property_exec_alerts_medium_and_names_the_setting() {
+    for (path, setting) in [
+        (DROPIN, "MemoryMax"),
+        (
+            "/run/systemd/system.control/auditd.service.d/50-TasksMax.conf",
+            "TasksMax",
+        ),
+        (
+            "/etc/systemd/system.control/auditd.service.d/50-CPUQuota.conf",
+            "CPUQuota",
+        ),
+        (
+            "/run/systemd/system.control/auditd.service.d/50-MemoryHigh.conf",
+            "MemoryHigh",
+        ),
+    ] {
+        let mut state = RuleState::new();
+        let alerts =
+            dropin_alerts(state.on_file_rename_settled(&manager_rename(path, 100 * SECOND)));
+        assert_eq!(alerts.len(), 1, "{path}");
+        assert_eq!(alerts[0].technique, "T1562.001");
+        assert_eq!(alerts[0].severity, Severity::Medium);
+        assert!(alerts[0].message.contains(setting), "{}", alerts[0].message);
+        assert!(
+            alerts[0].message.contains("auditd"),
+            "{}",
+            alerts[0].message
+        );
+    }
+}
+
+#[test]
+fn a_dropin_waits_for_the_clock_before_it_is_judged() {
+    let mut state = RuleState::new();
+    assert!(dropin_alerts(state.on_file_rename(&manager_rename(DROPIN, 100 * SECOND))).is_empty());
+    assert!(state.take_due_control_dropins(102 * SECOND).is_empty());
+    assert_eq!(state.take_due_control_dropins(106 * SECOND).len(), 1);
+}
+
+#[test]
+fn a_systemctl_set_property_of_the_unit_explains_its_dropin_in_either_order() {
+    for (command, dropin) in [
+        ("systemctl set-property auditd MemoryMax=1M", DROPIN),
+        (
+            "systemctl set-property --runtime auditd.service TasksMax=50",
+            "/run/systemd/system.control/auditd.service.d/50-TasksMax.conf",
+        ),
+        // harmless to the throttle rule, still the command behind the file
+        (
+            "systemctl set-property auditd CPUQuota=50%",
+            "/etc/systemd/system.control/auditd.service.d/50-CPUQuota.conf",
+        ),
+    ] {
+        // the exec first, as on the host
+        let mut state = RuleState::new();
+        state.on_exec(&exec_event_full(
+            2000,
+            600,
+            "systemctl",
+            command,
+            99 * SECOND,
+        ));
+        assert!(
+            dropin_alerts(state.on_file_rename_settled(&manager_rename(dropin, 100 * SECOND)))
+                .is_empty(),
+            "{command}"
+        );
+        // the rename reaching the rules first: the exec arrives while it waits
+        let mut state = RuleState::new();
+        state.on_file_rename(&manager_rename(dropin, 100 * SECOND));
+        state.on_exec(&exec_event_full(
+            2000,
+            600,
+            "systemctl",
+            command,
+            99 * SECOND,
+        ));
+        assert!(
+            state.take_due_control_dropins(u64::MAX).is_empty(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_set_property_of_another_unit_long_ago_or_from_an_untrusted_image_explains_nothing() {
+    let cases: [(&str, &str, u64); 3] = [
+        ("systemctl set-property falco MemoryMax=1M", "", 99),
+        ("systemctl set-property auditd MemoryMax=1M", "", 40),
+        (
+            "systemctl set-property auditd MemoryMax=1M",
+            "/tmp/systemctl",
+            99,
+        ),
+    ];
+    for (command, image, at) in cases {
+        let mut state = RuleState::new();
+        let mut exec = exec_event_full(2000, 600, "systemctl", command, at * SECOND);
+        exec.image_path = image.to_owned();
+        state.on_exec(&exec);
+        assert_eq!(
+            dropin_alerts(state.on_file_rename_settled(&manager_rename(DROPIN, 100 * SECOND)))
+                .len(),
+            1,
+            "{command} {image} {at}"
+        );
+    }
+}
+
+#[test]
+fn one_call_that_writes_two_dropins_is_one_finding() {
+    let mut state = RuleState::new();
+    state.on_file_rename(&manager_rename(DROPIN, 100 * SECOND));
+    state.on_file_rename(&manager_rename(
+        "/etc/systemd/system.control/auditd.service.d/50-TasksMax.conf",
+        100 * SECOND + 1_000,
+    ));
+    assert_eq!(state.take_due_control_dropins(u64::MAX).len(), 1);
+}
+
+#[test]
+fn only_the_managers_rename_of_a_listed_units_limit_is_read() {
+    for event in [
+        // another process: not the manager's set-property path
+        file_rename_event_full(2000, "mv", "/tmp/x", DROPIN, 100 * SECOND),
+        // the manager writing an unlisted unit's or a harmless setting's drop-in
+        manager_rename(
+            "/etc/systemd/system.control/nginx.service.d/50-MemoryMax.conf",
+            100 * SECOND,
+        ),
+        manager_rename(
+            "/etc/systemd/system.control/auditd.service.d/50-Nice.conf",
+            100 * SECOND,
+        ),
+    ] {
+        let mut state = RuleState::new();
+        assert!(
+            dropin_alerts(state.on_file_rename_settled(&event)).is_empty(),
+            "{}",
+            event.new_path
+        );
+    }
+}
+
+#[test]
+fn a_set_property_of_another_setting_of_the_unit_explains_nothing() {
+    // the lab sequence: `systemctl set-property --runtime auditd TasksMax=50`, then a D-Bus
+    // `CPUQuotaPerSecUSec` seven seconds later
+    let mut state = RuleState::new();
+    state.on_exec(&exec_event_full(
+        2000,
+        600,
+        "systemctl",
+        "systemctl set-property --runtime auditd TasksMax=50",
+        93 * SECOND,
+    ));
+    assert!(
+        dropin_alerts(state.on_file_rename_settled(&manager_rename(
+            "/run/systemd/system.control/auditd.service.d/50-TasksMax.conf",
+            93 * SECOND + 500_000_000,
+        )))
+        .is_empty()
+    );
+    let alerts = dropin_alerts(state.on_file_rename_settled(&manager_rename(
+        "/etc/systemd/system.control/auditd.service.d/50-CPUQuota.conf",
+        100 * SECOND,
+    )));
+    assert_eq!(alerts.len(), 1);
+    assert!(
+        alerts[0].message.contains("CPUQuota"),
+        "{}",
+        alerts[0].message
+    );
+}

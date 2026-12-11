@@ -685,6 +685,18 @@ impl DetectionSink {
         }
     }
 
+    /// Control drop-ins the manager wrote for a listed unit with no `systemctl set-property`
+    /// behind them (SET-PROPERTY-DROPIN, agent#533), each attributed to its own rename.
+    fn record_due_control_dropins(&self, now_ns: u64) {
+        let due = self
+            .rule_state
+            .lock_recovering()
+            .take_due_control_dropins(now_ns);
+        for (event, alert) in due {
+            self.record_rule_alerts(&Event::FileRename(event), [alert]);
+        }
+    }
+
     /// Security-unit stops whose wait is over (UNEXPLAINED-UNIT-STOP, #1085), each attributed to
     /// its own journal event.
     fn record_due_unit_stops(&self) {
@@ -976,6 +988,7 @@ impl EventSink for DetectionSink {
         // are judged by.
         self.record_due_set_times(event.meta().timestamp_ns);
         self.record_due_shadow_reads(event.meta().timestamp_ns);
+        self.record_due_control_dropins(event.meta().timestamp_ns);
         // Enrichment + the high-volume raw-event write happen off this thread, and
         // with them the findings that wait for the image's signature (#441).
         let gated = match &event {
