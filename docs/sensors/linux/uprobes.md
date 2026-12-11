@@ -101,7 +101,10 @@ Two layers bound the volume after the ring:
 
 These are API-level knobs ([`config.rs`](../../../crates/sensors/linux/uprobes/src/config.rs)). The
 agent builds the config from the three flags only, so in a deployed agent the defaults apply.
-Budget and allowlist drops are counted per capture and logged when the sensor stops.
+Budget and allowlist drops are counted per capture and logged when the sensor stops. Events lost
+to a full ring are counted by the probes in this sensor's own `RING_DROPS` (its eBPF object is a
+second instance, apart from the primary sensor's), read every 10 s, logged once per ring that
+lost events and added to the health beacon's `ring_dropped` (#89).
 
 Redaction runs in [`redact.rs`](../../../crates/sensors/linux/uprobes/src/redact.rs) before an event
 leaves the crate: `Authorization` and `Cookie` headers, URL credentials and API-key query

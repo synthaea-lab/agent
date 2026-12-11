@@ -20,7 +20,7 @@ aya = { version = "0.16", default-features = false }
 aya-log = { version = "0.4", default-features = false }
 goblin = { version = "0.10", default-features = false, features = ["elf64", "elf32", "endian_fd", "std"] }
 thiserror = "2.0"
-tokio = { version = "1", default-features = false, features = ["sync", "signal", "macros", "rt", "net"] }
+tokio = { version = "1", default-features = false, features = ["sync", "signal", "macros", "rt", "net", "time"] }
 libc = "0.2"
 regex = { version = "1.11", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 

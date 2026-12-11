@@ -76,6 +76,8 @@ pub struct HostCounters {
     pub ring_dropped: u64,
     /// The part of it lost from the exec ring.
     pub exec_ring_dropped: u64,
+    /// Exit-built syscall events dropped because the exit could not be paired with the entry (#89).
+    pub syscall_exit_dropped: u64,
     /// Events the Linux reordering stage passed on out of order (later than its hold).
     pub reorder_late: u64,
     /// Events that stage released early because its window was full.
@@ -297,6 +299,7 @@ impl HealthCollector {
             alerts_dropped: host.alerts_dropped,
             ring_dropped: host.ring_dropped,
             exec_ring_dropped: host.exec_ring_dropped,
+            syscall_exit_dropped: host.syscall_exit_dropped,
             reorder_late: host.reorder_late,
             reorder_forced: host.reorder_forced,
             etw_pid_cache_evicted: host.etw_pid_cache_evicted,
@@ -406,6 +409,7 @@ mod tests {
             alerts_dropped: 8,
             ring_dropped: 51_064_213,
             exec_ring_dropped: 7,
+            syscall_exit_dropped: 12,
             reorder_late: 31,
             reorder_forced: 32,
             etw_pid_cache_evicted: 21,
@@ -497,6 +501,10 @@ mod tests {
             (beacon.ring_dropped, beacon.exec_ring_dropped),
             (51_064_213, 7),
             "the eBPF ring losses ride the beacon (#335)"
+        );
+        assert_eq!(
+            beacon.syscall_exit_dropped, 12,
+            "the unpaired syscall exits ride the beacon (#89)"
         );
         assert_eq!(
             (beacon.reorder_late, beacon.reorder_forced),

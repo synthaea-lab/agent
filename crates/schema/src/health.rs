@@ -96,8 +96,9 @@ pub struct HealthBeacon {
     #[serde(default)]
     pub alerts_dropped: u64,
     /// Cumulative events the Linux eBPF probes lost to a full ring buffer, summed over every ring
-    /// (#304, #335): telemetry that never left the kernel. The per-ring breakdown is in the
-    /// agent's log. Zero on other platforms and in a beacon from an older agent.
+    /// (#304, #335), the uprobe sensor's rings included since #89: telemetry that never left the
+    /// kernel. The per-ring breakdown is in the agent's log. Zero on other platforms and in a
+    /// beacon from an older agent.
     #[serde(default)]
     pub ring_dropped: u64,
     /// The part of `ring_dropped` lost from the exec ring: process starts the rules never saw,
@@ -105,6 +106,13 @@ pub struct HealthBeacon {
     /// older beacon.
     #[serde(default)]
     pub exec_ring_dropped: u64,
+    /// Cumulative Linux syscalls whose event is built at their exit (accept, accept4,
+    /// `memfd_create`, recvfrom, socket) and was dropped because the exit could not be paired
+    /// with the entry: the pending map refused the entry, or the exit was not the syscall stored
+    /// at entry (#89). The two causes are apart in the agent's log. Zero on other platforms and
+    /// in an older beacon.
+    #[serde(default)]
+    pub syscall_exit_dropped: u64,
     /// Cumulative events the Linux reordering stage passed on out of order because they
     /// arrived more than its hold behind a later one: detection judged them against a state a
     /// later event had already changed. Zero on other platforms and in an older beacon.

@@ -155,10 +155,10 @@ platform-independent; its unit tests run on every CI leg. Invariants it enforces
 
 | Where | What happens when full | Visible as |
 | --- | --- | --- |
-| A ring buffer | `output` fails; the record is lost | `RING_DROPS`, one per-CPU counter per ring (`sensor_linux_wire::ring`), read every 10 s; one warning per ring that lost events in the interval ("ring buffer full, events dropped", with `ring`, `dropped`, `total`); the totals ride the health beacon as `ring_dropped` and `exec_ring_dropped` |
+| A ring buffer | `output` fails; the record is lost | `RING_DROPS`, one per-CPU counter per ring (`sensor_linux_wire::ring`), read every 10 s; one warning per ring that lost events in the interval ("ring buffer full, events dropped", with `ring`, `dropped`, `total`); the totals ride the health beacon as `ring_dropped` and `exec_ring_dropped`. The uprobe sensor loads its own instance of the object and reads its own `RING_DROPS` the same way ("sensor-linux-uprobes: ring buffer full"); its total is added to `ring_dropped` (#89) |
 | `SIGNAL_EVENTS` for tool signals | lost | `SIGNAL_TOOL_DROPS` per-CPU counter, read every 5 s; a `signals_lost` event is emitted so the rules can alert |
 | `PROC_LINEAGE` (65 536) | insert fails | events carry `ppid = 0` and no generation |
-| `PENDING_SYSCALL_EXIT` | LRU eviction; failed insert counted | `PENDING_SYSCALL_EXIT_DROPPED` (not read by the agent) |
+| `PENDING_SYSCALL_EXIT` | LRU eviction; failed insert counted | `PENDING_SYSCALL_EXIT_DROPPED` and `PENDING_EXIT_MISMATCH_DROPPED` (an exit that was not the syscall stored at entry), read with the rings every 10 s: one warning per cause that grew ("syscall exits not paired with their entry", `cause` = `pending_map_full` or `syscall_mismatch`), and their sum rides the beacon as `syscall_exit_dropped` (#89). An entry the LRU evicted is not counted: its exit finds nothing and emits nothing |
 | `BIND_ADDR_MAP` | insert fails silently | `listen` events with `addr_resolved: false` |
 | Exec record malformed | dropped | `EXEC_RECORDS_REFUSED`, logged on the first and every thousandth |
 | Parent-image cache (32 768) | batch eviction, dead processes first | `ParentImageEvictions` in the health beacon |

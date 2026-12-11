@@ -115,8 +115,6 @@ Live status and ordering are on the [project board](https://github.com/orgs/synt
 ### [#89](https://github.com/synthaea-lab/agent/issues/89) Loss accounting: count ring-buffer drops and spool losses in the health beacon
 
 - Spool byte cap with oldest-segment shedding and counted loss (partial, State and storage). See [state-and-storage.md#bounds-and-back-pressure](state-and-storage.md#bounds-and-back-pressure).
-- Ring-buffer loss accounting (partial, Userspace loader and process context). See [sensors/linux/userspace-loader.md#back-pressure-and-loss](sensors/linux/userspace-loader.md#back-pressure-and-loss).
-- Canary touches observed under open floods (partial, Deception). See [detection/deception.md#limits](detection/deception.md#limits).
 
 ### [#92](https://github.com/synthaea-lab/agent/issues/92) Policy distribution and configuration follow-ups (signed policy loader, hot reload, unused knobs)
 

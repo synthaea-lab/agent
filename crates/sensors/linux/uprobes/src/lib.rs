@@ -34,6 +34,9 @@ mod normalize;
 mod redact;
 
 #[cfg(target_os = "linux")]
+mod ring_drops;
+
+#[cfg(target_os = "linux")]
 pub use config::{ComplianceMode, UprobesConfig};
 #[cfg(target_os = "linux")]
 pub use sensor::UprobesSensor;

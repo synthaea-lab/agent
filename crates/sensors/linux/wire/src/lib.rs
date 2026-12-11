@@ -455,9 +455,47 @@ pub mod ring {
         "rlimit",
     ];
 
+    /// The slots whose total grew past `seen`, with the growth and the new total; `seen` takes the
+    /// new totals. A total below `seen` (it cannot shrink while the object is loaded) is taken as
+    /// the new baseline without a report. Shared by the primary sensor and the uprobe sensor, which
+    /// each read the `RING_DROPS` of their own loaded object (#89).
+    #[cfg(feature = "user")]
+    #[must_use]
+    pub fn grown(seen: &mut [u64], totals: &[u64]) -> std::vec::Vec<(usize, u64, u64)> {
+        let mut out = std::vec::Vec::new();
+        for (slot, (last, &total)) in seen.iter_mut().zip(totals).enumerate() {
+            if total > *last {
+                out.push((slot, total - *last, total));
+            }
+            *last = total;
+        }
+        out
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(feature = "user")]
+        #[test]
+        fn a_ring_is_reported_once_per_growth_with_the_events_lost_since_the_last_report() {
+            let mut seen = [0u64; 3];
+            assert_eq!(grown(&mut seen, &[0, 5, 0]), std::vec![(1, 5, 5)]);
+            assert_eq!(grown(&mut seen, &[0, 5, 0]), std::vec![]);
+            assert_eq!(
+                grown(&mut seen, &[2, 9, 0]),
+                std::vec![(0, 2, 2), (1, 4, 9)]
+            );
+            assert_eq!(seen, [2, 9, 0]);
+        }
+
+        #[cfg(feature = "user")]
+        #[test]
+        fn a_total_below_the_last_one_is_a_new_baseline_not_a_report() {
+            let mut seen = [7u64];
+            assert_eq!(grown(&mut seen, &[3]), std::vec![]);
+            assert_eq!(grown(&mut seen, &[4]), std::vec![(0, 1, 4)]);
+        }
 
         /// Each slot constant names its own ring: a reordered `NAMES` entry would report one
         /// ring's drops under another's name.
