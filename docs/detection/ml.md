@@ -207,8 +207,9 @@ failure it logs `ML correlation scorer unavailable — agent works without ML` a
 ### Per event
 
 [`DetectionSink::correlate`](../../crates/pipeline/src/sink/correlation.rs) runs on the capture thread, inside the
-correlator lock. One run of the shipped model (about 2,700 ONNX nodes) costs 0.5 to 0.9 ms, so the sink does
-not score every event: [`ml_throttle`](../../crates/pipeline/src/sink/ml_throttle.rs) scores a process again
+correlator lock. With ONNX Runtime one run of the shipped model (about 2,700 graph nodes) cost 0.5 to 0.9 ms; since
+the `Forest` computes the score (#530) it costs microseconds. The sink still does not score every event, which
+bounds the load of a larger model: [`ml_throttle`](../../crates/pipeline/src/sink/ml_throttle.rs) scores a process again
 only after 250 ms of **event** time (never the wall clock, so a replay decides as the recorded run did):
 
 - The key is `(pid, process generation)`, so a reused pid starts with a fresh slot.
@@ -222,13 +223,37 @@ strongest score seen and a skipped score adds nothing, so scoring less often can
 
 | `score()` result | Effect |
 | --- | --- |
-| `Ok(Some(s))` | `update_belief_with_ml(pid, gen, Some(score_to_llr(s)))` |
-| `Ok(None)` (gated or normal) | `update_belief_with_ml(.., None)`: no evidence |
+| `Ok(Some(s))` | `update_belief_with_ml(pid, gen, score_to_llr(s))`, then a debug line (below) |
+| `Ok(None)` (gated or normal) | nothing: no evidence, which is not "benign" |
 | `Err(FeatureOutOfBounds)` | warning with the feature and its bounds, no evidence |
 | other `Err` | error logged, no evidence (fail open) |
 
 The correlator cannot call `ml` itself, because `ml` depends on `correlator` for `EventBus`. So
 the sink computes the score and hands it over.
+
+### Reading the ML term
+
+A belief is the prior (-4.6) plus three terms: behaviour (the hand-calibrated LLRs of the
+`BehaviorVector`), ML and rarity. Each keeps the strongest evidence seen and decays with the belief
+([`bayes.rs`](../../crates/correlator/src/bayes.rs)). Two places say how much of a belief is the model's:
+
+- **The `BAYES` alert** ends with the terms, after the total:
+  `pid=4466 comm=pip: high Bayesian score (log_odds=2.31, P=91%, behavior=+6.41, ml=+0.50, rarity=+0.00)`.
+  A term the entity never received reads `none` (`ml=none`: no score under the threshold, or no model),
+  which is not the same as `+0.00`. Without the ML term this alert would have needed
+  `log_odds - ml` above the threshold of 2.0.
+- **A debug line per score**, `ML evidence folded into the belief`, with `pid`, `generation`, `comm`,
+  `score`, its `llr`, and the belief after it: `log_odds`, `behavior`, `ml_term` (the strongest score so
+  far, so it can exceed this `llr`) and `rarity`. It also shows the scores that raised no alert, for
+  example a package manager brought to 1.8 by a +0.5 term. Enable it without the rest of the debug output:
+
+  ```sh
+  RUST_LOG=info,pipeline::sink::correlation=debug \
+    agent replay --config <agent.toml> --events <events.jsonl> --model-root <registry>
+  ```
+
+  The line is written only when the model gives evidence (a score under its threshold), so its volume
+  is the number of such scores after the throttle, not the number of events.
 
 [`score_to_llr`](../../crates/ml/src/scorer/correlation.rs) maps the score linearly:
 `(-score × 20).clamp(-0.25, 0.5)`. The cap of +0.5 is a measured margin, not a guarantee. A package

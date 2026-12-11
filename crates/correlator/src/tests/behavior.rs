@@ -495,8 +495,8 @@ fn update_belief_with_ml_adds_the_llr_exactly_once() {
         .expect("belief expected")
         .log_odds;
 
-    engine
-        .update_belief_with_ml(600, None, Some(0.75))
+    let terms = engine
+        .update_belief_with_ml(600, None, 0.75)
         .expect("belief state exists, must not error");
     let after = engine
         .belief_for_pid(600)
@@ -507,34 +507,49 @@ fn update_belief_with_ml_adds_the_llr_exactly_once() {
         (after - (before + 0.75)).abs() < 1e-6,
         "expected exactly +0.75 (the ML term only), got {before} → {after}"
     );
+    assert_eq!(terms.log_odds, after, "the returned terms are the belief's");
+    assert_eq!(terms.ml, Some(0.75));
 }
 
 #[test]
-fn update_belief_with_ml_none_leaves_the_belief_untouched() {
-    // A `None` LLR (gated / OOD / scorer error) must not re-apply decay or
-    // re-sum the feature LLRs either — there is no new evidence at all.
+fn update_belief_with_ml_returns_the_strongest_ml_term_not_the_last_one() {
+    // The entity keeps the strongest score: a weaker one after it changes nothing, and the
+    // returned terms (what the sink logs) say so.
     let mut engine = CorrelationEngine::new();
-    engine.on_event(exec_event_suspicious(601, 50, 0));
-    engine.on_event(connect_event_external(601, 100_000_000));
-    let before = engine
-        .belief_for_pid(601)
-        .expect("belief expected")
-        .log_odds;
+    engine.on_event(exec_event_suspicious(602, 50, 0));
+    engine.on_event(connect_event_external(602, 100_000_000));
+    let first = engine.update_belief_with_ml(602, None, 0.5).unwrap();
+    let second = engine.update_belief_with_ml(602, None, 0.1).unwrap();
 
-    engine.update_belief_with_ml(601, None, None).unwrap();
-    let after = engine
-        .belief_for_pid(601)
-        .expect("belief expected")
-        .log_odds;
+    assert_eq!(second.ml, Some(0.5));
+    assert_eq!(second.log_odds, first.log_odds);
+}
 
-    assert_eq!(before, after, "a None LLR must be a complete no-op");
+#[test]
+fn belief_terms_add_up_to_the_log_odds() {
+    let mut engine = CorrelationEngine::new();
+    engine.on_event(exec_event_suspicious(603, 50, 0));
+    engine.on_event(connect_event_external(603, 100_000_000));
+    engine.update_belief_with_ml(603, None, 0.4).unwrap();
+    assert!(engine.apply_rarity_evidence(603, None));
+    let terms = engine.belief_for_pid(603).expect("belief expected").terms();
+
+    let sum = crate::bayes::PRIOR_LOG_ODDS
+        + terms.behavior.expect("a vector was judged")
+        + terms.ml.expect("a score was folded")
+        + terms.rarity;
+    assert!(
+        (terms.log_odds - sum).abs() < 1e-6,
+        "log_odds {} is not the prior plus its terms ({sum}): {terms}",
+        terms.log_odds
+    );
 }
 
 #[test]
 fn update_belief_with_ml_for_a_pid_the_bus_never_saw_is_unknown_pid() {
     let mut engine = CorrelationEngine::new();
     assert_eq!(
-        engine.update_belief_with_ml(42, None, Some(0.5)),
+        engine.update_belief_with_ml(42, None, 0.5),
         Err(MlUpdateError::UnknownPid { pid: 42 })
     );
 }
@@ -558,13 +573,10 @@ fn update_belief_with_ml_after_another_incarnation_of_the_parent_took_the_belief
     engine.on_event(child(11, 2, 2_000_000_000));
 
     assert_eq!(
-        engine.update_belief_with_ml(10, Some(10), Some(0.5)),
+        engine.update_belief_with_ml(10, Some(10), 0.5),
         Err(MlUpdateError::NoBelief { pid: 10 })
     );
-    assert_eq!(
-        engine.update_belief_with_ml(11, Some(11), Some(0.5)),
-        Ok(())
-    );
+    assert!(engine.update_belief_with_ml(11, Some(11), 0.5).is_ok());
 }
 
 // ── Service main process provenance (issue #652) ───────────────────────────
@@ -1158,15 +1170,20 @@ fn a_package_manager_that_crosses_bayes_still_escalates_but_is_shielded_from_the
     engine.on_event(manager_exec(1011, "/usr/bin/apt-get"));
     engine.on_event(connect_event_external(1011, 100_000_000));
     engine
-        .update_belief_with_ml(1011, None, Some(5.0))
+        .update_belief_with_ml(1011, None, 5.0)
         .expect("the belief exists for the package manager's entity");
-    let bayes_surfaced = engine
-        .on_event(connect_event_external(1011, 200_000_000))
-        .iter()
-        .any(|alert| alert.technique == "BAYES");
+    let alerts = engine.on_event(connect_event_external(1011, 200_000_000));
+    let bayes = alerts.iter().find(|alert| alert.technique == "BAYES");
     assert!(
-        bayes_surfaced,
+        bayes.is_some(),
         "the BAYES verdict must still surface — the shield does not suppress the escalation"
+    );
+    // The verdict says how much of it is the model's (agent#465: the ML term tipped package
+    // managers over the threshold, and nothing in the alert showed it).
+    let message = &bayes.expect("checked above").message;
+    assert!(
+        message.contains(", behavior=") && message.contains(", ml=+5.00, rarity=+0.00)"),
+        "the BAYES message carries the belief's terms: {message}"
     );
     assert_eq!(
         engine.kill_shield(1011, None),

@@ -32,7 +32,7 @@ $APK update -q
 # with "unrecognized option: zstd") — needed to unpack bpf-linker's release
 # archive below.
 $APK add -q \
-  bash build-base binutils cmake coreutils curl dpkg file findutils git pkgconf \
+  bash build-base binutils coreutils curl dpkg file findutils git pkgconf \
   python3 python3-dev py3-pip rsync tar zstd bind-tools \
   openssl-dev xz-dev xz-static zstd-dev elfutils-dev \
   clang llvm-dev

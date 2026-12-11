@@ -28,18 +28,12 @@ depends="openrc>=0.45"
 # exact channel rust-toolchain.toml pins, plus the packaging/toolchain/ebpf-toolchain.txt nightly
 # with rust-src), not Alpine's system Rust — see packaging/toolchain/alpine-toolchain.sh.
 # These cover the C/C++ side cargo's own build scripts need, same list as that
-# provisioning script (cmake and samurai were added for the onnxruntime build, which
-# is gone; they are left until a build proves the list can shrink).
+# provisioning script. cmake and samurai were here for the onnxruntime build, which is gone
+# (agent#530): a musl static `cargo build --release -p agent` in a bare alpine:3.24 without
+# them succeeds, and no crate of Cargo.lock builds through CMake.
 makedepends="findutils tar zstd curl python3 python3-dev py3-pip
-	cmake clang llvm-dev binutils git bash elfutils-dev openssl-dev xz-dev
-	xz-static zstd-dev samurai"
-# samurai: abuild's own default.conf exports CMAKE_GENERATOR=Ninja for every
-# Alpine package (review finding, same leak category as the four
-# CARGO_PROFILE_RELEASE_* ones above, just not Rust-specific), which reaches
-# a CMake build. Declared explicitly rather
-# than unset: unlike the Cargo profile leak, this one isn't a correctness
-# bug on its own — it just means a builder without samurai fails at
-# configure with no indication why.
+	clang llvm-dev binutils git bash elfutils-dev openssl-dev xz-dev
+	xz-static zstd-dev"
 install="$pkgname.pre-install $pkgname.post-install $pkgname.pre-deinstall $pkgname.post-deinstall"
 subpackages=""
 # cargo build needs crates.io; abuild's default sandbox has no network.
