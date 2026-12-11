@@ -99,7 +99,7 @@ only, so a new beacon counter is additive and does not bump the version.
 
 ### Event families
 
-The current version has 61 variants. Grouped by family:
+The current version has 62 variants. Grouped by family:
 
 | Family | Variants | Platforms |
 |---|---|---|
@@ -110,7 +110,7 @@ The current version has 61 variants. Grouped by family:
 | Script and command text | `ScriptBlock`, `AmsiContent`, `WmiActivity`, `ReadlineInput` | Windows, `ReadlineInput` Linux |
 | Kernel and isolation | `KernelModule`, `BpfOperation`, `Ptrace`, `ProcessVmRead`, `ProcessVmWrite`, `MemfdCreate`, `Namespace`, `Prctl`, `Rlimit`, `Mount` | Linux (`Mount` also macOS) |
 | OS security mechanisms | `PolicyDenial`, `TccDecision`, `GatekeeperVerdict`, `Defender`, `LogCleared`, `XpcConnect` | `PolicyDenial` is generic (`mechanism` is `selinux`, `applocker` or `wdac`) |
-| Persistence and inventory | `RegistrySet`, `BitsJob`, `PackageChange` | Windows, `PackageChange` Linux |
+| Persistence and inventory | `RegistrySet`, `WmiBinding`, `BitsJob`, `PackageChange` | Windows, `PackageChange` Linux |
 | Service logs | `HttpRequest`, `HttpSummary` | any host with a declared log source |
 
 A variant is platform-neutral when its shape fits more than one OS. `Mount`,
@@ -247,7 +247,7 @@ rules.
 
 ### The rule
 
-[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 74) is bumped on
+[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 75) is bumped on
 **every serialization-visible change**, including additive ones. A change is
 visible in three ways:
 

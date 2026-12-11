@@ -4,7 +4,8 @@
 //! `HttpRequest`'s evidence value (#478) are redacted here before any
 //! consumer sees the event — see [`redact_event`]'s doc for exactly what each path
 //! covers. `Exec` command lines/argv (#705) and the command text of `ReadlineInput`,
-//! `ScriptBlock`, `AmsiContent` and `WmiActivity` (#895) go through the same boundary,
+//! `ScriptBlock`, `AmsiContent` and `WmiActivity` (#895), and a `WmiBinding`'s filter query and
+//! consumer action go through the same boundary,
 //! via the pure functions of this crate; [`RedactingSink::redact_commands`] controls
 //! whether a given sink sees them raw (live detection pipelines) or redacted
 //! (capture/output paths).
@@ -48,6 +49,7 @@ fn carries_command_text(event: &Event) -> bool {
             | Event::ScriptBlock(_)
             | Event::AmsiContent(_)
             | Event::WmiActivity(_)
+            | Event::WmiBinding(_)
     )
 }
 
@@ -91,12 +93,19 @@ pub fn redact_event(event: &mut Event) {
             block.text = redact_command_text(&block.text, CommandDialect::PowerShell).into_owned();
         }
         Event::AmsiContent(amsi) => redact_amsi_content(amsi),
-        Event::WmiActivity(wmi) => {
-            if let Some(query) = &mut wmi.query {
-                *query = redact_command_text(query, CommandDialect::Opaque).into_owned();
-            }
+        Event::WmiActivity(wmi) => redact_opaque(wmi.query.as_mut()),
+        Event::WmiBinding(binding) => {
+            redact_opaque(binding.filter_query.as_mut());
+            redact_opaque(binding.consumer_action.as_mut());
         }
         _ => {}
+    }
+}
+
+/// Redacts a WQL query or a WMI consumer's command, whose grammar is not parsed.
+fn redact_opaque(text: Option<&mut String>) {
+    if let Some(text) = text {
+        *text = redact_command_text(text, CommandDialect::Opaque).into_owned();
     }
 }
 
@@ -319,7 +328,8 @@ mod tests {
         }
     }
 
-    /// The four command-text events (#895), each holding `S3cret` in its command text.
+    /// The command-text events (#895, and a WMI binding), each holding `S3cret` in its command
+    /// text.
     fn command_text_events() -> Vec<Event> {
         vec![
             Event::ReadlineInput(schema::ReadlineInputEvent {
@@ -346,6 +356,13 @@ mod tests {
                 query: Some("SELECT * FROM X WHERE Url = 'https://u:S3cret@h/'".into()),
                 ..schema::fixtures::wmi_activity()
             }),
+            Event::WmiBinding(schema::WmiBindingEvent {
+                namespace: "//./root/subscription".into(),
+                consumer_class: "CommandLineEventConsumer".into(),
+                filter_query: Some("SELECT * FROM X WHERE Url = 'https://u:S3cret@h/'".into()),
+                consumer_action: Some("curl.exe https://u:S3cret@h/p.ps1".into()),
+                ..schema::fixtures::wmi_binding()
+            }),
         ]
     }
 
@@ -360,6 +377,10 @@ mod tests {
                 e.content_name = None;
             }
             Event::WmiActivity(e) => e.query = None,
+            Event::WmiBinding(e) => {
+                e.filter_query = None;
+                e.consumer_action = None;
+            }
             _ => {}
         }
         event
@@ -385,6 +406,7 @@ mod tests {
             Event::ReadlineInput(readline),
             Event::ScriptBlock(block),
             Event::AmsiContent(amsi),
+            _,
             _,
         ] = written.as_slice()
         else {

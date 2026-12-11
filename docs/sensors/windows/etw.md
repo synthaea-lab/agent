@@ -69,7 +69,7 @@ Keyword values come from the installed manifests (`Get-WinEvent -ListProvider <n
 | AMSI | `0x1` (`Event1`) | 1101 scan | `AmsiContent` | `AmsiGate` |
 | LDAP-Client | `0x1` (`search`) | 30 search | `LdapSearch` | `PidBudget` 128 per 10 s |
 | NTLM | none isolates | 4020-4023, 4026, 4027 | `NtlmAuth` | `KeyDedup` 60 s |
-| WMI-Activity | none isolates | 23 `ExecQuery`, 24 `ExecMethod` | `WmiActivity` | none |
+| WMI-Activity | none isolates | 23 `ExecQuery`, 24 `ExecMethod`, 5861 consumer bound to a filter | `WmiActivity`, `WmiBinding` | none |
 | DotNETRuntime | `0x8` (`LoaderKeyword`) | 154 `AssemblyLoad`, dynamic only | `AssemblyLoad` | file-backed loads dropped |
 | SMBClient | `0x20` (`Smb_MultiChannel`) | 30704 connected | `SmbConnect` | none |
 | Bits-Client | none isolates | 16403, 4, 5, 61 | `BitsJob` | Microsoft update hosts dropped |
@@ -86,6 +86,18 @@ Provider-specific behavior worth knowing:
 - **AMSI 1101.** The buffer is decoded as UTF-16LE text ([`decode_text`](../../../crates/sensors/windows/etw/src/amsi.rs)), capped at 16 Ki characters with a `text_truncated` flag. Buffers with more than 10 % control characters (assemblies, VBA p-code) are not reported as text.
 - **Registry 5.** EID 5 is `SetValueKey`; EID 4 is `QueryKey`, a read, which the sensor took for the write until [#91](https://github.com/synthaea-lab/agent/issues/91). The write's key is named as described in [registry key paths](#registry-key-paths). Only `REG_SZ` and `REG_EXPAND_SZ` data is decoded ([`value_write`](../../../crates/sensors/windows/etw/src/payload.rs)); other types carry no value. A trailing odd byte is dropped, not the value, whether `CapturedData` is a prefix or the whole value. On Windows 11 26300 `CapturedData` is empty on every write (live capture, [#252](https://github.com/synthaea-lab/agent/pull/252)) and no documented enable property asks the provider for it, so `data` is `None` there and no rule may depend on it. Key paths are rewritten to `HKLM\...`/`HKU\...` by [`normalize_registry_key`](../../../crates/sensors/windows/etw/src/normalize.rs).
 - **BITS.** The BITS service does the network I/O, so the job's *client* process is reported as the actor. See [etw-enrichment.md](etw-enrichment.md#bits-jobs).
+
+### WMI-Activity on Windows 11
+
+On the Windows 11 lab (build 26200, 2026-12-11) the provider delivered no EID 23 or 24 in 384
+scenario runs: `WmiActivity` is not produced there, and no rule
+reads it. EID 5861 is: Windows writes it, to the session and to the
+`Microsoft-Windows-WMI-Activity/Operational` channel, when a permanent consumer is bound to an
+event filter and again, for every existing binding, each time the WMI service starts (Windows's
+own `SCM Event Log Filter` binding, every boot). Its fields are `Namespace`, `ESS` (the filter's
+name), `CONSUMER` (`Class="Name"`) and `PossibleCause`, both instances as MOF text, read by
+[`payload/mof.rs`](../../../crates/sensors/windows/etw/src/payload/mof.rs). The record's header
+names the WMI service's process, not the client that created the binding.
 
 ### Registry key paths
 

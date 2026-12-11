@@ -53,6 +53,7 @@ mod sudo;
 mod task_registration;
 mod unitstop;
 mod windows_image;
+mod wmi_subscription;
 
 // AMSI content rules (#282): the dispatcher for `AmsiContent` events.
 pub use amsi::{evaluate_amsi_content, excerpt as amsi_excerpt};
@@ -82,6 +83,7 @@ pub(crate) use stateless::{
     check_security_process_signal, check_service_install_persistence,
     check_service_unusual_outbound, check_systemd_service_persistence, check_truncated_cmdline,
 };
+pub use wmi_subscription::evaluate_wmi_binding;
 // The contract is the two dispatchers — callers (agent) route every event
 // through them. The individual checks are implementation detail, re-exported
 // crate-internally for the tests under `src/tests/`.

@@ -230,7 +230,7 @@ file's protection comes from file permissions only.
 **Credentials in telemetry.** Detection needs raw command text, but every copy that
 leaves the process should be scrubbed. [`RedactingSink`](../crates/redact/src/event.rs) applies
 that split. Live detection pipelines see `Exec`, `ReadlineInput`, `ScriptBlock`,
-`AmsiContent` and `WmiActivity` raw, while capture and output sinks get them redacted.
+`AmsiContent`, `WmiActivity` and `WmiBinding` raw, while capture and output sinks get them redacted.
 URL secrets in download provenance, BITS jobs and HTTP evidence are always redacted. The
 pure functions ([`redact_command_line`](../crates/redact/src/cmdline.rs),
 [`redact_command_text`](../crates/redact/src/text.rs),

@@ -276,6 +276,35 @@ pub struct WmiActivityEvent {
     pub method: Option<String>,
 }
 
+/// A permanent WMI event subscription made active: a consumer bound to an event filter
+/// (EID 5861 of Microsoft-Windows-WMI-Activity, T1546.003). The WMI service then runs the
+/// consumer, as SYSTEM, every time the filter's event happens, across reboots.
+///
+/// Windows logs it when a binding is created and again, for every binding that exists, each
+/// time the WMI service starts. The record names the WMI service, not the client that created
+/// the binding: `meta` is the service's process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmiBindingEvent {
+    /// The WMI service's process (`svchost.exe` hosting `WinMgmt`); see [`EventMeta`].
+    pub meta: EventMeta,
+    /// The binding's namespace (e.g. `//./root/subscription`).
+    pub namespace: String,
+    /// The event filter's name.
+    pub filter_name: String,
+    /// The consumer's class (e.g. `CommandLineEventConsumer`), which says what it does.
+    pub consumer_class: String,
+    /// The consumer's name.
+    pub consumer_name: String,
+    /// The event filter's WQL query, when the record carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_query: Option<String>,
+    /// What the consumer runs, when the record carries it: a `CommandLineEventConsumer`'s
+    /// `CommandLineTemplate`, an `ActiveScriptEventConsumer`'s `ScriptFileName` or
+    /// `ScriptText`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer_action: Option<String>,
+}
+
 /// `PowerShell` script block logged by EID 4104 of the Microsoft-Windows-PowerShell
 /// provider.
 ///

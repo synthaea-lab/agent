@@ -23,7 +23,7 @@ an exec is the hash of the image file.
 ```mermaid
 flowchart LR
   S[sensor] --> RS["RedactingSink<br/>(redact_commands = false in run mode)"]
-  RS -->|"Exec / ReadlineInput / ScriptBlock /<br/>AmsiContent / WmiActivity stay raw"| D[rules, Sigma, correlator, ML]
+  RS -->|"Exec / ReadlineInput / ScriptBlock /<br/>AmsiContent / WmiActivity / WmiBinding stay raw"| D[rules, Sigma, correlator, ML]
   RS -->|"other events: URLs and evidence<br/>already redacted"| D
   D -->|finding| RD["record_detection:<br/>redact evidence copies + message"]
   RD --> V[verdict, alert log, detection spool]
@@ -51,6 +51,7 @@ flowchart LR
 | `ScriptBlock` | `text` | `redact_command_text(PowerShell)` |
 | `AmsiContent` | `text` (PowerShell dialect when `app_name` starts with `PowerShell`, opaque otherwise), and `content_name` when it is a URL | both |
 | `WmiActivity` | `query` | `redact_command_text(Opaque)` |
+| `WmiBinding` | `filter_query`, `consumer_action` | `redact_command_text(Opaque)` |
 
 Every other event passes through unchanged. The schema does not change:
 redaction replaces values in place, so the `SCHEMA_VERSION` rules in

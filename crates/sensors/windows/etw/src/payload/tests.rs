@@ -262,11 +262,85 @@ mod wmi {
     fn the_event_id_filter_is_exactly_the_ids_read() {
         for event_id in 0..=u16::MAX {
             assert_eq!(
-                WmiOperation::EVENT_IDS.contains(&event_id),
-                WmiOperation::from_id(event_id).is_some(),
+                WmiRecord::EVENT_IDS.contains(&event_id),
+                WmiRecord::from_id(event_id).is_some(),
                 "EID {event_id}"
             );
         }
+    }
+
+    #[test]
+    fn a_consumer_binding_is_read_from_5861() {
+        assert_eq!(WmiRecord::from_id(5861), Some(WmiRecord::ConsumerBinding));
+        assert_eq!(
+            WmiRecord::from_id(23),
+            Some(WmiRecord::Activity(WmiOperation::ExecQuery))
+        );
+        assert_eq!(WmiRecord::from_id(5860), None);
+    }
+
+    /// A 5861 as the Windows 11 lab logged it (2026-12-11), the `CreatorSID` arrays dropped.
+    fn logged_binding() -> Fields {
+        Fields::of(&[
+            ("Namespace", text_value("//./root/subscription")),
+            ("ESS", text_value("SynthaeaScenario")),
+            (
+                "CONSUMER",
+                text_value("CommandLineEventConsumer=\"SynthaeaScenario\""),
+            ),
+            (
+                "PossibleCause",
+                text_value(
+                    "Binding EventFilter: \ninstance of __EventFilter\n{\n\
+                     \tQuery = \"SELECT * FROM __InstanceModificationEvent WITHIN 3600\";\n};\n\
+                     Perm. Consumer: \ninstance of CommandLineEventConsumer\n{\n\
+                     \tCommandLineTemplate = \"C:\\\\absent\\\\payload.exe\";\n\
+                     \tName = \"SynthaeaScenario\";\n};\n",
+                ),
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_binding_carries_its_filter_consumer_and_what_the_consumer_runs() {
+        let Some(Event::WmiBinding(event)) =
+            WmiRecord::ConsumerBinding.decode(&logged_binding(), meta())
+        else {
+            panic!("a binding");
+        };
+        assert_eq!(event.namespace, "//./root/subscription");
+        assert_eq!(event.filter_name, "SynthaeaScenario");
+        assert_eq!(event.consumer_class, "CommandLineEventConsumer");
+        assert_eq!(event.consumer_name, "SynthaeaScenario");
+        assert_eq!(
+            event.filter_query.as_deref(),
+            Some("SELECT * FROM __InstanceModificationEvent WITHIN 3600")
+        );
+        assert_eq!(
+            event.consumer_action.as_deref(),
+            Some(r"C:\absent\payload.exe")
+        );
+    }
+
+    #[test]
+    fn a_script_consumer_runs_its_script_file_or_text() {
+        let script_text = Fields::of(&[
+            ("CONSUMER", text_value("ActiveScriptEventConsumer=\"s\"")),
+            (
+                "PossibleCause",
+                text_value("Perm. Consumer: \n\tScriptText = \"CreateObject(1)\";\n"),
+            ),
+        ]);
+        let event = wmi_binding(&script_text, meta()).expect("binding");
+        assert_eq!(event.consumer_action.as_deref(), Some("CreateObject(1)"));
+        assert_eq!(event.filter_query, None);
+    }
+
+    #[test]
+    fn a_binding_without_a_consumer_path_is_not_forwarded() {
+        assert!(wmi_binding(&Fields::default(), meta()).is_none());
+        let unreadable = Fields::of(&[("CONSUMER", text_value("no path"))]);
+        assert!(wmi_binding(&unreadable, meta()).is_none());
     }
 
     #[test]
@@ -613,7 +687,11 @@ mod ntlm {
 mod never_panics {
     use super::*;
 
-    const NAMES: [&str; 40] = [
+    const NAMES: [&str; 44] = [
+        "Namespace",
+        "ESS",
+        "CONSUMER",
+        "PossibleCause",
         "DataSize",
         "Username",
         "DomainName",
@@ -681,6 +759,12 @@ mod never_panics {
             let _ = script_block(&fields, meta());
             let _ = wmi_activity(WmiOperation::ExecQuery, &fields, meta());
             let _ = wmi_activity(WmiOperation::ExecMethod, &fields, meta());
+            let _ = wmi_binding(&fields, meta());
+            let text = String::from_utf8_lossy(&data);
+            let instances = mof::BindingInstances::split(&text);
+            let _ = mof::string_property(instances.filter, "Query");
+            let _ = mof::string_property(instances.consumer, "CommandLineTemplate");
+            let _ = mof::object_path(&text);
             let _ = assembly_load(&fields, meta());
             let _ = smb_connect(&fields, meta());
             let _ = ldap_pid(&fields, 0);

@@ -394,7 +394,11 @@ pub mod time;
 /// Bumped 73 → 74 for [`Event::Rlimit`] (<https://github.com/synthaea-lab/agent/issues/529>):
 /// `prlimit64(2)` setting `RLIMIT_CPU` or `RLIMIT_AS` on a security tool, seen as a syscall and
 /// not only as the exec of the `prlimit` command. Linux-only.
-pub const SCHEMA_VERSION: u32 = 74;
+///
+/// Bumped 74 → 75 for [`Event::WmiBinding`]: a permanent WMI event subscription made active
+/// (WMI-Activity EID 5861), with the consumer's class and what it runs (T1546.003).
+/// Windows-only.
+pub const SCHEMA_VERSION: u32 = 75;
 
 mod auth;
 mod event;
