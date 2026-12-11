@@ -452,7 +452,10 @@ They must fail closed when the target is wrong.
   the rule cannot map to a unit) are not seen either. A `prlimit64(2)` call on a listed tool is
   read at the syscall since [#529](https://github.com/synthaea-lab/agent/issues/529), from any program (Medium), except from a
   caller in another pid namespace (its pid argument names no host pid, so the event is dropped)
-  and on a tool restarted since the last scan of the watch (up to 5 s). The path case includes a
+  and on a tool restarted since the last scan of the watch (up to 5 s). A memory, task or CPU limit
+  set over D-Bus (`SetUnitProperties`, which no command line shows) is read since [#533](https://github.com/synthaea-lab/agent/issues/533)
+  from the drop-in the system manager writes for it (Medium), without the caller or the value;
+  `FreezeUnit` writes no file and is not seen. The path case includes a
   bare file name after a `cd` into the unit's cgroup (`cd <cgroup> && echo 1 > cgroup.freeze`): the
   open reached the event stream but carried no unit, and the event had no working directory
   (lab-run on kernels 5.14 and 7.2). Since `WIRE_VERSION` 30 the open event carries the directory
