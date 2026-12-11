@@ -8,7 +8,9 @@ use schema::{Event, EventMeta, ExecEvent, HttpRequestEvent, detection::Severity}
 use store::BoundedMap;
 
 use crate::{
-    bayes::{BAYES_THRESHOLD, BeliefState, apply_ml_llr, apply_rarity_llr, update_belief},
+    bayes::{
+        BAYES_THRESHOLD, BeliefState, BeliefTerms, apply_ml_llr, apply_rarity_llr, update_belief,
+    },
     behavior::BehaviorVector,
     event::is_correlated,
     rules::{
@@ -770,9 +772,10 @@ impl CorrelationEngine {
         &self.bus
     }
 
-    /// Adds an optional ML LLR to an entity's belief (issue #46 Phase 3).
+    /// Adds an ML LLR to an entity's belief (issue #46 Phase 3) and returns what the belief
+    /// is made of afterwards.
     ///
-    /// For use by the agent sink after ML scoring, once per event, right after the
+    /// For use by the agent sink after ML scoring, once per score, right after the
     /// [`Self::on_event`] call for the same event. `on_event` already ran the full
     /// decay-then-feature-LLR belief update for this cycle (with no ML term, since
     /// scoring needs the event on the bus first) — this only adds the ML term on
@@ -781,18 +784,20 @@ impl CorrelationEngine {
     /// the hand-calibrated feature evidence (PR #345 review: `log_odds` grew ~2x
     /// calibration intent, causing premature `BAYES`/auto-kill on benign processes).
     ///
+    /// A pid with no score (gated, out of the training bounds, scorer error, no scorer) has
+    /// nothing to add, so the caller does not call this at all: "no score" is not "benign".
+    ///
     /// # Parameters
     ///
     /// - `pid`: Process ID to update
-    /// - `ml_llr`: Optional ML log-likelihood ratio from `ml::score_to_llr`
-    ///   - `Some(llr)`: ML scorer produced a score, add it to belief
-    ///   - `None`: No score (gated, OOD, or error) — nothing to add, not "benign"
+    /// - `ml_llr`: the ML log-likelihood ratio, from `ml::score_to_llr`. It is kept only if it
+    ///   is stronger than the one the entity remembers, so the returned
+    ///   [`BeliefTerms::ml`] can be larger than `ml_llr`.
     ///
     /// # Errors
     ///
-    /// Only when `ml_llr` is `Some`; `None` always returns `Ok(())`, there is nothing to add
-    /// either way. Both errors mean the score has no belief to land on, and a caller that
-    /// scores right after [`Self::on_event`] for the same pid can ignore them:
+    /// Both errors mean the score has no belief to land on, and a caller that scores right
+    /// after [`Self::on_event`] for the same pid can ignore them:
     ///
     /// - [`MlUpdateError::UnknownPid`] when the bus holds no event for this incarnation of
     ///   the pid (never seen, or its events have aged out of the window);
@@ -813,20 +818,19 @@ impl CorrelationEngine {
     /// // Both errors only mean the score had nowhere to land (see # Errors): this event is
     /// // scored without ML, it is not a failure of the event's handling. Log at debug, as
     /// // the agent's sink does, rather than drop the error unseen.
-    /// if let Err(error) = engine.update_belief_with_ml(pid, generation, ml_llr) {
-    ///     tracing::debug!(pid, %error, "ML score not folded into the belief");
+    /// if let Some(llr) = ml_llr {
+    ///     match engine.update_belief_with_ml(pid, generation, llr) {
+    ///         Ok(terms) => tracing::debug!(pid, log_odds = terms.log_odds, ml_term = terms.ml),
+    ///         Err(error) => tracing::debug!(pid, %error, "ML score not folded into the belief"),
+    ///     }
     /// }
     /// ```
     pub fn update_belief_with_ml(
         &mut self,
         pid: u32,
         generation: Option<u64>,
-        ml_llr: Option<f32>,
-    ) -> Result<(), MlUpdateError> {
-        let Some(llr) = ml_llr else {
-            return Ok(());
-        };
-
+        ml_llr: f32,
+    ) -> Result<BeliefTerms, MlUpdateError> {
         let entity_key = self
             .entity_of_pid(pid, generation)
             .ok_or(MlUpdateError::UnknownPid { pid })?;
@@ -838,8 +842,8 @@ impl CorrelationEngine {
         let state = self
             .belief_mut(&entity_key)
             .ok_or(MlUpdateError::NoBelief { pid })?;
-        apply_ml_llr(state, llr);
-        Ok(())
+        apply_ml_llr(state, ml_llr);
+        Ok(state.terms())
     }
 
     /// Adds the "this process's image is not in the fleet's common set" evidence to its
@@ -926,11 +930,14 @@ impl CorrelationEngine {
                 technique: "BAYES",
                 severity: Severity::Critical,
                 trigger_event: None,
+                // The terms after the total say how much of the verdict is the model's
+                // (`ml=`), next to the hand-calibrated behaviour evidence and rarity.
                 message: format!(
                     "pid={pid} comm={comm}: high Bayesian score \
-                     (log_odds={:.2}, P={:.0}%)",
+                     (log_odds={:.2}, P={:.0}%, {})",
                     state.log_odds,
-                    state.probability() * 100.0
+                    state.probability() * 100.0,
+                    state.terms()
                 ),
             })
         } else {

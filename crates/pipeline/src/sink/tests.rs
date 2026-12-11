@@ -1520,7 +1520,7 @@ fn drive_bayes_connects(sink: &DetectionSink, pid: u32) {
             sink.correlator
                 .lock()
                 .unwrap()
-                .update_belief_with_ml(pid, None, Some(MODEL_FLAGS_IT_LLR))
+                .update_belief_with_ml(pid, None, MODEL_FLAGS_IT_LLR)
                 .unwrap();
         }
     }

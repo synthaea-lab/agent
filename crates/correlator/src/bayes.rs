@@ -98,6 +98,51 @@ impl BeliefState {
         let odds = self.log_odds.exp();
         odds / (1.0 + odds)
     }
+
+    /// What `log_odds` is made of, as of the last update.
+    #[must_use]
+    pub fn terms(&self) -> BeliefTerms {
+        BeliefTerms {
+            log_odds: self.log_odds,
+            behavior: self.behavior_llr,
+            ml: self.ml_llr,
+            rarity: self.rarity_llr,
+        }
+    }
+}
+
+/// A belief split into its terms: `log_odds` is [`PRIOR_LOG_ODDS`] plus the three others.
+/// Written into the `BAYES` alert (its `Display`) and the agent's log of each ML score, so
+/// the weight of the model in a verdict is read, not inferred from a run with and without it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeliefTerms {
+    /// The total, as [`BeliefState::log_odds`].
+    pub log_odds: f32,
+    /// The strongest behaviour evidence, decayed; `None` until a first vector was judged.
+    pub behavior: Option<f32>,
+    /// The strongest ML evidence, decayed; `None` until a model scored a process of the
+    /// entity under its threshold.
+    pub ml: Option<f32>,
+    /// The rarity evidence still counted.
+    pub rarity: f32,
+}
+
+impl std::fmt::Display for BeliefTerms {
+    /// `behavior=+6.41, ml=+0.50, rarity=+0.00`; a term with no evidence reads `none`, which
+    /// is not the same as a term that decayed to `+0.00`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn term(f: &mut std::fmt::Formatter<'_>, value: Option<f32>) -> std::fmt::Result {
+            match value {
+                Some(llr) => write!(f, "{llr:+.2}"),
+                None => f.write_str("none"),
+            }
+        }
+        f.write_str("behavior=")?;
+        term(f, self.behavior)?;
+        f.write_str(", ml=")?;
+        term(f, self.ml)?;
+        write!(f, ", rarity={:+.2}", self.rarity)
+    }
 }
 
 /// Log-likelihood ratio for the feature at index `idx`.

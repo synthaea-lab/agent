@@ -98,18 +98,28 @@ pub(super) fn try_load_scorer(model_dir: &Path) -> Result<ml::CorrelationScorer,
     )?)
 }
 
-/// The scorer's log-likelihood ratio for the pid's behavior over the correlator window,
-/// or `None` when it has no evidence to give: too few events yet, a feature outside the
-/// training bounds (logged), or a scorer failure (logged; fail open). `None` means "no
-/// evidence", never "benign".
+/// A score the correlation model gave under its threshold, and the log-odds it becomes.
+#[derive(Debug, Clone, Copy)]
+struct MlEvidence {
+    score: f32,
+    llr: f32,
+}
+
+/// The scorer's score and log-likelihood ratio for the pid's behavior over the correlator
+/// window, or `None` when it has no evidence to give: too few events yet, a score at or
+/// above the model's threshold, a feature outside the training bounds (logged), or a scorer
+/// failure (logged; fail open). `None` means "no evidence", never "benign".
 fn ml_evidence(
     scorer: &mut ml::CorrelationScorer,
     engine: &correlator::CorrelationEngine,
     pid: u32,
     generation: Option<u64>,
-) -> Option<f32> {
+) -> Option<MlEvidence> {
     match scorer.score(engine.bus(), pid, generation) {
-        Ok(score) => score.map(ml::score_to_llr),
+        Ok(score) => score.map(|score| MlEvidence {
+            score,
+            llr: ml::score_to_llr(score),
+        }),
         Err(ml::ScorerError::FeatureOutOfBounds {
             feature,
             value,
@@ -169,9 +179,16 @@ impl DetectionSink {
 
     /// Cross-event correlation (co-occurrence rules + Bayesian belief), with the ML
     /// scorer's evidence folded into the belief when a scorer is loaded. Scoring runs
-    /// inside the correlator lock, on the capture thread, and one run of the shipped model costs
-    /// about 0.7 ms: [`super::ml_throttle`] limits a process to one run per 250 ms of event time
-    /// (an exec, a connect or a network flow always runs).
+    /// inside the correlator lock, on the capture thread. One run cost about 0.7 ms with ONNX
+    /// Runtime and costs microseconds since the `Forest` computes the score (#530);
+    /// [`super::ml_throttle`] still limits a process to one run per 250 ms of event time (an
+    /// exec, a connect or a network flow always runs), which bounds the load of a larger model.
+    ///
+    /// Each score the model gives is logged at debug with what the entity's belief became
+    /// (`RUST_LOG=pipeline::sink::correlation=debug`): `score` and its `llr`, then the
+    /// belief's `log_odds` and terms, where `ml_term` is the strongest score so far (decayed),
+    /// so a replay shows how close the model brought a process to the alert threshold even
+    /// when it raised nothing.
     pub(super) fn correlate(&self, event: &Event) {
         let mut engine = self.correlator.lock_recovering();
         let alerts = engine.on_event(event.clone());
@@ -180,15 +197,29 @@ impl DetectionSink {
         let generation = event.meta().process_generation;
         if let Some(ref mut scorer) = *self.ml_scorer.lock_recovering()
             && self.ml_throttle.lock_recovering().should_score(event)
+            && let Some(evidence) = ml_evidence(scorer, &engine, pid, generation)
         {
-            let ml_llr = ml_evidence(scorer, &engine, pid, generation);
-            // Either `MlUpdateError` means the score has no belief to land on, not a failure:
-            // `UnknownPid` when the pid has no event on the bus (`on_event` skips event types
-            // the engine does not correlate), `NoBelief` for an evicted or replaced entity
-            // (#592). Debug, not warn: both are expected, and the event is still scored,
-            // only without the ML term.
-            if let Err(error) = engine.update_belief_with_ml(pid, generation, ml_llr) {
-                tracing::debug!(pid, %error, "ML score not folded into the belief");
+            match engine.update_belief_with_ml(pid, generation, evidence.llr) {
+                Ok(terms) => tracing::debug!(
+                    pid,
+                    generation,
+                    comm = %event.meta().comm,
+                    score = evidence.score,
+                    llr = evidence.llr,
+                    log_odds = terms.log_odds,
+                    behavior = terms.behavior,
+                    ml_term = terms.ml,
+                    rarity = terms.rarity,
+                    "ML evidence folded into the belief"
+                ),
+                // Either `MlUpdateError` means the score has no belief to land on, not a
+                // failure: `UnknownPid` when the pid has no event on the bus (`on_event`
+                // skips event types the engine does not correlate), `NoBelief` for an
+                // evicted or replaced entity (#592). Debug, not warn: both are expected,
+                // and the event is still scored, only without the ML term.
+                Err(error) => {
+                    tracing::debug!(pid, %error, "ML score not folded into the belief");
+                }
             }
         }
 

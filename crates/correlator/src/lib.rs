@@ -29,7 +29,7 @@ mod event;
 mod rules;
 mod udp_flows;
 
-pub use bayes::BeliefState;
+pub use bayes::{BeliefState, BeliefTerms};
 pub use behavior::BehaviorVector;
 pub use engine::{CorrelationEngine, KillShield, MlUpdateError};
 pub use event_window::EventBus;
