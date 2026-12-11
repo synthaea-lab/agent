@@ -16,12 +16,20 @@
 //!   LSA authentication, security and notification packages (DLLs LSASS loads: High), netsh
 //!   helpers, the user's screensaver, an Active Setup `StubPath`, a print port monitor's
 //!   `Driver` and a `W32Time` provider's `DllName`.
+//! - COM-HIJACK (T1546.015): a COM class's server (`InprocServer32`, `InprocHandler32`,
+//!   `LocalServer32`) or `TreatAs` redirection registered in a user's own classes. COM reads
+//!   the user's classes before the machine's, so a class registered there, with no elevation,
+//!   is loaded in place of the machine's into every process of that user that creates it.
 //!
 //! The key is read from its last components, whatever its hive and form: `HKLM\...`,
 //! `HKU\<sid>\...`, the 32-bit view under `Wow6432Node`, and an unresolved key's relative name
 //! (a key opened below a root the sensor never saw opened) all end the same way. Windows 11
 //! 26300 delivers no value data, so the alert names the key, the value and the writer, never
-//! the command the value starts.
+//! the command the value starts. COM classes are the one exception: there the hive is the
+//! signal. The machine's classes (`HKLM\SOFTWARE\Classes`) are where every installer registers
+//! its servers, and writing them needs the elevation that opens every other location here, so
+//! only a user's classes (`HKU\<sid>_Classes`, `HKU\<sid>\Software\Classes`) are read; an
+//! unresolved key names no hive, so it is never taken for a user's class.
 //!
 //! No writer is left out, by image or by path. Measured on the Windows 11 lab (build 26200):
 //! 200 scenario runs, the benign corpus included, held 25 089 registry writes and not one under
@@ -51,6 +59,7 @@ const SCREENSAVER_TECHNIQUE: &str = "T1546.002";
 const ACTIVE_SETUP_TECHNIQUE: &str = "T1547.014";
 const PORT_MONITOR_TECHNIQUE: &str = "T1547.010";
 const TIME_PROVIDER_TECHNIQUE: &str = "T1547.003";
+const COM_HIJACKING_TECHNIQUE: &str = "T1546.015";
 
 /// One alert per (writer pid, process generation, key and value) per window: a writer that
 /// sets the same value again and again (an updater's loop) is one finding.
@@ -67,11 +76,24 @@ struct AutostartLocation {
     key_ending: &'static [&'static str],
     /// The value names that start something, lowercase; empty when every value does.
     value_names: &'static [&'static str],
+    hive: Hive,
     technique: &'static str,
     severity: Severity,
     /// What the value is, for the alert's message.
     kind: &'static str,
 }
+
+/// The hives a location's key is looked for in.
+#[derive(Clone, Copy)]
+enum Hive {
+    /// Any hive, and a key whose hive the sensor did not see.
+    Any,
+    /// A user's own COM classes, under `HKU`: a key the sensor resolved only.
+    UserClasses,
+}
+
+/// The default value of a key, the one a COM server's path and a `TreatAs` CLSID are in.
+const DEFAULT_VALUE: &str = "";
 
 /// The programs Windows runs from the logon screen's accessibility menu and shortcuts, as
 /// SYSTEM, before anyone logs on: an IFEO `Debugger` on one of them is a logon-screen backdoor.
@@ -92,6 +114,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["currentversion", "run"],
         value_names: &[],
+        hive: Hive::Any,
         technique: RUN_KEY_TECHNIQUE,
         severity: Severity::Medium,
         kind: "autostart",
@@ -99,6 +122,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["currentversion", "runonce"],
         value_names: &[],
+        hive: Hive::Any,
         technique: RUN_KEY_TECHNIQUE,
         severity: Severity::Medium,
         kind: "autostart",
@@ -108,6 +132,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["currentversion", "runonceex", ANY],
         value_names: &[],
+        hive: Hive::Any,
         technique: RUN_KEY_TECHNIQUE,
         severity: Severity::Medium,
         kind: "autostart",
@@ -115,6 +140,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["currentversion", "runservices"],
         value_names: &[],
+        hive: Hive::Any,
         technique: RUN_KEY_TECHNIQUE,
         severity: Severity::Medium,
         kind: "autostart",
@@ -122,6 +148,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["currentversion", "runservicesonce"],
         value_names: &[],
+        hive: Hive::Any,
         technique: RUN_KEY_TECHNIQUE,
         severity: Severity::Medium,
         kind: "autostart",
@@ -129,6 +156,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["policies", "explorer", "run"],
         value_names: &[],
+        hive: Hive::Any,
         technique: RUN_KEY_TECHNIQUE,
         severity: Severity::Medium,
         kind: "autostart",
@@ -136,6 +164,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["windows nt", "currentversion", "winlogon"],
         value_names: &["shell", "userinit"],
+        hive: Hive::Any,
         technique: WINLOGON_HELPER_TECHNIQUE,
         severity: Severity::Medium,
         kind: "Winlogon logon program",
@@ -143,6 +172,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["currentversion", "winlogon", "notify", ANY],
         value_names: &[],
+        hive: Hive::Any,
         technique: WINLOGON_HELPER_TECHNIQUE,
         severity: Severity::Medium,
         kind: "Winlogon notification package",
@@ -151,6 +181,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &[IFEO_KEY, ACCESSIBILITY_PROGRAM],
         value_names: &["debugger"],
+        hive: Hive::Any,
         technique: ACCESSIBILITY_FEATURES_TECHNIQUE,
         severity: Severity::High,
         kind: "logon-screen accessibility debugger",
@@ -158,6 +189,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &[IFEO_KEY, ANY],
         value_names: &["debugger"],
+        hive: Hive::Any,
         technique: IFEO_INJECTION_TECHNIQUE,
         severity: Severity::Medium,
         kind: "image file execution debugger",
@@ -165,6 +197,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["currentversion", "silentprocessexit", ANY],
         value_names: &["monitorprocess"],
+        hive: Hive::Any,
         technique: IFEO_INJECTION_TECHNIQUE,
         severity: Severity::Medium,
         kind: "silent process exit monitor",
@@ -173,6 +206,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["control", "session manager"],
         value_names: &["bootexecute"],
+        hive: Hive::Any,
         technique: RUN_KEY_TECHNIQUE,
         severity: Severity::Medium,
         kind: "boot-time native program",
@@ -181,6 +215,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["windows nt", "currentversion", "windows"],
         value_names: &["appinit_dlls", "loadappinit_dlls"],
+        hive: Hive::Any,
         technique: APPINIT_DLLS_TECHNIQUE,
         severity: Severity::Medium,
         kind: "AppInit DLL",
@@ -189,6 +224,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["session manager", "appcertdlls"],
         value_names: &[],
+        hive: Hive::Any,
         technique: APPCERT_DLLS_TECHNIQUE,
         severity: Severity::Medium,
         kind: "AppCert DLL",
@@ -198,6 +234,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["control", "lsa"],
         value_names: &["authentication packages"],
+        hive: Hive::Any,
         technique: AUTHENTICATION_PACKAGE_TECHNIQUE,
         severity: Severity::High,
         kind: "LSA authentication package",
@@ -205,6 +242,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["control", "lsa"],
         value_names: &["security packages"],
+        hive: Hive::Any,
         technique: SECURITY_SUPPORT_PROVIDER_TECHNIQUE,
         severity: Severity::High,
         kind: "LSA security package",
@@ -212,6 +250,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["control", "lsa", "osconfig"],
         value_names: &["security packages"],
+        hive: Hive::Any,
         technique: SECURITY_SUPPORT_PROVIDER_TECHNIQUE,
         severity: Severity::High,
         kind: "LSA security package",
@@ -219,6 +258,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["control", "lsa"],
         value_names: &["notification packages"],
+        hive: Hive::Any,
         technique: PASSWORD_FILTER_TECHNIQUE,
         severity: Severity::High,
         kind: "LSA password filter",
@@ -227,6 +267,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["microsoft", "netsh"],
         value_names: &[],
+        hive: Hive::Any,
         technique: NETSH_HELPER_TECHNIQUE,
         severity: Severity::Medium,
         kind: "netsh helper DLL",
@@ -234,6 +275,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["control panel", "desktop"],
         value_names: &["scrnsave.exe"],
+        hive: Hive::Any,
         technique: SCREENSAVER_TECHNIQUE,
         severity: Severity::Medium,
         kind: "screensaver",
@@ -242,6 +284,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["active setup", "installed components", ANY],
         value_names: &["stubpath"],
+        hive: Hive::Any,
         technique: ACTIVE_SETUP_TECHNIQUE,
         severity: Severity::Medium,
         kind: "Active Setup stub",
@@ -250,6 +293,7 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["control", "print", "monitors", ANY],
         value_names: &["driver"],
+        hive: Hive::Any,
         technique: PORT_MONITOR_TECHNIQUE,
         severity: Severity::Medium,
         kind: "print port monitor",
@@ -258,9 +302,43 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
     AutostartLocation {
         key_ending: &["w32time", "timeproviders", ANY],
         value_names: &["dllname"],
+        hive: Hive::Any,
         technique: TIME_PROVIDER_TECHNIQUE,
         severity: Severity::Medium,
         kind: "time provider",
+    },
+    // A Wow6432Node class (`...\Wow6432Node\CLSID\{...}`) ends the same way.
+    AutostartLocation {
+        key_ending: &["clsid", ANY, "inprocserver32"],
+        value_names: &[DEFAULT_VALUE],
+        hive: Hive::UserClasses,
+        technique: COM_HIJACKING_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "per-user COM in-process server",
+    },
+    AutostartLocation {
+        key_ending: &["clsid", ANY, "inprochandler32"],
+        value_names: &[DEFAULT_VALUE],
+        hive: Hive::UserClasses,
+        technique: COM_HIJACKING_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "per-user COM in-process handler",
+    },
+    AutostartLocation {
+        key_ending: &["clsid", ANY, "localserver32"],
+        value_names: &[DEFAULT_VALUE],
+        hive: Hive::UserClasses,
+        technique: COM_HIJACKING_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "per-user COM local server",
+    },
+    AutostartLocation {
+        key_ending: &["clsid", ANY, "treatas"],
+        value_names: &[DEFAULT_VALUE],
+        hive: Hive::UserClasses,
+        technique: COM_HIJACKING_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "per-user COM class redirection",
     },
 ];
 
@@ -308,18 +386,53 @@ impl AutostartWrite<'_> {
 
 /// The autostart location `event` writes to, `None` when its value starts nothing.
 pub(crate) fn autostart_write(event: &RegistrySetEvent) -> Option<AutostartWrite<'_>> {
-    let components = lowercase_components(known_key_name(&event.key));
+    let key = WrittenKey {
+        components: lowercase_components(known_key_name(&event.key)),
+        resolved: matches!(event.key, RegistryKey::Resolved { .. }),
+    };
     let value_name = event.value_name.to_ascii_lowercase();
     AUTOSTART_LOCATIONS
         .iter()
-        .find(|location| location.matches(&components, &value_name))
+        .find(|location| location.matches(&key, &value_name))
         .map(|location| AutostartWrite { event, location })
 }
 
+/// A written key's name as the locations read it.
+struct WrittenKey {
+    /// Lowercase, the hive first when `resolved`.
+    components: Vec<String>,
+    /// Whether the sensor saw the whole name, hive included.
+    resolved: bool,
+}
+
+impl WrittenKey {
+    /// Whether the key is under a user's own classes: `HKU\<sid>_Classes`, or the same hive by
+    /// its other name, `HKU\<sid>\Software\Classes`.
+    fn is_in_user_classes(&self) -> bool {
+        let components: Vec<&str> = self.components.iter().map(String::as_str).collect();
+        self.resolved
+            && match components.as_slice() {
+                ["hku", user_classes, ..] if user_classes.ends_with("_classes") => true,
+                ["hku", _, "software", "classes", ..] => true,
+                _ => false,
+            }
+    }
+}
+
 impl AutostartLocation {
-    fn matches(&self, key_components: &[String], value_name: &str) -> bool {
-        ends_with(key_components, self.key_ending)
+    fn matches(&self, key: &WrittenKey, value_name: &str) -> bool {
+        self.hive.holds(key)
+            && ends_with(&key.components, self.key_ending)
             && (self.value_names.is_empty() || self.value_names.contains(&value_name))
+    }
+}
+
+impl Hive {
+    fn holds(self, key: &WrittenKey) -> bool {
+        match self {
+            Self::Any => true,
+            Self::UserClasses => key.is_in_user_classes(),
+        }
     }
 }
 

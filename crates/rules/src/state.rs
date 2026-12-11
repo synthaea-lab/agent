@@ -199,8 +199,8 @@ pub struct RuleState {
     /// one alert per creator and owner per window. LRU-bounded like every other counter.
     remote_threads: BoundedMap<(u32, Option<u64>, u32), SlidingCounter>,
     /// (writer pid, process generation, key and value) → the last alert, for the registry
-    /// autostart rules (RUN-KEY, WINLOGON-HELPER, IFEO-DEBUGGER): one alert per value a writer
-    /// sets per window. LRU-bounded like every other counter.
+    /// autostart rules (RUN-KEY, WINLOGON-HELPER, IFEO-DEBUGGER, COM-HIJACK): one alert per
+    /// value a writer sets per window. LRU-bounded like every other counter.
     autostart_writes: BoundedMap<(u32, Option<u64>, String), SlidingCounter>,
     /// Distinct LDAP searches per process for the enumeration-sweep rule
     /// (T1087.002, #364).
@@ -1325,8 +1325,9 @@ impl RuleState {
     }
 
     /// To be called for every `RegistrySetEvent`. Reports a value set where Windows reads a
-    /// program to start: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004) and IFEO-DEBUGGER
-    /// (T1546.012, T1546.008), see [`crate::registry_autostart`].
+    /// program to start: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004), IFEO-DEBUGGER
+    /// (T1546.012, T1546.008), the other autostart locations and COM-HIJACK (T1546.015), see
+    /// [`crate::registry_autostart`].
     pub fn on_registry_set(&mut self, event: &schema::RegistrySetEvent) -> Vec<Alert> {
         let Some(write) = registry_autostart::autostart_write(event) else {
             return Vec::new();
