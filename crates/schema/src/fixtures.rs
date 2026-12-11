@@ -42,7 +42,7 @@ use crate::{
     RemoteThreadEvent, RlimitEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType,
     SmbConnectEvent, SocketAcceptEvent, SocketBindEvent, SocketCreateEvent, SocketListenEvent,
     TlsCaptureEvent, TlsDirection, TlsLibraryType, UdpRecvEvent, UdpSendEvent, User,
-    WmiActivityEvent,
+    WmiActivityEvent, WmiBindingEvent,
 };
 
 /// The TEST-NET-1 address every address-carrying fixture defaults to.
@@ -256,6 +256,20 @@ pub fn wmi_activity() -> WmiActivityEvent {
         namespace: String::new(),
         query: None,
         method: None,
+    }
+}
+
+/// Neutral [`WmiBindingEvent`].
+#[must_use]
+pub fn wmi_binding() -> WmiBindingEvent {
+    WmiBindingEvent {
+        meta: meta(),
+        namespace: String::new(),
+        filter_name: String::new(),
+        consumer_class: String::new(),
+        consumer_name: String::new(),
+        filter_query: None,
+        consumer_action: None,
     }
 }
 

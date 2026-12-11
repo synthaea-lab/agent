@@ -53,6 +53,7 @@ mod sudo;
 mod task_registration;
 mod unitstop;
 mod windows_image;
+mod wmi_subscription;
 
 // AMSI content rules (#282): the dispatcher for `AmsiContent` events.
 pub use amsi::{evaluate_amsi_content, excerpt as amsi_excerpt};
@@ -91,6 +92,7 @@ pub use stateless::{
     evaluate_kernel_module, evaluate_log_cleared, evaluate_process_vm_write,
     evaluate_raw_volume_open, evaluate_signal,
 };
+pub use wmi_subscription::evaluate_wmi_binding;
 
 /// A detection finding from a stateless or stateful rule. Carries the technique, an analyst-
 /// facing severity and a message; it never triggers a response by itself.

@@ -24,7 +24,8 @@ use schema::{
     RemoteThreadEvent, RlimitEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType,
     SignalEvent, SmbConnectEvent, SocketAcceptEvent, SocketBindEvent, SocketCreateEvent,
     SocketListenEvent, TccDecisionEvent, TlsCaptureEvent, TlsDirection, TlsLibraryType,
-    UdpRecvEvent, UdpSendEvent, UnitStopEvent, User, WmiActivityEvent, XpcConnectEvent,
+    UdpRecvEvent, UdpSendEvent, UnitStopEvent, User, WmiActivityEvent, WmiBindingEvent,
+    XpcConnectEvent,
     detection::{Detection, DetectionSource, IocKind, ScoreAttribution, Severity},
 };
 
@@ -801,6 +802,40 @@ fn wmi_activity_golden() {
             method: Some("Win32_Process.Create".into()),
         }),
         "wmi_activity",
+    );
+}
+
+#[test]
+fn wmi_binding_golden() {
+    // v75: a permanent subscription whose consumer runs a program every minute (T1546.003).
+    // The record names the WMI service, not the client that created the binding.
+    assert_golden(
+        &Event::WmiBinding(WmiBindingEvent {
+            meta: EventMeta {
+                pid: 3472,
+                ppid: 0,
+                user: User::Windows {
+                    sid: "S-1-5-18".into(),
+                    integrity_level: Some(0x4000),
+                },
+                timestamp_ns: 1_796_990_036_000_000_000,
+                comm: "svchost.exe".into(),
+                container: None,
+                process_generation: None,
+                parent_process_generation: None,
+            },
+            namespace: "//./root/subscription".into(),
+            filter_name: "Updater".into(),
+            consumer_class: "CommandLineEventConsumer".into(),
+            consumer_name: "Updater".into(),
+            filter_query: Some(
+                "SELECT * FROM __InstanceModificationEvent WITHIN 60 WHERE TargetInstance ISA \
+                 'Win32_PerfFormattedData_PerfOS_System'"
+                    .into(),
+            ),
+            consumer_action: Some(r"C:\Users\Public\update.exe".into()),
+        }),
+        "wmi_binding",
     );
 }
 

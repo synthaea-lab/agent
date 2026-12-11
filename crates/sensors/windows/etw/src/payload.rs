@@ -6,11 +6,14 @@
 use std::net::IpAddr;
 
 use schema::{
-    AssemblyLoadEvent, DnsQueryEvent, EventMeta, LdapSearchEvent, NtlmAuthEvent, NtlmDirection,
-    RegistryKey, RegistrySetEvent, ScriptBlockEvent, SmbConnectEvent, WmiActivityEvent,
+    AssemblyLoadEvent, DnsQueryEvent, Event, EventMeta, LdapSearchEvent, NtlmAuthEvent,
+    NtlmDirection, RegistryKey, RegistrySetEvent, ScriptBlockEvent, SmbConnectEvent,
+    WmiActivityEvent, WmiBindingEvent,
 };
 
 use crate::normalize;
+
+mod mof;
 
 /// The named payload fields of one ETW record. A field that is absent, or does not have the
 /// asked type, reads as `None`.
@@ -181,7 +184,38 @@ pub(crate) fn script_block(
     })
 }
 
-/// The two WMI-Activity operations the sensor forwards.
+/// The WMI-Activity records the sensor forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WmiRecord {
+    /// A client's operation, EID 23 or 24.
+    Activity(WmiOperation),
+    /// EID 5861, a permanent consumer bound to a filter.
+    ConsumerBinding,
+}
+
+impl WmiRecord {
+    /// Every id [`Self::from_id`] reads: the provider's event-id filter.
+    pub(crate) const EVENT_IDS: [u16; 3] = [23, 24, WMI_CONSUMER_BINDING];
+
+    pub(crate) fn from_id(event_id: u16) -> Option<Self> {
+        if event_id == WMI_CONSUMER_BINDING {
+            return Some(Self::ConsumerBinding);
+        }
+        WmiOperation::from_id(event_id).map(Self::Activity)
+    }
+
+    /// The event the record's fields make, `None` when they carry nothing worth forwarding.
+    pub(crate) fn decode(self, fields: &impl PayloadFields, meta: EventMeta) -> Option<Event> {
+        match self {
+            Self::Activity(operation) => {
+                wmi_activity(operation, fields, meta).map(Event::WmiActivity)
+            }
+            Self::ConsumerBinding => wmi_binding(fields, meta).map(Event::WmiBinding),
+        }
+    }
+}
+
+/// The two WMI-Activity client operations the sensor forwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WmiOperation {
     /// EID 23: a WQL query.
@@ -191,9 +225,6 @@ pub(crate) enum WmiOperation {
 }
 
 impl WmiOperation {
-    /// Every id [`Self::from_id`] reads: the provider's event-id filter.
-    pub(crate) const EVENT_IDS: [u16; 2] = [23, 24];
-
     pub(crate) fn from_id(event_id: u16) -> Option<Self> {
         match event_id {
             23 => Some(Self::ExecQuery),
@@ -219,6 +250,38 @@ pub(crate) fn wmi_activity(
         namespace: fields.text_or_empty("NamespaceName"),
         query,
         method,
+    })
+}
+
+/// WMI-Activity EID 5861: a permanent event consumer bound to an event filter (T1546.003).
+pub(crate) const WMI_CONSUMER_BINDING: u16 = 5861;
+
+/// The consumer properties that say what a consumer runs, in the order they are read: a
+/// `CommandLineEventConsumer` runs its `CommandLineTemplate` (or, without one, its
+/// `ExecutablePath`); an `ActiveScriptEventConsumer` its `ScriptFileName` or `ScriptText`.
+const CONSUMER_ACTION_PROPERTIES: [&str; 4] = [
+    "CommandLineTemplate",
+    "ExecutablePath",
+    "ScriptFileName",
+    "ScriptText",
+];
+
+/// WMI-Activity EID 5861 (`Namespace`, `ESS` the filter's name, `CONSUMER` the consumer's
+/// object path, `PossibleCause` both instances as MOF text); `None` without a consumer path.
+pub(crate) fn wmi_binding(fields: &impl PayloadFields, meta: EventMeta) -> Option<WmiBindingEvent> {
+    let (consumer_class, consumer_name) = mof::object_path(&fields.text_or_empty("CONSUMER"))?;
+    let possible_cause = fields.text_or_empty("PossibleCause");
+    let instances = mof::BindingInstances::split(&possible_cause);
+    Some(WmiBindingEvent {
+        meta,
+        namespace: fields.text_or_empty("Namespace"),
+        filter_name: fields.text_or_empty("ESS"),
+        consumer_class,
+        consumer_name,
+        filter_query: mof::string_property(instances.filter, "Query"),
+        consumer_action: CONSUMER_ACTION_PROPERTIES
+            .iter()
+            .find_map(|name| mof::string_property(instances.consumer, name).and_then(non_empty)),
     })
 }
 

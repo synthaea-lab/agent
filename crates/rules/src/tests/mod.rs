@@ -444,3 +444,4 @@ mod tamper;
 mod timestomp;
 mod unitstop;
 mod windows;
+mod wmi_subscription;

@@ -233,7 +233,7 @@ pub(crate) const NTLM: ProviderConfig = ProviderConfig {
 pub(crate) const WMI_ACTIVITY: ProviderConfig = ProviderConfig {
     guid: WMI_ACTIVITY_GUID,
     keywords: None,
-    event_ids: &payload::WmiOperation::EVENT_IDS,
+    event_ids: &payload::WmiRecord::EVENT_IDS,
 };
 
 pub(crate) const DOTNET_RUNTIME: ProviderConfig = ProviderConfig {
@@ -1086,7 +1086,8 @@ pub(crate) fn ntlm_provider(sink: Arc<dyn EventSink>, state: Arc<SharedState>) -
     NTLM.builder().add_callback(callback).build()
 }
 
-/// WMI activity events (EID 23 — `ExecQuery`, EID 24 — `ExecMethod`).
+/// WMI activity events (EID 23 — `ExecQuery`, EID 24 — `ExecMethod`) and permanent consumer
+/// bindings (EID 5861, T1546.003).
 ///
 /// EID 23 captures WQL queries (reconnaissance, event subscriptions).
 /// EID 24 captures method invocations — `Win32_Process.Create` is the classic
@@ -1098,9 +1099,16 @@ pub(crate) fn ntlm_provider(sink: Arc<dyn EventSink>, state: Arc<SharedState>) -
 /// EID 23: `NamespaceName` (String), `Query` (WQL String), `ResultCode` (u32).
 /// EID 24: `NamespaceName` (String), `ObjectPath` (String, class name),
 /// `MethodName` (String). Both: PID from the record header.
+///
+/// # Field notes (Windows 11 build 26200, 2026-12-11)
+///
+/// EIDs 23 and 24 were never delivered in 384 lab runs. EID 5861: `Namespace`, `ESS` (the
+/// filter's name), `CONSUMER` (`Class="Name"`), `PossibleCause` (both instances as MOF text);
+/// logged when a binding is created and, for every existing binding, each time the WMI
+/// service starts. The header names the WMI service, not the client.
 pub(crate) fn wmi_provider(sink: Arc<dyn EventSink>, state: Arc<SharedState>) -> Provider {
     let callback = move |record: &EventRecord, locator: &SchemaLocator| {
-        let Some(operation) = payload::WmiOperation::from_id(record.event_id()) else {
+        let Some(kind) = payload::WmiRecord::from_id(record.event_id()) else {
             return;
         };
         state.events_seen.fetch_add(1, Ordering::Relaxed);
@@ -1108,9 +1116,8 @@ pub(crate) fn wmi_provider(sink: Arc<dyn EventSink>, state: Arc<SharedState>) ->
             return;
         };
         let parser = Parser::create(record, &schema_def);
-        if let Some(event) = payload::wmi_activity(operation, &parser, header_meta(record, &state))
-        {
-            sink.on_event(Event::WmiActivity(event));
+        if let Some(event) = kind.decode(&parser, header_meta(record, &state)) {
+            sink.on_event(event);
         }
     };
 
