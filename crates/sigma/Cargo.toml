@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 schema = { path = "../schema" }
 serde = { workspace = true }
-serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 thiserror = { workspace = true }
 # The `re` modifier. Already in the tree through other crates; linear-time matching, so a rule's
 # pattern cannot make one event cost more than a pass over its fields.
