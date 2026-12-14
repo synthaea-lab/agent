@@ -439,6 +439,7 @@ mod service_stop;
 mod session;
 mod ssh_fanout;
 mod staging;
+mod startup_folder;
 mod sudo;
 mod tamper;
 mod timestomp;
