@@ -46,7 +46,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1546.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1546.005 | 3 | `sigma:rules/sigma/linux/shell_trap_payload.yml` |
 | T1546.017 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
-| T1547.001 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1547.001 | 3 | `rules:crates/rules/src/registry_autostart.rs`, `rules:crates/rules/src/startup_folder.rs` |
 | T1547.013 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1547.015 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1554 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |

@@ -38,6 +38,7 @@ use crate::{
     signature_gate::SignatureGatedAlert,
     sliding::{SlidingCounter, SlidingDistinct},
     staging::StagingState,
+    startup_folder,
     task_registration::TaskRegistrations,
 };
 
@@ -198,9 +199,10 @@ pub struct RuleState {
     /// (creator pid, process generation, owner pid) → the last alert, for REMOTE-THREAD (T1055):
     /// one alert per creator and owner per window. LRU-bounded like every other counter.
     remote_threads: BoundedMap<(u32, Option<u64>, u32), SlidingCounter>,
-    /// (writer pid, process generation, key and value) → the last alert, for the registry
-    /// autostart rules (RUN-KEY, WINLOGON-HELPER, IFEO-DEBUGGER, COM-HIJACK): one alert per
-    /// value a writer sets per window. LRU-bounded like every other counter.
+    /// (writer pid, process generation, key and value or file) → the last alert, for the
+    /// registry autostart rules (RUN-KEY, WINLOGON-HELPER, IFEO-DEBUGGER, COM-HIJACK) and
+    /// STARTUP-FOLDER: one alert per value or file a writer sets per window. LRU-bounded like
+    /// every other counter.
     autostart_writes: BoundedMap<(u32, Option<u64>, String), SlidingCounter>,
     /// Distinct LDAP searches per process for the enumeration-sweep rule
     /// (T1087.002, #364).
@@ -1332,17 +1334,41 @@ impl RuleState {
         let Some(write) = registry_autostart::autostart_write(event) else {
             return Vec::new();
         };
-        let writer = (event.meta.pid, event.meta.process_generation);
-        let writer_image = PidFact::current(&self.pid_image_path, writer.0, writer.1)
-            .filter(|path| !path.is_empty());
-        let alert = write.alert(writer_image);
+        self.alert_autostart_once(&event.meta, write.deduplication_key(), |image| {
+            write.alert(image)
+        })
+    }
+
+    /// STARTUP-FOLDER (T1547.001), see [`crate::startup_folder`]: a file Explorer starts at
+    /// every logon, written by the same writer once per window, like a registry autostart value.
+    fn check_startup_folder_write(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
+        let Some(write) = startup_folder::startup_folder_write(event) else {
+            return Vec::new();
+        };
+        self.alert_autostart_once(&event.meta, write.deduplication_key(), |image| {
+            write.alert(image)
+        })
+    }
+
+    /// The autostart alert `alert_for` builds from the writer's image, unless the writer already
+    /// had one for `deduplication_key` within [`AUTOSTART_ALERT_WINDOW_NS`].
+    fn alert_autostart_once(
+        &mut self,
+        writer: &schema::EventMeta,
+        deduplication_key: String,
+        alert_for: impl FnOnce(Option<&str>) -> Alert,
+    ) -> Vec<Alert> {
+        let writer_image =
+            PidFact::current(&self.pid_image_path, writer.pid, writer.process_generation)
+                .filter(|path| !path.is_empty());
+        let alert = alert_for(writer_image);
         let counter = self.autostart_writes.get_or_insert_with(
-            (writer.0, writer.1, write.deduplication_key()),
+            (writer.pid, writer.process_generation, deduplication_key),
             SlidingCounter::default,
         );
         alert_once(
             counter,
-            event.meta.timestamp_ns,
+            writer.timestamp_ns,
             AUTOSTART_ALERT_WINDOW_NS,
             alert,
         )
@@ -1360,7 +1386,8 @@ impl RuleState {
     /// [`TaskRegistrations::check`]) and T1055.009 or T1003.007, a write or read open of
     /// another process's memory (see [`ProcMemState::on_file_open`]), T1564.004, a write to an NTFS alternate data
     /// stream (it needs the writer's image), a write to a persistence location outside
-    /// a package manager ([`Self::check_persistence_write`]), and updates the history of
+    /// a package manager ([`Self::check_persistence_write`]), a file written in a Windows Startup
+    /// folder ([`Self::check_startup_folder_write`]), and updates the history of
     /// downloader writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
         self.unit_stops.advance_clock(event.meta.timestamp_ns);
@@ -1395,6 +1422,7 @@ impl RuleState {
         alerts.extend(self.staging.check(event));
         alerts.extend(self.proc_mem.on_file_open(event));
         alerts.extend(self.check_persistence_write(event));
+        alerts.extend(self.check_startup_folder_write(event));
         alerts
     }
 

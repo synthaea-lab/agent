@@ -47,6 +47,7 @@ mod settime;
 mod signature_gate;
 mod sliding;
 mod staging;
+mod startup_folder;
 mod state;
 mod stateless;
 mod sudo;
