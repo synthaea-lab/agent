@@ -351,6 +351,47 @@ fn every_other_autostart_location_alerts_with_its_own_technique_and_severity() {
             "T1547.003",
             Severity::Medium,
         ),
+        (
+            r"HKU\S-1-5-21-1\Environment".to_string(),
+            "UserInitMprLogonScript",
+            "T1037.001",
+            Severity::Medium,
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Print\Environments\Windows x64\Print Processors\Synthaea"),
+            "Driver",
+            "T1547.012",
+            Severity::Medium,
+        ),
+        (
+            format!(
+                r"{MACHINE_SOFTWARE}\Windows NT\CurrentVersion\AppCompatFlags\InstalledSDB\{{00000000-0000-0000-0000-000000000001}}"
+            ),
+            "DatabasePath",
+            "T1546.011",
+            Severity::Medium,
+        ),
+        (
+            format!(
+                r"{MACHINE_SOFTWARE}\Windows NT\CurrentVersion\AppCompatFlags\Custom\notepad.exe"
+            ),
+            "{00000000-0000-0000-0000-000000000001}.sdb",
+            "T1546.011",
+            Severity::Medium,
+        ),
+        (
+            r"HKU\S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+                .to_string(),
+            "Startup",
+            "T1547.001",
+            Severity::Medium,
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\Windows\CurrentVersion\Explorer\User Shell Folders"),
+            "Common Startup",
+            "T1547.001",
+            Severity::Medium,
+        ),
     ] {
         let alert = single_alert(&key, value);
         assert_eq!(alert.technique, technique, r"{key}\{value}");
@@ -400,6 +441,30 @@ fn the_configuration_values_beside_the_other_autostart_locations_stay_quiet() {
             "Enabled",
         ),
         (format!(r"{MACHINE_SOFTWARE}\NetSh\Sub"), "helper"),
+        (r"HKU\S-1-5-21-1\Environment".to_string(), "Path"),
+        (
+            format!(r"{MACHINE_CONTROL}\Session Manager\Environment"),
+            "Path",
+        ),
+        (
+            format!(r"{MACHINE_CONTROL}\Print\Environments\Windows x64\Print Processors\winprint"),
+            "Datatypes",
+        ),
+        (
+            format!(
+                r"{MACHINE_SOFTWARE}\Windows NT\CurrentVersion\AppCompatFlags\InstalledSDB\{{1}}"
+            ),
+            "DatabaseDescription",
+        ),
+        (
+            format!(r"{MACHINE_SOFTWARE}\Windows NT\CurrentVersion\AppCompatFlags\Layers"),
+            r"C:\app.exe",
+        ),
+        (
+            r"HKU\S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+                .to_string(),
+            "Personal",
+        ),
     ] {
         assert!(
             state
