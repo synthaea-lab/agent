@@ -15,7 +15,10 @@
 //!   [`AUTOSTART_LOCATIONS`]): Session Manager `BootExecute`, `AppInit_DLLs`, `AppCertDlls`, the
 //!   LSA authentication, security and notification packages (DLLs LSASS loads: High), netsh
 //!   helpers, the user's screensaver, an Active Setup `StubPath`, a print port monitor's
-//!   `Driver` and a `W32Time` provider's `DllName`.
+//!   `Driver` and a `W32Time` provider's `DllName`, the user's logon script
+//!   (`UserInitMprLogonScript`, T1037.001), a print processor's `Driver` (T1547.012), an installed
+//!   or per-program shim database (T1546.011), and a Startup folder redirected under
+//!   `User Shell Folders` (T1547.001).
 //! - COM-HIJACK (T1546.015): a COM class's server (`InprocServer32`, `InprocHandler32`,
 //!   `LocalServer32`) or `TreatAs` redirection registered in a user's own classes. COM reads
 //!   the user's classes before the machine's, so a class registered there, with no elevation,
@@ -34,7 +37,9 @@
 //! No writer is left out, by image or by path. Measured on the Windows 11 lab (build 26200):
 //! 200 scenario runs, the benign corpus included, held 25 089 registry writes and not one under
 //! a `Run` or `RunOnce` key but those of `registry-run-key` (2026-12-07); 297 runs (33 881
-//! writes, 2026-12-09) held none at any other location. The measurements are in
+//! writes, 2026-12-09) held none at any other location, and 464 runs (44 762 writes,
+//! 2026-12-14) none at the logon script, print processor, shim or Startup folder locations
+//! (`winget` sets the user's `Environment\Path`, a value that starts nothing). The measurements are in
 //! `docs/detection/registry-autostart.md` (umbrella). Installers and updaters
 //! that register themselves (`OneDrive`, Teams) do write here on real hosts; their writes are
 //! the same act as an attacker's, so they are reported and left to the analyst, not hidden
@@ -60,6 +65,9 @@ const ACTIVE_SETUP_TECHNIQUE: &str = "T1547.014";
 const PORT_MONITOR_TECHNIQUE: &str = "T1547.010";
 const TIME_PROVIDER_TECHNIQUE: &str = "T1547.003";
 const COM_HIJACKING_TECHNIQUE: &str = "T1546.015";
+const LOGON_SCRIPT_TECHNIQUE: &str = "T1037.001";
+const PRINT_PROCESSOR_TECHNIQUE: &str = "T1547.012";
+const APPLICATION_SHIMMING_TECHNIQUE: &str = "T1546.011";
 
 /// One alert per (writer pid, process generation, key and value) per window: a writer that
 /// sets the same value again and again (an updater's loop) is one finding.
@@ -306,6 +314,52 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
         technique: TIME_PROVIDER_TECHNIQUE,
         severity: Severity::Medium,
         kind: "time provider",
+    },
+    // The script Winlogon's userinit.exe runs at the user's logon, before the desktop.
+    AutostartLocation {
+        key_ending: &["environment"],
+        value_names: &["userinitmprlogonscript"],
+        hive: Hive::Any,
+        technique: LOGON_SCRIPT_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "logon script",
+    },
+    // A print processor's DLL is loaded by the spooler, as SYSTEM, at its start.
+    AutostartLocation {
+        key_ending: &["print processors", ANY],
+        value_names: &["driver"],
+        hive: Hive::Any,
+        technique: PRINT_PROCESSOR_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "print processor",
+    },
+    // An installed shim database (`sdbinst`), and the database a program is shimmed with: the
+    // loader applies its fixes, an injected DLL among them, every time that program starts.
+    AutostartLocation {
+        key_ending: &["appcompatflags", "installedsdb", ANY],
+        value_names: &["databasepath"],
+        hive: Hive::Any,
+        technique: APPLICATION_SHIMMING_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "shim database",
+    },
+    AutostartLocation {
+        key_ending: &["appcompatflags", "custom", ANY],
+        value_names: &[],
+        hive: Hive::Any,
+        technique: APPLICATION_SHIMMING_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "program shim",
+    },
+    // Where Explorer looks for the Startup folders: redirected, a folder of the writer's
+    // choosing is started at every logon, out of STARTUP-FOLDER's sight.
+    AutostartLocation {
+        key_ending: &["currentversion", "explorer", "user shell folders"],
+        value_names: &["startup", "common startup"],
+        hive: Hive::Any,
+        technique: RUN_KEY_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "Startup folder location",
     },
     // A Wow6432Node class (`...\Wow6432Node\CLSID\{...}`) ends the same way.
     AutostartLocation {
