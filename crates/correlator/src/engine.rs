@@ -846,6 +846,43 @@ impl CorrelationEngine {
         Ok(state.terms())
     }
 
+    /// Like [`Self::update_belief_with_ml`], but also evaluates the Bayesian alert threshold
+    /// immediately so a short-lived process pushed past `BAYES_THRESHOLD` on its final event
+    /// still emits a `BAYES` alert in the same cycle (respecting ignored/excluded comms and
+    /// masquerading checks).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::update_belief_with_ml`].
+    pub fn update_belief_with_ml_and_alert(
+        &mut self,
+        pid: u32,
+        generation: Option<u64>,
+        ml_llr: f32,
+    ) -> Result<(BeliefTerms, Option<CorrelationAlert>), MlUpdateError> {
+        let entity_key = self
+            .entity_of_pid(pid, generation)
+            .ok_or(MlUpdateError::UnknownPid { pid })?;
+
+        let terms = {
+            let state = self
+                .belief_mut(&entity_key)
+                .ok_or(MlUpdateError::NoBelief { pid })?;
+            apply_ml_llr(state, ml_llr);
+            state.terms()
+        };
+
+        let alert = if (is_ignored(&entity_key.comm) || is_bayes_excluded(&entity_key.comm))
+            && !self.is_masquerading(pid, generation)
+        {
+            None
+        } else {
+            self.bayes_alert(pid, &entity_key.comm, &entity_key)
+        };
+
+        Ok((terms, alert))
+    }
+
     /// Adds the "this process's image is not in the fleet's common set" evidence to its
     /// entity's belief (issue #76). Weak and capped: it adds
     /// [`crate::bayes::RARITY_LLR`] within an allowance of

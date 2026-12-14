@@ -3,6 +3,8 @@
 //! model. Consumed only by [`super::Forest::from_onnx_bytes`]; the walk and the
 //! attribution semantics live in the parent module.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::{NodeKind, ParseError, Tree, TreeNode, average_path_length};
 use crate::proto::{Reader, Wire, read_f32s, read_i64s};
 
@@ -14,6 +16,13 @@ pub(super) struct GraphNode<'a> {
     attributes: Vec<&'a [u8]>,
 }
 
+/// A graph input: its name and its declared dimensions (`None` where a dimension is unset or
+/// symbolic).
+pub(super) struct ValueInfo<'a> {
+    name: &'a [u8],
+    dims: Vec<Option<i64>>,
+}
+
 pub(super) struct ParsedGraph<'a> {
     pub(super) tree_nodes: Vec<GraphNode<'a>>,
     other_nodes: Vec<GraphNode<'a>>,
@@ -21,7 +30,7 @@ pub(super) struct ParsedGraph<'a> {
     int_initializers: Vec<(&'a [u8], Vec<i64>)>,
     /// FLOAT initializers by name (the constants of the score head).
     float_initializers: Vec<(&'a [u8], Vec<f32>)>,
-    input_names: Vec<&'a [u8]>,
+    inputs: Vec<ValueInfo<'a>>,
     output_names: Vec<&'a [u8]>,
 }
 
@@ -61,7 +70,7 @@ pub(super) fn parse_graph(graph: &[u8]) -> Result<ParsedGraph<'_>, ParseError> {
         other_nodes: Vec::new(),
         int_initializers: Vec::new(),
         float_initializers: Vec::new(),
-        input_names: Vec::new(),
+        inputs: Vec::new(),
         output_names: Vec::new(),
     };
     let mut reader = Reader::new(graph);
@@ -84,27 +93,79 @@ pub(super) fn parse_graph(graph: &[u8]) -> Result<ParsedGraph<'_>, ParseError> {
                     parsed.float_initializers.push(entry);
                 }
             }
-            (11, Wire::Len) => parsed.input_names.push(value_info_name(reader.bytes()?)?),
-            (12, Wire::Len) => parsed.output_names.push(value_info_name(reader.bytes()?)?),
+            (11, Wire::Len) => parsed.inputs.push(value_info(reader.bytes()?)?),
+            (12, Wire::Len) => parsed.output_names.push(value_info(reader.bytes()?)?.name),
             _ => reader.skip(wire)?,
         }
     }
     Ok(parsed)
 }
 
-/// `ValueInfoProto.name` is field 1.
-fn value_info_name(info: &[u8]) -> Result<&[u8], ParseError> {
+/// `ValueInfoProto`: name = 1, type = 2. Only the tensor shape of the type is read.
+fn value_info(info: &[u8]) -> Result<ValueInfo<'_>, ParseError> {
     let mut name: &[u8] = b"";
+    let mut dims = Vec::new();
     let mut reader = Reader::new(info);
     while !reader.done() {
         let (field, wire) = reader.tag()?;
-        if field == 1 && wire == Wire::Len {
-            name = reader.bytes()?;
-        } else {
-            reader.skip(wire)?;
+        match (field, wire) {
+            (1, Wire::Len) => name = reader.bytes()?,
+            (2, Wire::Len) => dims = type_dims(reader.bytes()?)?,
+            _ => reader.skip(wire)?,
         }
     }
-    Ok(name)
+    Ok(ValueInfo { name, dims })
+}
+
+/// `TypeProto.tensor_type` = 1; `Tensor.shape` = 2 (`elem_type` = 1 is not read).
+fn type_dims(ty: &[u8]) -> Result<Vec<Option<i64>>, ParseError> {
+    let mut dims = Vec::new();
+    let mut reader = Reader::new(ty);
+    while !reader.done() {
+        let (field, wire) = reader.tag()?;
+        match (field, wire) {
+            (1, Wire::Len) => {
+                let mut tensor = Reader::new(reader.bytes()?);
+                while !tensor.done() {
+                    let (field, wire) = tensor.tag()?;
+                    match (field, wire) {
+                        (2, Wire::Len) => dims = shape_dims(tensor.bytes()?)?,
+                        _ => tensor.skip(wire)?,
+                    }
+                }
+            }
+            _ => reader.skip(wire)?,
+        }
+    }
+    Ok(dims)
+}
+
+/// `TensorShapeProto.dim` = 1, one `Dimension` per axis.
+fn shape_dims(shape: &[u8]) -> Result<Vec<Option<i64>>, ParseError> {
+    let mut dims = Vec::new();
+    let mut reader = Reader::new(shape);
+    while !reader.done() {
+        let (field, wire) = reader.tag()?;
+        match (field, wire) {
+            (1, Wire::Len) => dims.push(dimension_value(reader.bytes()?)?),
+            _ => reader.skip(wire)?,
+        }
+    }
+    Ok(dims)
+}
+
+/// `Dimension.dim_value` = 1 (`dim_param` = 2 is symbolic, so `None`).
+fn dimension_value(dim: &[u8]) -> Result<Option<i64>, ParseError> {
+    let mut value = None;
+    let mut reader = Reader::new(dim);
+    while !reader.done() {
+        let (field, wire) = reader.tag()?;
+        match (field, wire) {
+            (1, Wire::Varint) => value = Some(reader.varint()? as i64),
+            _ => reader.skip(wire)?,
+        }
+    }
+    Ok(value)
 }
 
 /// `NodeProto`: input = 1, output = 2, `op_type` = 4, attribute = 5.
@@ -224,7 +285,7 @@ pub(super) fn resolve_column_mapping<'a>(
         .inputs
         .first()
         .ok_or(ParseError::Malformed("tree node with no input"))?;
-    if graph.input_names.contains(&source) {
+    if graph.inputs.iter().any(|v| v.name == source) {
         return Ok(None);
     }
     let producer = graph.producer_of(source).ok_or(ParseError::Unsupported(
@@ -302,22 +363,39 @@ pub(super) fn leaf_encoders(
 
 // ── Score head ────────────────────────────────────────────────────────────────
 
-/// The arithmetic skl2onnx wraps around the trees of an `IsolationForest`:
-/// `scores = offset - base^(-(sum of leaf values) / divisor)`, with `base` 2, `offset`
-/// 0.5 (sklearn's `decision_function`) and `divisor` the number of trees times the
-/// average path length of an unbuilt tree of `max_samples` samples.
+/// The arithmetic that turns the sum of the leaf values of a tree ensemble into the `scores`
+/// output. Two shapes are read.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ScoreHead {
-    pub(crate) offset: f32,
-    pub(crate) base: f32,
-    pub(crate) divisor: f32,
+pub(crate) enum ScoreHead {
+    /// skl2onnx's `IsolationForest`: `scores = offset - base^(-(sum of leaf values) / divisor)`,
+    /// with `base` 2, `offset` 0.5 (sklearn's `decision_function`) and `divisor` the number of
+    /// trees times the average path length of an unbuilt tree of `max_samples` samples.
+    IsolationForest {
+        offset: f32,
+        base: f32,
+        divisor: f32,
+    },
+    /// An additive ensemble written as one `TreeEnsembleRegressor` with a `SUM` aggregate:
+    /// `scores = offset + sum of leaf weights`. Decision-style like the isolation forest:
+    /// negative is anomalous. `width` is the declared width of the input `X`, which is the
+    /// feature space (a model may have no split on its last columns).
+    Additive { offset: f32, width: usize },
 }
 
 impl ScoreHead {
     /// The score of an ensemble whose leaf values add up to `leaf_sum`.
     pub(crate) fn apply(&self, leaf_sum: f64) -> f32 {
-        let exponent = -(leaf_sum / f64::from(self.divisor));
-        (f64::from(self.offset) - f64::from(self.base).powf(exponent)) as f32
+        match *self {
+            ScoreHead::IsolationForest {
+                offset,
+                base,
+                divisor,
+            } => {
+                let exponent = -(leaf_sum / f64::from(divisor));
+                (f64::from(offset) - f64::from(base).powf(exponent)) as f32
+            }
+            ScoreHead::Additive { offset, .. } => (f64::from(offset) + leaf_sum) as f32,
+        }
     }
 }
 
@@ -370,13 +448,17 @@ fn constant_and_other<'a>(
     }
 }
 
-/// Reads the score head back from the graph, walking from the `scores` output:
-/// `Add(Neg(Pow(base, Neg(Div(Sum(per-tree values), divisor)))), offset)`. Anything
-/// else is refused rather than guessed: a model this walk cannot reproduce must not
-/// silently score differently from the graph it came from.
+/// Reads the score head back from the graph. When `scores` is written by a tree ensemble
+/// it is the additive shape ([`additive_head`]); otherwise the isolation-forest tail is
+/// walked from the `scores` output: `Add(Neg(Pow(base, Neg(Div(Sum(per-tree values),
+/// divisor)))), offset)`. Anything else is refused rather than guessed: a model this walk
+/// cannot reproduce must not silently score differently from the graph it came from.
 pub(super) fn score_head(graph: &ParsedGraph<'_>, n_trees: usize) -> Result<ScoreHead, ParseError> {
     if !graph.output_names.contains(&b"scores".as_slice()) {
         return Err(ParseError::Unsupported("model has no `scores` output"));
+    }
+    if is_additive(graph)? {
+        return additive_head(graph);
     }
     let add = producer_op(graph, b"scores", b"Add")?;
     let (offset, negated_pow) = constant_and_other(graph, add)?;
@@ -406,10 +488,93 @@ pub(super) fn score_head(graph: &ParsedGraph<'_>, n_trees: usize) -> Result<Scor
             "score head disagrees with the number of trees",
         ));
     }
-    Ok(ScoreHead {
+    Ok(ScoreHead::IsolationForest {
         offset,
         base,
         divisor,
+    })
+}
+
+/// The tree ensemble node that writes `scores` directly, if any.
+fn scores_ensemble<'g, 'a>(graph: &'g ParsedGraph<'a>) -> Option<&'g GraphNode<'a>> {
+    graph
+        .tree_nodes
+        .iter()
+        .find(|n| n.outputs.first() == Some(&b"scores".as_slice()))
+}
+
+/// `true` when `scores` is one tree ensemble's output with a `SUM` aggregate and one base
+/// value: the additive shape. Its leaves are the ensemble's `target_weights`, not the
+/// isolation-forest depths and sample counts. The rest of the shape is checked by
+/// [`additive_head`], and a graph failing that check is refused as unscoreable.
+pub(super) fn is_additive(graph: &ParsedGraph<'_>) -> Result<bool, ParseError> {
+    let Some(ensemble) = scores_ensemble(graph) else {
+        return Ok(false);
+    };
+    let attrs = parse_tree_attrs(ensemble)?;
+    Ok(attrs.aggregate == b"SUM" && attrs.base_values.len() == 1)
+}
+
+/// The additive head: the graph is exactly one `TreeEnsembleRegressor` (no `Gather`, no
+/// `LabelEncoder`, no arithmetic tail) that reads the graph input `X` directly, with one
+/// target, no post-transform, a finite base value, and a fixed width for `X` (the feature
+/// space, which a model may not fully split on).
+fn additive_head(graph: &ParsedGraph<'_>) -> Result<ScoreHead, ParseError> {
+    let ensemble = scores_ensemble(graph).ok_or(NOT_THE_HEAD)?;
+    if graph.tree_nodes.len() != 1 || !graph.other_nodes.is_empty() {
+        return Err(ParseError::Unsupported(
+            "additive head: the graph has nodes besides its tree ensemble",
+        ));
+    }
+    let attrs = parse_tree_attrs(ensemble)?;
+    if attrs.n_targets.is_some_and(|n| n != 1) {
+        return Err(ParseError::Unsupported(
+            "additive head: more than one target",
+        ));
+    }
+    if attrs
+        .post_transform
+        .as_deref()
+        .is_some_and(|p| p != b"NONE")
+    {
+        return Err(ParseError::Unsupported(
+            "additive head: post_transform is not NONE",
+        ));
+    }
+    let [offset] = attrs.base_values.as_slice() else {
+        return Err(ParseError::Unsupported(
+            "additive head: base_values is not one value",
+        ));
+    };
+    if !offset.is_finite() {
+        return Err(ParseError::Inconsistent(
+            "additive base value is not finite",
+        ));
+    }
+    let [input] = ensemble.inputs.as_slice() else {
+        return Err(ParseError::Unsupported(
+            "additive head: tree node input count",
+        ));
+    };
+    let x = graph
+        .inputs
+        .iter()
+        .find(|v| v.name == *input)
+        .ok_or(ParseError::Unsupported(
+            "additive head: the tree does not read the graph input",
+        ))?;
+    let [_, Some(width)] = x.dims.as_slice() else {
+        return Err(ParseError::Unsupported(
+            "additive head: the input X has no fixed width",
+        ));
+    };
+    let width = usize::try_from(*width)
+        .ok()
+        .filter(|&w| w >= 1)
+        .ok_or(ParseError::Unsupported("additive head: input X width"))?;
+    Ok(ScoreHead::Additive {
+        offset: *offset,
+        width,
     })
 }
 
@@ -425,9 +590,21 @@ struct TreeAttrs {
     true_ids: Vec<i64>,
     false_ids: Vec<i64>,
     missing_tracks_true: Vec<i64>,
+    /// The ensemble-level attributes the additive head reads (empty or `None` when absent).
+    aggregate: Vec<u8>,
+    base_values: Vec<f32>,
+    n_targets: Option<i64>,
+    post_transform: Option<Vec<u8>>,
+    /// The leaf weights: one entry per leaf, naming the tree and node it belongs to.
+    target_tree_ids: Vec<i64>,
+    target_node_ids: Vec<i64>,
+    target_ids: Vec<i64>,
+    target_weights: Vec<f32>,
 }
 
-/// `AttributeProto`: name = 1, floats = 7, ints = 8, strings = 9.
+/// `AttributeProto`: name = 1; the single values `f` = 2, `i` = 3, `s` = 4 and the lists
+/// `floats` = 7, `ints` = 8, `strings` = 9. A single value lands in the matching list as
+/// one element, so a scalar attribute reads like a one-element list.
 type Attribute<'a> = (&'a [u8], Vec<i64>, Vec<f32>, Vec<Vec<u8>>);
 
 fn parse_attribute(raw: &[u8]) -> Result<Attribute<'_>, ParseError> {
@@ -440,9 +617,9 @@ fn parse_attribute(raw: &[u8]) -> Result<Attribute<'_>, ParseError> {
         let (field, wire) = reader.tag()?;
         match (field, wire) {
             (1, Wire::Len) => name = reader.bytes()?,
-            (7, _) => read_f32s(&mut floats, &mut reader, wire)?,
-            (8, _) => read_i64s(&mut ints, &mut reader, wire)?,
-            (9, Wire::Len) => strings.push(reader.bytes()?.to_vec()),
+            (2, Wire::Fixed32) | (7, _) => read_f32s(&mut floats, &mut reader, wire)?,
+            (3, Wire::Varint) | (8, _) => read_i64s(&mut ints, &mut reader, wire)?,
+            (4, Wire::Len) | (9, Wire::Len) => strings.push(reader.bytes()?.to_vec()),
             _ => reader.skip(wire)?,
         }
     }
@@ -462,6 +639,16 @@ fn parse_tree_attrs(ensemble: &GraphNode<'_>) -> Result<TreeAttrs, ParseError> {
             b"nodes_truenodeids" => attrs.true_ids = ints,
             b"nodes_falsenodeids" => attrs.false_ids = ints,
             b"nodes_missing_value_tracks_true" => attrs.missing_tracks_true = ints,
+            b"aggregate_function" => {
+                attrs.aggregate = strings.into_iter().next().unwrap_or_default();
+            }
+            b"base_values" => attrs.base_values = floats,
+            b"n_targets" => attrs.n_targets = ints.first().copied(),
+            b"post_transform" => attrs.post_transform = strings.into_iter().next(),
+            b"target_treeids" => attrs.target_tree_ids = ints,
+            b"target_nodeids" => attrs.target_node_ids = ints,
+            b"target_ids" => attrs.target_ids = ints,
+            b"target_weights" => attrs.target_weights = floats,
             _ => {}
         }
     }
@@ -503,6 +690,7 @@ pub(super) fn build_trees(
     encoders: &[LeafEncoder],
     trees: &mut Vec<Tree>,
     n_features: &mut usize,
+    additive: bool,
 ) -> Result<(), ParseError> {
     let attrs = parse_tree_attrs(ensemble)?;
     let n = validate_tree_attrs(&attrs)?;
@@ -517,6 +705,11 @@ pub(super) fn build_trees(
         *n_features = (*n_features).max(map.len());
     }
 
+    let leaves = if additive {
+        Some(additive_leaves(&attrs)?)
+    } else {
+        None
+    };
     let multi_tree = attrs.tree_ids.iter().any(|&t| t != attrs.tree_ids[0]);
     let encoders: &[LeafEncoder] = if multi_tree { &[] } else { encoders };
 
@@ -533,10 +726,61 @@ pub(super) fn build_trees(
             mapping,
             encoders,
             n_features,
+            leaves.as_ref(),
         )?);
         start = end;
     }
     Ok(())
+}
+
+/// The additive shape's leaf weights, keyed by (tree id, node id) as the `target_*` arrays
+/// name them. Validated here: one target, unique (tree, node) pairs across the whole node
+/// table (so the keys name one node each), and exactly one weight per leaf and none on a
+/// branch.
+fn additive_leaves(attrs: &TreeAttrs) -> Result<BTreeMap<(i64, i64), f32>, ParseError> {
+    let entries = attrs.target_tree_ids.len();
+    if attrs.target_node_ids.len() != entries
+        || attrs.target_ids.len() != entries
+        || attrs.target_weights.len() != entries
+    {
+        return Err(ParseError::Inconsistent("target arrays disagree in length"));
+    }
+    if attrs.target_ids.iter().any(|&t| t != 0) {
+        return Err(ParseError::Unsupported(
+            "additive head: more than one target",
+        ));
+    }
+    let nodes: BTreeSet<(i64, i64)> = attrs
+        .tree_ids
+        .iter()
+        .copied()
+        .zip(attrs.node_ids.iter().copied())
+        .collect();
+    if nodes.len() != attrs.node_ids.len() {
+        return Err(ParseError::Inconsistent("duplicate tree node id"));
+    }
+    let mut weights = BTreeMap::new();
+    for ((&tree, &node), &weight) in attrs
+        .target_tree_ids
+        .iter()
+        .zip(&attrs.target_node_ids)
+        .zip(&attrs.target_weights)
+    {
+        if weights.insert((tree, node), weight).is_some() {
+            return Err(ParseError::Inconsistent("duplicate leaf weight"));
+        }
+    }
+    let leaf_rows = attrs
+        .modes
+        .iter()
+        .filter(|m| m.as_slice() == b"LEAF")
+        .count();
+    if leaf_rows != weights.len() {
+        return Err(ParseError::Inconsistent(
+            "target weights do not match the leaves",
+        ));
+    }
+    Ok(weights)
 }
 
 fn build_one_tree(
@@ -545,9 +789,12 @@ fn build_one_tree(
     mapping: Option<&[i64]>,
     encoders: &[LeafEncoder],
     n_features: &mut usize,
+    leaves: Option<&BTreeMap<(i64, i64), f32>>,
 ) -> Result<Tree, ParseError> {
     let count = range.len();
     let mut nodes = vec![None; count];
+    // Additive leaf weights, by node id (unused for the isolation-forest layout).
+    let mut weight_of = vec![0.0f64; count];
     for i in range.clone() {
         let node_id = usize::try_from(attrs.node_ids[i])
             .map_err(|_| ParseError::Inconsistent("negative node id"))?;
@@ -555,6 +802,14 @@ fn build_one_tree(
             return Err(ParseError::Inconsistent("node id outside the tree"));
         }
         let kind = node_kind(attrs, i, mapping, count, n_features)?;
+        if let Some(leaves) = leaves
+            && matches!(kind, NodeKind::Leaf)
+        {
+            let weight = leaves
+                .get(&(attrs.tree_ids[i], attrs.node_ids[i]))
+                .ok_or(ParseError::Inconsistent("leaf without a target weight"))?;
+            weight_of[node_id] = f64::from(*weight);
+        }
         if nodes[node_id].is_some() {
             return Err(ParseError::Inconsistent("duplicate node id"));
         }
@@ -569,9 +824,32 @@ fn build_one_tree(
         .ok_or(ParseError::Inconsistent("node ids are not dense"))?;
 
     let (depth, post_order) = walk_structure(&nodes)?;
-    let counts = pick_sample_counts(&nodes, &depth, encoders)?;
-    compute_expectations(&mut nodes, &depth, &post_order, counts.as_deref());
+    let (leaf_value, leaf_weight) = if leaves.is_some() {
+        // Additive: a leaf is worth its weight; the expectation is the uniform mean.
+        (weight_of, vec![1.0; count])
+    } else {
+        let counts = pick_sample_counts(&nodes, &depth, encoders)?;
+        isolation_leaves(&nodes, &depth, counts.as_deref())
+    };
+    compute_expectations(&mut nodes, &post_order, &leaf_value, &leaf_weight);
     Ok(Tree { nodes })
+}
+
+/// The isolation-forest leaf value and weight per node id (module docs): with sample counts,
+/// value `depth + c(n)` and weight `n`; without, value `depth` and weight 1. Entries for
+/// branches are never read.
+fn isolation_leaves(
+    nodes: &[TreeNode],
+    depth: &[u32],
+    counts: Option<&[f64]>,
+) -> (Vec<f64>, Vec<f64>) {
+    (0..nodes.len())
+        .map(|i| match (counts, &nodes[i].kind) {
+            (Some(c), NodeKind::Leaf) => (f64::from(depth[i]) + average_path_length(c[i]), c[i]),
+            (None, NodeKind::Leaf) => (f64::from(depth[i]), 1.0),
+            (_, NodeKind::Branch { .. }) => (0.0, 0.0),
+        })
+        .unzip()
 }
 
 /// Builds one node's [`NodeKind`] from the flat attribute row `i`: leaves as-is,
@@ -702,13 +980,13 @@ fn pick_sample_counts(
     Ok(Some(counts))
 }
 
-/// Fills every node's expectation (module docs). With sample counts: leaf value is
-/// `depth + c(n)`, weights are counts. Without: leaf value is `depth`, weights 1.
+/// Fills every node's expectation (module docs): a leaf is worth `leaf_value[i]` and weighs
+/// `leaf_weight[i]`; an internal node is the weight-averaged expectation of its children.
 fn compute_expectations(
     nodes: &mut [TreeNode],
-    depth: &[u32],
     parent_first: &[usize],
-    counts: Option<&[f64]>,
+    leaf_value: &[f64],
+    leaf_weight: &[f64],
 ) {
     let mut weight = vec![0.0f64; nodes.len()];
     for &i in parent_first.iter().rev() {
@@ -716,14 +994,8 @@ fn compute_expectations(
         // children before parents.
         match nodes[i].kind {
             NodeKind::Leaf => {
-                let n = counts.map_or(1.0, |c| c[i]);
-                weight[i] = n;
-                nodes[i].expected = f64::from(depth[i])
-                    + if counts.is_some() {
-                        average_path_length(n)
-                    } else {
-                        0.0
-                    };
+                weight[i] = leaf_weight[i];
+                nodes[i].expected = leaf_value[i];
             }
             NodeKind::Branch {
                 true_child,

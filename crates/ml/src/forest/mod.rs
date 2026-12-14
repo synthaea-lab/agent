@@ -14,6 +14,17 @@
 //! leaf id → training-sample count; both that layout and a bare tree node are
 //! supported.
 //!
+//! ## The two score heads
+//!
+//! The `scores` output is read in one of two shapes. The first is the isolation forest
+//! above: `scores` is the tail of an arithmetic chain over the tree sums, and the forest
+//! reproduces `IsolationForest.decision_function`. The second is the additive shape, which
+//! a gradient-boosted model exports as one `TreeEnsembleRegressor` with a `SUM` aggregate,
+//! one base value, no other node, and `scores` as its direct output: `scores = base value +
+//! sum of the leaf weights` (`target_weights`). It reads the input `X` directly, and the
+//! declared width of `X` is the feature space, since the model need not split on its last
+//! columns. Both are decision-style: negative is anomalous.
+//!
 //! ## Attribution semantics
 //!
 //! Saabas-style path attribution over **effective depth**, the quantity the isolation
@@ -33,6 +44,15 @@
 //! Models without the sample-count `LabelEncoder` fall back to uniform leaf weights
 //! and no `c(n)` term (pure structural depth).
 //!
+//! The additive shape has no sample counts, so the same walk runs on its leaf weights with
+//! the score itself as the depth: `depth` is `base + Σ leaf weights` (the score before its
+//! `f32` rounding), `expected_depth` is `base` plus the per-tree expectations, no averaging
+//! over trees, and each contribution is the negated sum of the moves its feature caused. The
+//! sum of the contributions is `expected_depth - depth`. Caveat: without counts, a node's
+//! expectation is the uniform mean of the leaf weights below it, not a mean over training
+//! points, so `expected_depth` is a baseline of the model's own leaves rather than the
+//! training mean of the scores.
+//!
 //! The Python reference (`ml/tests/attribution_reference.py`) implements the same
 //! definition; the two are pinned against each other by
 //! `tests/fixtures/attribution_golden.json`.
@@ -40,8 +60,8 @@
 mod onnx;
 
 use onnx::{
-    ScoreHead, build_trees, find_graph, leaf_encoders, parse_graph, resolve_column_mapping,
-    score_head,
+    ScoreHead, build_trees, find_graph, is_additive, leaf_encoders, parse_graph,
+    resolve_column_mapping, score_head,
 };
 
 /// Model files come from the update channel; parsing must fail closed and loudly.
@@ -107,9 +127,11 @@ pub struct Attribution {
     /// Indexed by original input feature. Positive pushes toward anomalous.
     /// `expected_depth - depth == contributions.iter().sum()` up to float error.
     pub contributions: Vec<f64>,
-    /// Effective depth of this input, averaged over trees.
+    /// Effective depth of this input, averaged over trees. For the additive shape, the score
+    /// itself (base value plus the sum of the leaf weights, before its `f32` rounding).
     pub depth: f64,
-    /// Ensemble baseline: expected effective depth of a training point.
+    /// Ensemble baseline: expected effective depth of a training point. For the additive
+    /// shape, the base value plus the per-tree uniform means of the leaf weights (module docs).
     pub expected_depth: f64,
 }
 
@@ -136,6 +158,7 @@ impl Forest {
     pub fn from_onnx_bytes(model: &[u8]) -> Result<Self, ParseError> {
         let graph = find_graph(model)?;
         let parsed = parse_graph(graph)?;
+        let additive = is_additive(&parsed)?;
 
         let mut trees = Vec::new();
         let mut n_features = 0usize;
@@ -148,6 +171,7 @@ impl Forest {
                 &encoders,
                 &mut trees,
                 &mut n_features,
+                additive,
             )?;
         }
         if trees.is_empty() {
@@ -156,6 +180,16 @@ impl Forest {
             ));
         }
         let head = score_head(&parsed, trees.len()).ok();
+        if let Some(ScoreHead::Additive { width, .. }) = head {
+            // The declared width of `X` is the feature space. A split on a column past it
+            // reads a column the model does not have.
+            if n_features > width {
+                return Err(ParseError::Inconsistent(
+                    "tree splits on a feature beyond the input width",
+                ));
+            }
+            n_features = width;
+        }
         Ok(Forest {
             trees,
             n_features,
@@ -163,7 +197,9 @@ impl Forest {
         })
     }
 
-    /// Number of input features the ensemble reads (highest referenced index + 1).
+    /// Size of the feature space the model reads. For the additive shape, the declared width of
+    /// its input `X`; for the isolation-forest shape, the highest referenced index + 1 (or the
+    /// `Gather` width, when the graph has one).
     #[must_use]
     pub fn n_features(&self) -> usize {
         self.n_features
@@ -182,9 +218,17 @@ impl Forest {
         self.head.is_some()
     }
 
-    /// The model's `scores` output for `x`: sklearn's `IsolationForest.decision_function`
-    /// (negative is anomalous, positive is normal), computed from the tree walk and the
-    /// constants read back out of the graph, so no ONNX runtime is needed.
+    /// `true` when the model uses the additive tree-ensemble score head (gradient boosting)
+    /// rather than an Isolation Forest.
+    #[must_use]
+    pub fn is_additive(&self) -> bool {
+        matches!(self.head, Some(ScoreHead::Additive { .. }))
+    }
+
+    /// The model's `scores` output for `x`, computed from the tree walk and the constants read
+    /// back out of the graph, so no ONNX runtime is needed. For the isolation-forest shape this
+    /// is sklearn's `IsolationForest.decision_function`; for the additive shape it is the base
+    /// value plus the sum of the leaf weights. Negative is anomalous in both.
     ///
     /// The graph computes in `f32`; this sums the leaf values in `f64` and rounds once,
     /// so the two agree to a few units of the last `f32` digit, not bit for bit.
@@ -280,16 +324,28 @@ impl Forest {
             }
         }
 
-        let n = self.trees.len() as f64;
+        // Isolation forest: the mean effective depth over trees. Additive: the score itself,
+        // so the walk is not averaged and the base value is carried into both ends.
+        let (scale, depth, expected_depth) = match self.head {
+            Some(ScoreHead::Additive { offset, .. }) => {
+                let offset = f64::from(offset);
+                (1.0, offset + depth_sum, offset + expected_sum)
+            }
+            _ => {
+                let n = self.trees.len() as f64;
+                (n, depth_sum / n, expected_sum / n)
+            }
+        };
         for c in &mut contributions {
-            // Negate: moving *shallower* than expected is what makes an input
+            // Negate: a split toward a lower expectation (shallower, for the isolation
+            // forest; lower score, for the additive shape) is what makes an input
             // anomalous, and positive must mean "pushes toward anomalous".
-            *c = -*c / n;
+            *c = -*c / scale;
         }
         Ok(Attribution {
             contributions,
-            depth: depth_sum / n,
-            expected_depth: expected_sum / n,
+            depth,
+            expected_depth,
         })
     }
 }

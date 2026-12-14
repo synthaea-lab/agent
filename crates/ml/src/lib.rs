@@ -24,10 +24,10 @@ pub mod features;
 pub mod forest;
 pub mod scorer;
 
-pub use bounds::FeatureBounds;
+pub use bounds::{BoundsPolicy, FeatureBounds};
 pub use forest::{Attribution, Forest, ParseError, top_attributions};
 pub use scorer::{
-    CmdlineScorer, Score, ScorerError,
+    CmdlineScorer, LlrConfig, Score, ScorerError,
     behavior::BehaviorScorer,
     correlation::{CorrelationScorer, MIN_EVENT_COUNT, score_to_llr},
 };

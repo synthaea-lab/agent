@@ -1,6 +1,8 @@
-//! On-device ML scoring: scores an Isolation Forest (ONNX) by walking its trees
+//! On-device ML scoring: scores a tree model (ONNX) by walking its trees
 //! ([`Forest::score`]) and pairs every score with the per-feature attribution from
 //! [`crate::forest`], so a detection is never a bare number (`docs/detection/ml.md`).
+//! Both score shapes are read: an Isolation Forest and an additive tree ensemble (see
+//! [`crate::forest`]). Both are decision-style, negative is anomalous.
 //!
 //! A model is loaded as data from the update channel, never embedded
 //! ([`CmdlineScorer::from_onnx_bytes`]). The ONNX file is the exchange format with the
@@ -22,7 +24,7 @@ pub mod correlation;
 use serde::Deserialize;
 
 use crate::{
-    bounds::FeatureBounds,
+    bounds::{BoundsPolicy, FeatureBounds},
     features::cmdline::{self, FEATURE_NAMES},
     forest::{Forest, ParseError},
 };
@@ -34,7 +36,7 @@ fn load_forest(model: &[u8]) -> Result<Forest, ScorerError> {
     let forest = Forest::from_onnx_bytes(model)?;
     if !forest.can_score() {
         return Err(ParseError::Unsupported(
-            "score head is not the skl2onnx isolation-forest shape",
+            "score head is not a supported isolation-forest or additive-ensemble shape",
         )
         .into());
     }
@@ -89,6 +91,52 @@ pub struct Score {
     pub attributions: Vec<schema::detection::ScoreAttribution>,
 }
 
+/// Score-to-LLR mapping parameters carried in `model_metadata.json`.
+///
+/// Defaults match the safe, capped constants in [`correlation`] (`+0.5` max, `-0.25` min,
+/// `20.0` gain) so models without explicit LLR calibration remain conservatively capped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LlrConfig {
+    /// Linear slope mapping `-score` to log-odds.
+    pub gain: f32,
+    /// Upper bound on the positive log-odds a single ML update may contribute.
+    pub max: f32,
+    /// Lower bound on the negative log-odds a single ML update may contribute.
+    pub min: f32,
+}
+
+impl Default for LlrConfig {
+    fn default() -> Self {
+        Self {
+            gain: correlation::DEFAULT_LLR_GAIN,
+            max: correlation::DEFAULT_LLR_MAX,
+            min: correlation::DEFAULT_LLR_MIN,
+        }
+    }
+}
+
+impl LlrConfig {
+    /// Maps a decision-style anomaly score (negative = anomalous) to a clamped log-odds term.
+    #[must_use]
+    pub fn score_to_llr(self, score: f32) -> f32 {
+        (-score * self.gain).clamp(self.min, self.max)
+    }
+
+    fn validate(self) -> Result<(), crate::forest::ParseError> {
+        if !self.gain.is_finite()
+            || !self.max.is_finite()
+            || !self.min.is_finite()
+            || self.gain < 0.0
+            || self.min > self.max
+        {
+            return Err(crate::forest::ParseError::Malformed(
+                "invalid LLR calibration parameters in metadata",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Model metadata sidecar (issue #46).
 ///
 /// Loaded from `model_metadata.json` alongside the ONNX model. Optional: legacy
@@ -97,6 +145,18 @@ pub struct Score {
 pub(crate) struct ModelMetadata {
     threshold: Option<f32>,
     feature_bounds: Option<FeatureBounds>,
+    bounds_policy: Option<BoundsPolicy>,
+    llr_gain: Option<f32>,
+    llr_max: Option<f32>,
+    llr_min: Option<f32>,
+}
+
+/// Parsed optional metadata fields for scorers that accept partial sidecars.
+pub(crate) struct ParsedMetadata {
+    pub(crate) bounds: Option<FeatureBounds>,
+    pub(crate) threshold: Option<f32>,
+    pub(crate) bounds_policy: Option<BoundsPolicy>,
+    pub(crate) llr_config: LlrConfig,
 }
 
 impl ModelMetadata {
@@ -107,6 +167,37 @@ impl ModelMetadata {
             .map_err(|_| crate::forest::ParseError::Malformed("invalid metadata JSON"))
     }
 
+    /// Parses all optional fields from a sidecar JSON, validating bounds and LLR invariants.
+    pub(crate) fn parse_optional_full(
+        metadata: Option<&[u8]>,
+    ) -> Result<ParsedMetadata, crate::forest::ParseError> {
+        let Some(bytes) = metadata else {
+            return Ok(ParsedMetadata {
+                bounds: None,
+                threshold: None,
+                bounds_policy: None,
+                llr_config: LlrConfig::default(),
+            });
+        };
+        let parsed = Self::from_json(bytes)?;
+        if let Some(bounds) = &parsed.feature_bounds {
+            bounds.check_invariant()?;
+        }
+        let defaults = LlrConfig::default();
+        let llr_config = LlrConfig {
+            gain: parsed.llr_gain.unwrap_or(defaults.gain),
+            max: parsed.llr_max.unwrap_or(defaults.max),
+            min: parsed.llr_min.unwrap_or(defaults.min),
+        };
+        llr_config.validate()?;
+        Ok(ParsedMetadata {
+            bounds: parsed.feature_bounds,
+            threshold: parsed.threshold,
+            bounds_policy: parsed.bounds_policy,
+            llr_config,
+        })
+    }
+
     /// The bounds and threshold of an optional sidecar, for the scorers that accept a model
     /// without one (legacy: no OOD validation, no threshold) and either half missing. The
     /// bounds' array lengths are checked here so a truncated or tampered file is refused at
@@ -114,14 +205,8 @@ impl ModelMetadata {
     pub(crate) fn parse_optional(
         metadata: Option<&[u8]>,
     ) -> Result<(Option<FeatureBounds>, Option<f32>), crate::forest::ParseError> {
-        let Some(bytes) = metadata else {
-            return Ok((None, None));
-        };
-        let parsed = Self::from_json(bytes)?;
-        if let Some(bounds) = &parsed.feature_bounds {
-            bounds.check_invariant()?;
-        }
-        Ok((parsed.feature_bounds, parsed.threshold))
+        let parsed = Self::parse_optional_full(metadata)?;
+        Ok((parsed.bounds, parsed.threshold))
     }
 }
 

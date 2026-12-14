@@ -1,6 +1,6 @@
-//! On-device behaviour scoring (T2): runs the correlation Isolation Forest (ONNX)
-//! over a pid's [`crate::features::correlation`] vector and turns the anomaly score into a
-//! log-odds term for the correlator's Bayesian belief state.
+//! On-device behaviour scoring (T2): runs the correlation model (ONNX: an Isolation Forest
+//! or an additive tree ensemble) over a pid's [`crate::features::correlation`] vector and
+//! turns the anomaly score into a log-odds term for the correlator's Bayesian belief state.
 //!
 //! Distinct from [`super::CmdlineScorer`] (T0) in every axis that matters
 //! (2026-08-27 decision, `docs/detection/correlation.md`):
@@ -23,14 +23,18 @@
 
 use event_window::EventBus;
 
-use super::{ModelMetadata, Score, ScorerError};
+use super::{LlrConfig, ModelMetadata, Score, ScorerError};
 use crate::{
-    bounds::FeatureBounds,
-    features::correlation::{self, FEATURE_NAMES},
+    bounds::{BoundsPolicy, FeatureBounds},
+    features::{
+        correlation::{self, FEATURE_NAMES},
+        correlation_v2,
+    },
     forest::Forest,
 };
 
-/// Index of `event_count` in [`FEATURE_NAMES`] — the gate feature.
+/// Index of `event_count` in [`FEATURE_NAMES`] and [`correlation_v2::FEATURE_NAMES`] — the
+/// gate feature.
 const EVENT_COUNT_IDX: usize = 7;
 
 /// Below this many events in the window the vector is almost all zeros and carries
@@ -39,13 +43,23 @@ const EVENT_COUNT_IDX: usize = 7;
 /// `MIN_EVENT_COUNT_GATE`).
 pub const MIN_EVENT_COUNT: f32 = 3.0;
 
-/// Scores a pid's recent behaviour against one correlation Isolation Forest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorrelationSchema {
+    V1,
+    V2,
+}
+
+/// Scores a pid's recent behaviour against one correlation model (Isolation Forest or
+/// additive tree ensemble, v1 8-feature or v2 31-feature schema).
 pub struct CorrelationScorer {
     forest: Forest,
+    schema: CorrelationSchema,
     bounds: Option<FeatureBounds>,
+    bounds_policy: BoundsPolicy,
     /// Conformal threshold: anomaly if score < threshold (issue #46).
     /// `None` for legacy models without calibration.
     threshold: Option<f32>,
+    llr_config: LlrConfig,
 }
 
 impl CorrelationScorer {
@@ -58,27 +72,65 @@ impl CorrelationScorer {
     ///
     /// Returns [`ScorerError`] when the tree
     /// structure or the score head cannot be parsed, the model's feature arity does not match the
-    /// correlation extractor, or the metadata JSON is malformed.
+    /// correlation extractor (8 for v1, 31 for v2), or the metadata JSON is malformed.
     pub fn from_onnx_bytes_with_metadata(
         model: &[u8],
         metadata: Option<&[u8]>,
     ) -> Result<Self, ScorerError> {
         let forest = super::load_forest(model)?;
 
-        if forest.n_features() != FEATURE_NAMES.len() {
-            return Err(ScorerError::FeatureArity {
-                model: forest.n_features(),
-                extractor: FEATURE_NAMES.len(),
-            });
-        }
+        let schema = match forest.n_features() {
+            n if n == FEATURE_NAMES.len() => CorrelationSchema::V1,
+            n if n == correlation_v2::FEATURE_COUNT => CorrelationSchema::V2,
+            other => {
+                return Err(ScorerError::FeatureArity {
+                    model: other,
+                    extractor: FEATURE_NAMES.len(),
+                });
+            }
+        };
 
-        let (bounds, threshold) = ModelMetadata::parse_optional(metadata)?;
+        let parsed = ModelMetadata::parse_optional_full(metadata)?;
+        // Additive tree ensembles clamp finite out-of-range features by default so bursty
+        // attacks are not silently dropped; legacy Isolation Forests keep Reject unless
+        // metadata explicitly overrides it.
+        let bounds_policy = parsed.bounds_policy.unwrap_or_else(|| {
+            if forest.is_additive() {
+                BoundsPolicy::Clamp
+            } else {
+                BoundsPolicy::Reject
+            }
+        });
 
         Ok(Self {
             forest,
-            bounds,
-            threshold,
+            schema,
+            bounds: parsed.bounds,
+            bounds_policy,
+            threshold: parsed.threshold,
+            llr_config: parsed.llr_config,
         })
+    }
+
+    /// `true` when this scorer runs an additive tree ensemble (supervised GBM) rather than a
+    /// legacy Isolation Forest.
+    #[must_use]
+    pub fn is_additive(&self) -> bool {
+        self.forest.is_additive()
+    }
+
+    /// The LLR mapping parameters active for this scorer (from `model_metadata.json`, or the
+    /// conservative defaults).
+    #[must_use]
+    pub fn llr_config(&self) -> LlrConfig {
+        self.llr_config
+    }
+
+    /// Maps an anomaly score produced by this scorer to a log-odds term using the model's
+    /// calibrated [`LlrConfig`].
+    #[must_use]
+    pub fn score_to_llr_calibrated(&self, score: f32) -> f32 {
+        self.llr_config.score_to_llr(score)
     }
 
     /// Loads a model from ONNX bytes (legacy: no metadata).
@@ -94,8 +146,24 @@ impl CorrelationScorer {
         Self::from_onnx_bytes_with_metadata(model, None)
     }
 
-    fn run(&self, features: &[f32; 8]) -> Result<f32, ScorerError> {
+    fn run(&self, features: &[f32]) -> Result<f32, ScorerError> {
         Ok(self.forest.score(features)?)
+    }
+
+    fn extract(&self, bus: &EventBus, pid: u32, generation: Option<u64>) -> Vec<f32> {
+        match self.schema {
+            CorrelationSchema::V1 => correlation::extract_features(bus, pid, generation).to_vec(),
+            CorrelationSchema::V2 => {
+                correlation_v2::extract_features(bus, pid, generation).to_vec()
+            }
+        }
+    }
+
+    fn feature_names(&self) -> &[&'static str] {
+        match self.schema {
+            CorrelationSchema::V1 => &FEATURE_NAMES,
+            CorrelationSchema::V2 => &correlation_v2::FEATURE_NAMES,
+        }
     }
 
     /// The anomaly score of `pid`'s behaviour over the bus's current window, or
@@ -119,14 +187,14 @@ impl CorrelationScorer {
         pid: u32,
         generation: Option<u64>,
     ) -> Result<Option<f32>, ScorerError> {
-        let features = correlation::extract_features(bus, pid, generation);
+        let mut features = self.extract(bus, pid, generation);
         if features[EVENT_COUNT_IDX] < MIN_EVENT_COUNT {
             return Ok(None);
         }
 
-        // OOD validation (if bounds available)
+        // OOD validation / clamping (if bounds available)
         if let Some(ref bounds) = self.bounds {
-            bounds.validate(&features)?;
+            bounds.apply(self.bounds_policy, &mut features)?;
         }
 
         let score = self.run(&features)?;
@@ -160,14 +228,14 @@ impl CorrelationScorer {
         generation: Option<u64>,
         k: usize,
     ) -> Result<Option<Score>, ScorerError> {
-        let features = correlation::extract_features(bus, pid, generation);
+        let mut features = self.extract(bus, pid, generation);
         if features[EVENT_COUNT_IDX] < MIN_EVENT_COUNT {
             return Ok(None);
         }
 
-        // OOD validation
+        // OOD validation / clamping
         if let Some(ref bounds) = self.bounds {
-            bounds.validate(&features)?;
+            bounds.apply(self.bounds_policy, &mut features)?;
         }
 
         let value = self.run(&features)?;
@@ -180,10 +248,10 @@ impl CorrelationScorer {
         }
 
         let attribution = self.forest.attribute(&features)?;
-        let names: Vec<&str> = FEATURE_NAMES.to_vec();
+        let names = self.feature_names();
         Ok(Some(Score {
             value,
-            attributions: crate::forest::top_attributions(&attribution, &features, &names, k),
+            attributions: crate::forest::top_attributions(&attribution, &features, names, k),
         }))
     }
 }
@@ -208,19 +276,22 @@ impl CorrelationScorer {
 /// The cap is a margin, not a guarantee: a benign process whose hand-calibrated evidence is
 /// already within 0.5 of the threshold can still be tipped. Raise it only with a measured
 /// separation between benign and malicious scores.
-const LLR_MAX: f32 = 0.5;
+pub(super) const DEFAULT_LLR_MAX: f32 = 0.5;
+const LLR_MAX: f32 = DEFAULT_LLR_MAX;
 /// Lower bound. A confidently-normal window should pull the belief down, but a
 /// behaviour model exonerates far more weakly than it accuses — hence the asymmetry, kept
 /// at half the cap. The same corpus gives no support for more: the benign-heavy bin of
 /// scores above `+0.1` has an empirical ratio of about -0.04. The shipped model returns no
 /// score above its conformal threshold, so the floor only reaches a model without one.
-const LLR_MIN: f32 = -0.25;
+pub(super) const DEFAULT_LLR_MIN: f32 = -0.25;
+const LLR_MIN: f32 = DEFAULT_LLR_MIN;
 /// Slope of the linear map from `decision_function` to log-odds. With the cap at `+0.5`
 /// it only shapes the sliver between the conformal threshold (`-0.017` for the shipped
 /// model) and the cap, reached at `-0.025`. The measurement behind #465 found no
 /// score range where the model separates malicious from benign processes, so there is no
 /// slope to calibrate until a corpus that does is available.
-const GAIN: f32 = 20.0;
+pub(super) const DEFAULT_LLR_GAIN: f32 = 20.0;
+const GAIN: f32 = DEFAULT_LLR_GAIN;
 
 /// Maps a [`CorrelationScorer::score`] value to the log-odds term the correlator adds
 /// to `BeliefState::log_odds`.
