@@ -11,6 +11,9 @@ use workers::sync::LockExt as _;
 
 use super::{DetectionSink, entity_key, escalate_if_warranted, techniques_from};
 
+/// Technique sentinel for standalone non-killing T2 ML behavioral detections.
+pub(super) const ML_BEHAVIOR_TECHNIQUE: &str = "ML_BEHAVIOR";
+
 /// One engine's finding, as [`record_detection`] takes it.
 pub(super) struct Finding<'a> {
     pub(super) entity: &'a verdict::EntityKey,
@@ -18,6 +21,8 @@ pub(super) struct Finding<'a> {
     pub(super) message: &'a str,
     pub(super) source: schema::detection::DetectionSource,
     pub(super) severity: schema::detection::Severity,
+    pub(super) score: Option<f64>,
+    pub(super) attributions: Vec<schema::detection::ScoreAttribution>,
 }
 
 impl<'a> Finding<'a> {
@@ -31,6 +36,8 @@ impl<'a> Finding<'a> {
                 rule_id: alert.technique.to_string(),
             },
             severity: alert.severity,
+            score: None,
+            attributions: Vec::new(),
         }
     }
 
@@ -44,6 +51,8 @@ impl<'a> Finding<'a> {
                 rule_id: super::canary::CANARY_RULE_ID.to_string(),
             },
             severity: schema::detection::Severity::High,
+            score: None,
+            attributions: Vec::new(),
         }
     }
 
@@ -65,6 +74,31 @@ impl<'a> Finding<'a> {
                 feed_version: hit.feed_version,
                 reference: None,
             },
+            score: None,
+            attributions: Vec::new(),
+        }
+    }
+
+    /// A standalone, non-killing T2 ML behavioral detection with per-feature attributions.
+    pub(super) fn ml_behavior(
+        entity: &'a verdict::EntityKey,
+        message: &'a str,
+        model_id: String,
+        model_version: String,
+        score: ml::Score,
+    ) -> Self {
+        Self {
+            entity,
+            technique: ML_BEHAVIOR_TECHNIQUE,
+            message,
+            source: schema::detection::DetectionSource::Ml {
+                tier: 2,
+                model_id,
+                model_version,
+            },
+            severity: schema::detection::Severity::Medium,
+            score: Some(f64::from(score.value)),
+            attributions: score.attributions,
         }
     }
 }
@@ -137,8 +171,8 @@ fn record_detection(
         severity: finding.severity,
         title: safe_message.clone(),
         source: finding.source,
-        score: None,
-        attributions: Vec::new(),
+        score: finding.score,
+        attributions: finding.attributions,
         techniques: techniques_from(finding.technique),
         events: safe_events,
     };

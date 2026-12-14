@@ -62,6 +62,9 @@ pub struct DetectionSink {
     /// How often the scorer runs for one process ([`ml_throttle`]): the model costs about
     /// 0.7 ms a run and runs on the capture thread.
     ml_throttle: Mutex<ml_throttle::MlThrottle>,
+    /// Bounded per-incarnation deduplication set for standalone `ML_BEHAVIOR` detections:
+    /// at most one analyst-facing ML alert per `(pid, generation)`.
+    ml_alerted: Mutex<store::BoundedMap<(u32, Option<u64>), ()>>,
     /// Sigma rules from `<content_root>/rules/sigma` when the folder exists —
     /// otherwise the agent runs without a Sigma engine, and that is not an
     /// error (the load failure path IS an error: content present but
@@ -222,7 +225,11 @@ const VERDICT_DEDUP_WINDOW_NS: u64 = 30_000_000_000; // 30s
 /// real ATT&CK ids and fold to an empty list, same as
 /// `tools/attack-coverage.py`'s own `BAYES_SENTINEL` skip.
 fn techniques_from(technique: &str) -> Vec<String> {
-    if technique == "BAYES" || technique == "Sigma" || technique == intel::matcher::IOC_TECHNIQUE {
+    if technique == "BAYES"
+        || technique == "Sigma"
+        || technique == intel::matcher::IOC_TECHNIQUE
+        || technique == recording::ML_BEHAVIOR_TECHNIQUE
+    {
         Vec::new()
     } else {
         technique.split('/').map(str::to_string).collect()
@@ -271,6 +278,7 @@ impl DetectionSink {
             correlator,
             ml_scorer: Mutex::new(correlation::load_correlation_scorer(&storage.model_root)),
             ml_throttle: Mutex::new(ml_throttle::MlThrottle::new()),
+            ml_alerted: Mutex::new(store::BoundedMap::new(4096)),
             sigma: Mutex::new(load_sigma_rules(&content_root).into_option()),
             common_set,
             ioc,
@@ -497,6 +505,8 @@ impl DetectionSink {
                     message: &hit.title,
                     source,
                     severity: hit.severity,
+                    score: None,
+                    attributions: Vec::new(),
                 };
                 self.record(finding, wrapped, Vec::new());
             }

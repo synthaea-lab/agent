@@ -112,6 +112,13 @@ impl CorrelationScorer {
         })
     }
 
+    /// `true` when this scorer runs an additive tree ensemble (supervised GBM) rather than a
+    /// legacy Isolation Forest.
+    #[must_use]
+    pub fn is_additive(&self) -> bool {
+        self.forest.is_additive()
+    }
+
     /// The LLR mapping parameters active for this scorer (from `model_metadata.json`, or the
     /// conservative defaults).
     #[must_use]

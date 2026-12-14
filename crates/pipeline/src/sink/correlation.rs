@@ -195,6 +195,7 @@ impl DetectionSink {
 
         let pid = event.meta().pid;
         let generation = event.meta().process_generation;
+        let mut ml_explained: Option<ml::Score> = None;
         if let Some(ref mut scorer) = *self.ml_scorer.lock_recovering()
             && self.ml_throttle.lock_recovering().should_score(event)
             && let Some(evidence) = ml_evidence(scorer, &engine, pid, generation)
@@ -226,10 +227,49 @@ impl DetectionSink {
                     tracing::debug!(pid, %error, "ML score not folded into the belief");
                 }
             }
+
+            // Supervised additive models emit a standalone, non-killing `ML_BEHAVIOR`
+            // detection (at most once per process incarnation) with top-3 feature
+            // attributions so analyst-facing detections are decoupled from the `BAYES`
+            // auto-kill gate.
+            if scorer.is_additive() {
+                let mut alerted = self.ml_alerted.lock_recovering();
+                if alerted.peek(&(pid, generation)).is_none() {
+                    if let Ok(Some(explained)) =
+                        scorer.score_explained(engine.bus(), pid, generation, 3)
+                    {
+                        alerted.insert((pid, generation), ());
+                        ml_explained = Some(explained);
+                    }
+                }
+            }
         }
 
         let shield = engine.kill_shield(pid, generation);
         drop(engine); // Unlock correlator before alert emission (log I/O).
+
+        if let Some(explained) = ml_explained {
+            let entity = entity_key(event.meta());
+            let top: Vec<String> = explained
+                .attributions
+                .iter()
+                .map(|a| format!("{}={:.1}", a.feature, a.value))
+                .collect();
+            let message = format!(
+                "pid={pid} comm={}: anomalous ML behavior score={:.4} (top: {})",
+                event.meta().comm,
+                explained.value,
+                top.join(", ")
+            );
+            let finding = Finding::ml_behavior(
+                &entity,
+                &message,
+                crate::host::MODEL_FAMILY.to_string(),
+                "0.1.0".to_string(),
+                explained,
+            );
+            self.record(finding, event, Vec::new());
+        }
 
         // The kill gate reads this event's own alerts, never the entity's sticky fused
         // verdict (docs/response.md, "What can trigger a kill").
@@ -261,6 +301,8 @@ impl DetectionSink {
                 message: &alert.message,
                 source,
                 severity: alert.severity,
+                score: None,
+                attributions: Vec::new(),
             };
             self.record(finding, event, Vec::new());
             if crosses_kill_gate(alert.technique) {
