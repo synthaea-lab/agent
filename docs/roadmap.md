@@ -112,10 +112,6 @@ Live status and ordering are on the [project board](https://github.com/orgs/synt
 
 - Published data-handling and privacy statement (what is collected, redacted, leaves the host) (planned, Redaction). See [redaction.md#where-redaction-happens](redaction.md#where-redaction-happens).
 
-### [#89](https://github.com/synthaea-lab/agent/issues/89) Loss accounting: count ring-buffer drops and spool losses in the health beacon
-
-- Spool byte cap with oldest-segment shedding and counted loss (partial, State and storage). See [state-and-storage.md#bounds-and-back-pressure](state-and-storage.md#bounds-and-back-pressure).
-
 ### [#92](https://github.com/synthaea-lab/agent/issues/92) Policy distribution and configuration follow-ups (signed policy loader, hot reload, unused knobs)
 
 - Committed default template and cli config init (partial, Local configuration). See [configuration.md#template](configuration.md#template).

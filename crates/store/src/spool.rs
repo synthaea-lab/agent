@@ -1,6 +1,7 @@
 //! Durable store-and-forward spool: append-only JSONL segments in a directory,
 //! rotated at a fixed record count OR byte threshold, with a total byte cap
 //! enforced by deleting the oldest segment (the loss is counted, never silent).
+//! The loss counter survives a restart: it is kept in a small file next to the segments.
 //!
 //! Two-phase drain/ack protocol ensures at-least-once delivery:
 //! 1. `drain_oldest()` returns records and renames the segment to `.inflight`
@@ -27,6 +28,10 @@ const SEGMENT_RECORDS: usize = 1024;
 /// the byte cap, preventing the seal-and-shed oscillation on small caps.
 const SEGMENT_MAX_BYTES: u64 = 1024 * 1024; // 1 MiB
 
+/// The file next to the segments that keeps `dropped_records` across a restart (#89). Its name
+/// does not match `spool-<seq>.jsonl`, so it is never taken for a segment, drained or shed.
+const DROPPED_FILE: &str = "spool-dropped.count";
+
 /// Suggested max drain attempts before calling `skip()`. Not enforced by the spool
 /// itself — the caller (transport) decides when to give up.
 pub const MAX_DRAIN_ATTEMPTS: u32 = 5;
@@ -36,8 +41,9 @@ pub const MAX_DRAIN_ATTEMPTS: u32 = 5;
 pub struct SpoolStats {
     /// Total bytes currently on disk across segments (including in-flight).
     pub bytes: u64,
-    /// Records dropped over the spool's lifetime: the byte cap was hit, a poison segment was
-    /// skipped, or the server refused a record for good (#1119).
+    /// Records dropped over the spool's lifetime, restarts included (#89): the byte cap was hit,
+    /// a poison segment was skipped, the server refused a record for good (#1119), or a line
+    /// could not be parsed when its segment was drained.
     pub dropped_records: u64,
 }
 
@@ -52,6 +58,10 @@ pub struct EventSpool {
     /// Current byte size of the active segment (for byte-threshold rotation).
     head_bytes: u64,
     dropped_records: u64,
+    /// Lines of the in-flight segment that did not parse at its last drain. Counted as dropped
+    /// when the segment is ack'd (a retry drains it again, so counting at drain would count
+    /// them once per attempt); a skip already counts every line of the segment.
+    in_flight_unparseable: u64,
     /// Segment currently handed out via `drain_oldest` but not yet ack'd.
     /// At most one segment can be in-flight at a time; a second drain
     /// re-delivers the same segment (idempotent retry).
@@ -103,9 +113,25 @@ impl EventSpool {
             head_seq,
             head_records: 0,
             head_bytes: 0,
-            dropped_records: 0,
+            dropped_records: read_dropped(dir),
+            in_flight_unparseable: 0,
             in_flight: None,
         })
+    }
+
+    /// Adds `lost` records to the loss counter and writes the new total next to the segments.
+    /// The total is written after the segment it counts is gone, so a crash between the two
+    /// loses that one count rather than counting a segment twice. A write that fails is logged
+    /// and the in-memory total stays right until the next restart: a full disk must not turn a
+    /// counted loss into a failed ack.
+    fn add_dropped(&mut self, lost: u64) {
+        if lost == 0 {
+            return;
+        }
+        self.dropped_records = self.dropped_records.saturating_add(lost);
+        if let Err(e) = write_dropped(&self.dir, self.dropped_records) {
+            tracing::warn!(error = %e, "spool: could not save the dropped-records count");
+        }
     }
 
     fn segment_path(&self, seq: u64) -> PathBuf {
@@ -195,15 +221,21 @@ impl EventSpool {
 
         let content = fs::read_to_string(&path)?;
         let mut out = Vec::new();
+        let mut unparseable = 0u64;
         for line in content.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str(line) {
                 Ok(v) => out.push(v),
-                // A torn tail line (crash mid-append) is expected once per crash;
-                // anything else in the middle would also land here — count-free but
-                // logged, never fatal to the drain.
-                Err(e) => tracing::warn!(error = %e, "spool: skipping unparseable record"),
+                // A torn tail line (crash mid-append) is expected once per crash; anything
+                // else in the middle would also land here. Logged, never fatal to the drain,
+                // and counted as dropped when the segment is ack'd (#89).
+                Err(e) => {
+                    unparseable += 1;
+                    tracing::warn!(error = %e, "spool: skipping unparseable record");
+                }
             }
         }
+        // The same segment drains again on a retry: keep the count of this read, not a sum.
+        self.in_flight_unparseable = unparseable;
 
         // Mark as in-flight if not already (rename .jsonl → .inflight).
         if self.in_flight.is_none() {
@@ -237,6 +269,15 @@ impl EventSpool {
         // Delete first, then clear in_flight. If delete fails, we'll retry on next ack().
         fs::remove_file(&path)?;
         self.in_flight = None;
+        let unparseable = std::mem::take(&mut self.in_flight_unparseable);
+        if unparseable > 0 {
+            tracing::warn!(
+                seq,
+                unparseable,
+                "spool: acknowledged a segment with unparseable records"
+            );
+        }
+        self.add_dropped(unparseable);
         tracing::debug!(seq, "spool: ack'd segment");
         Ok(true)
     }
@@ -251,7 +292,7 @@ impl EventSpool {
     pub fn ack_counting_dropped(&mut self, dropped: u64) -> std::io::Result<bool> {
         let acked = self.ack()?;
         if acked {
-            self.dropped_records += dropped;
+            self.add_dropped(dropped);
             if dropped > 0 {
                 tracing::warn!(
                     dropped,
@@ -282,7 +323,9 @@ impl EventSpool {
         // Delete first, then clear in_flight.
         fs::remove_file(&path)?;
         self.in_flight = None;
-        self.dropped_records += dropped;
+        // Every line of the segment is counted, the unparseable ones included.
+        self.in_flight_unparseable = 0;
+        self.add_dropped(dropped);
         tracing::warn!(seq, dropped, "spool: skipped poison segment");
         Ok(true)
     }
@@ -369,7 +412,7 @@ impl EventSpool {
                 .map(|c| c.lines().count() as u64)
                 .unwrap_or(0);
             fs::remove_file(&path)?;
-            self.dropped_records += dropped;
+            self.add_dropped(dropped);
             tracing::warn!(
                 segment = oldest,
                 dropped,
@@ -392,6 +435,34 @@ fn segment_seqs(dir: &Path) -> std::io::Result<Vec<u64>> {
         .collect();
     seqs.sort_unstable();
     Ok(seqs)
+}
+
+/// The loss counter saved by a previous run: 0 when there is none, and also when the file is
+/// unreadable or not a number, which is logged (a spool that cannot read its own counter must
+/// still open, or the agent would lose the queue it is meant to keep).
+fn read_dropped(dir: &Path) -> u64 {
+    match fs::read_to_string(dir.join(DROPPED_FILE)) {
+        Ok(text) => text.trim().parse().unwrap_or_else(|_| {
+            tracing::warn!("spool: the dropped-records count is not a number, starting at 0");
+            0
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            tracing::warn!(error = %e, "spool: could not read the dropped-records count");
+            0
+        }
+    }
+}
+
+/// Replaces the saved loss counter: written beside it and renamed over it, so a crash leaves
+/// the old total or the new one, never half of it.
+fn write_dropped(dir: &Path, total: u64) -> std::io::Result<()> {
+    let tmp = dir.join(format!("{DROPPED_FILE}.tmp"));
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(total.to_string().as_bytes())?;
+    f.sync_data()?;
+    drop(f);
+    fs::rename(&tmp, dir.join(DROPPED_FILE))
 }
 
 #[cfg(test)]
@@ -508,7 +579,135 @@ mod tests {
         drop(f);
         let got: Vec<u32> = spool.drain_oldest().unwrap();
         assert_eq!(got, vec![1]);
+        assert_eq!(
+            spool.stats().dropped_records,
+            0,
+            "nothing is lost until the ack"
+        );
         spool.ack().unwrap();
+        assert_eq!(
+            spool.stats().dropped_records,
+            1,
+            "the torn line is a lost record (#89)"
+        );
+    }
+
+    /// Writes `lines` raw into a fresh segment 0, as a crash or a bad disk would leave it.
+    fn raw_segment(dir: &Path, lines: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("spool-000000000000.jsonl"),
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_line_in_the_middle_is_counted_once_however_many_times_the_segment_is_drained() {
+        let dir = tmp("corrupt-middle");
+        raw_segment(&dir, &["1", "not json", "3", "{\"tor"]);
+        let mut spool = EventSpool::open(&dir, u64::MAX).unwrap();
+        for _ in 0..3 {
+            let got: Vec<u32> = spool.drain_oldest().unwrap();
+            assert_eq!(
+                got,
+                vec![1, 3],
+                "every attempt re-delivers the same records"
+            );
+        }
+        assert_eq!(spool.stats().dropped_records, 0, "a retry counts nothing");
+        assert!(spool.ack().unwrap());
+        assert_eq!(spool.stats().dropped_records, 2);
+        // The next segment starts from a clean slate.
+        spool.push(&9u32).unwrap();
+        let _: Vec<u32> = spool.drain_oldest().unwrap();
+        spool.ack().unwrap();
+        assert_eq!(spool.stats().dropped_records, 2);
+    }
+
+    #[test]
+    fn ack_counting_dropped_adds_the_refused_records_to_the_unparseable_ones() {
+        let dir = tmp("corrupt-refused");
+        raw_segment(&dir, &["1", "garbage", "3"]);
+        let mut spool = EventSpool::open(&dir, u64::MAX).unwrap();
+        let _: Vec<u32> = spool.drain_oldest().unwrap();
+        assert!(spool.ack_counting_dropped(1).unwrap());
+        assert_eq!(spool.stats().dropped_records, 2);
+    }
+
+    #[test]
+    fn a_skipped_segment_counts_each_of_its_lines_once_the_corrupt_one_included() {
+        let dir = tmp("corrupt-skip");
+        raw_segment(&dir, &["1", "garbage", "3"]);
+        let mut spool = EventSpool::open(&dir, u64::MAX).unwrap();
+        let _: Vec<u32> = spool.drain_oldest().unwrap();
+        assert!(spool.skip().unwrap());
+        assert_eq!(spool.stats().dropped_records, 3);
+    }
+
+    #[test]
+    fn the_loss_counter_survives_a_restart_and_keeps_adding() {
+        let dir = tmp("restart");
+        let mut spool = EventSpool::open(&dir, 8 * 1024).unwrap();
+        for i in 0..2048u32 {
+            spool.push(&i).unwrap();
+        }
+        let shed = spool.stats().dropped_records;
+        assert!(shed >= 1024, "the cap shed a segment: {shed}");
+        drop(spool);
+
+        let mut reopened = EventSpool::open(&dir, 8 * 1024).unwrap();
+        assert_eq!(
+            reopened.stats().dropped_records,
+            shed,
+            "not reset by the restart"
+        );
+        let first: Vec<u32> = reopened.drain_oldest().unwrap();
+        assert!(
+            !first.is_empty(),
+            "the counter file is not mistaken for a segment"
+        );
+        assert!(reopened.skip().unwrap());
+        let after = reopened.stats().dropped_records;
+        assert_eq!(after, shed + first.len() as u64);
+        drop(reopened);
+
+        assert_eq!(
+            EventSpool::open(&dir, 8 * 1024)
+                .unwrap()
+                .stats()
+                .dropped_records,
+            after
+        );
+    }
+
+    #[test]
+    fn a_missing_or_garbled_counter_file_starts_at_zero_and_the_spool_still_opens() {
+        let dir = tmp("garbled");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            EventSpool::open(&dir, u64::MAX)
+                .unwrap()
+                .stats()
+                .dropped_records,
+            0
+        );
+
+        fs::write(dir.join(DROPPED_FILE), "twelve").unwrap();
+        let mut spool = EventSpool::open(&dir, u64::MAX).unwrap();
+        assert_eq!(spool.stats().dropped_records, 0);
+        spool.push(&1u32).unwrap();
+        let _: Vec<u32> = spool.drain_oldest().unwrap();
+        assert!(spool.skip().unwrap());
+        assert_eq!(spool.stats().dropped_records, 1);
+        assert_eq!(
+            EventSpool::open(&dir, u64::MAX)
+                .unwrap()
+                .stats()
+                .dropped_records,
+            1,
+            "the garbled file was replaced by a good one"
+        );
     }
 
     #[test]
