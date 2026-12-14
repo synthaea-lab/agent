@@ -399,7 +399,8 @@ defaults (not exposed in `agent.toml`):
 
 - Health beacon fields `spool_bytes` and `spool_dropped` sum both spools
   ([`SpoolHealth`](../crates/delivery/src/upload.rs)). `spool_dropped` counts records shed at the cap,
-  skipped as poison, and refused individually by the server.
+  skipped as poison, refused individually by the server, and lines that did not parse when their
+  segment was drained. It is saved in each spool's directory, so a restart does not reset it.
 - Warnings carry structured fields: `attempt`, `network_attempt`, `server_attempt`, `dropped`,
   `original_bytes`/`sent_bytes`, and the detection `key`.
 - The heartbeat request body (`{"agent_id": ..., "beacon": {...}}`) is pinned by

@@ -150,7 +150,11 @@ Telemetry from an outage therefore keeps the most recent data and loses the
 oldest.
 
 [`SpoolStats`](../crates/store/src/spool.rs) reports the bytes on disk
-(including the in-flight file) and `dropped_records`.
+(including the in-flight file) and `dropped_records`. That counter is kept in
+`spool-dropped.count`, next to the segments (written beside itself and renamed over, after
+the segment it counts is gone), and read back at `open`, so it only grows, restarts
+included. It counts records shed at the cap, a poison segment that was skipped, records the
+server refused for good, and lines that did not parse when their segment was drained.
 
 ### How the agent uses it
 
@@ -185,11 +189,11 @@ never written as is.
 | Situation | Behaviour |
 |---|---|
 | Crash in the middle of an append | The torn last line fails to parse on drain. It is logged and skipped. Other records in the segment are delivered. |
-| A corrupt line in the middle of a segment | Same: logged and skipped. **Not** added to `dropped_records`. |
+| A corrupt line in the middle of a segment | Same: logged and skipped, and added to `dropped_records` when the segment is ack'd. A retry drains the segment again and counts nothing more; a skipped segment counts every line it holds. |
 | Crash between drain and ack | `open` restores the segment, and it is delivered again. |
 | `push` fails (disk full, permission) | The `io::Error` goes back to the caller. The enrichment worker logs it and keeps the event local only (alert log and events file). |
 | Control plane down for a long time | The spool grows to its cap, then sheds the oldest segments, counted. Transport may also skip a segment after its connectivity budget. |
-| Agent restart | Spool contents survive. The `dropped_records` counter does **not**: it lives in memory and starts again at zero. |
+| Agent restart | Spool contents survive, and so does the `dropped_records` counter (`spool-dropped.count`). A counter file that is missing or not a number starts the count at zero and is logged; the spool still opens. A crash between deleting a segment and saving the count loses that one count; it never counts a segment twice. |
 
 ### Tests
 
@@ -197,7 +201,8 @@ Unit tests in [`spool.rs`](../crates/store/src/spool.rs) cover FIFO round trips,
 survival across reopen, byte-cap shedding with counted loss, torn tail lines,
 two-phase redelivery after a crash, idempotent re-drain, poison-segment skip,
 in-flight protection from the cap, in-flight bytes in stats, one-record
-segments, and `ack_counting_dropped` accounting. The agent-side wiring is tested
+segments, `ack_counting_dropped` accounting, corrupt lines counted once at the ack, and the counter
+surviving a restart (or starting at zero from a garbled file). The agent-side wiring is tested
 in [`crates/delivery/src/upload.rs`](../crates/delivery/src/upload.rs).
 
 ## Cost notes
