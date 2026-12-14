@@ -234,13 +234,12 @@ impl DetectionSink {
             // auto-kill gate.
             if scorer.is_additive() {
                 let mut alerted = self.ml_alerted.lock_recovering();
-                if alerted.peek(&(pid, generation)).is_none() {
-                    if let Ok(Some(explained)) =
+                if alerted.peek(&(pid, generation)).is_none()
+                    && let Ok(Some(explained)) =
                         scorer.score_explained(engine.bus(), pid, generation, 3)
-                    {
-                        alerted.insert((pid, generation), ());
-                        ml_explained = Some(explained);
-                    }
+                {
+                    alerted.insert((pid, generation), ());
+                    ml_explained = Some(explained);
                 }
             }
         }
