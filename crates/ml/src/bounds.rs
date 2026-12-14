@@ -12,6 +12,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::scorer::ScorerError;
 
+/// How a scorer handles feature values outside the training `[min, max]` range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundsPolicy {
+    /// Reject any out-of-range value with [`ScorerError::FeatureOutOfBounds`].
+    /// Default for Isolation Forest models.
+    #[default]
+    Reject,
+    /// Reject non-finite values (`NaN`, `±Inf`) and clamp finite out-of-range values to
+    /// `[min, max]`. Appropriate for additive tree ensembles whose splits are bounded past
+    /// their outermost threshold so bursty attacks are not silently dropped.
+    Clamp,
+}
+
 /// Per-feature bounds for OOD detection.
 ///
 /// Computed from the training set (70% split) with a margin (typically 5%) to
@@ -76,7 +90,7 @@ impl FeatureBounds {
             }
             let min = self.min_values[i];
             let max = self.max_values[i]; // Safe: check_invariant ensures matching lengths
-            if value < min || value > max {
+            if !value.is_finite() || value < min || value > max {
                 let feature_name = self
                     .feature_names
                     .get(i)
@@ -91,6 +105,60 @@ impl FeatureBounds {
             }
         }
         Ok(())
+    }
+
+    /// Validates that every feature is finite and clamps finite out-of-range values to
+    /// `[min, max]`, returning the number of clamped features.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScorerError::FeatureOutOfBounds`] if any feature value is non-finite
+    /// (`NaN`, `±Inf`).
+    pub fn clamp(&self, features: &mut [f32]) -> Result<usize, ScorerError> {
+        let mut clamped = 0;
+        for (i, slot) in features.iter_mut().enumerate() {
+            if i >= self.min_values.len() {
+                break;
+            }
+            let min = self.min_values[i];
+            let max = self.max_values[i];
+            let value = *slot;
+            if !value.is_finite() {
+                let feature_name = self
+                    .feature_names
+                    .get(i)
+                    .map(|s| s.as_str())
+                    .unwrap_or("unknown");
+                return Err(ScorerError::FeatureOutOfBounds {
+                    feature: feature_name.to_string(),
+                    value,
+                    min,
+                    max,
+                });
+            }
+            if value < min || value > max {
+                *slot = value.clamp(min, max);
+                clamped += 1;
+            }
+        }
+        Ok(clamped)
+    }
+
+    /// Applies `policy` to `features` in place: validates under [`BoundsPolicy::Reject`] or
+    /// clamps finite values under [`BoundsPolicy::Clamp`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScorerError::FeatureOutOfBounds`] on non-finite values, or on any
+    /// out-of-range value when `policy` is [`BoundsPolicy::Reject`].
+    pub fn apply(&self, policy: BoundsPolicy, features: &mut [f32]) -> Result<usize, ScorerError> {
+        match policy {
+            BoundsPolicy::Reject => {
+                self.validate(features)?;
+                Ok(0)
+            }
+            BoundsPolicy::Clamp => self.clamp(features),
+        }
     }
 }
 
@@ -166,5 +234,41 @@ mod tests {
             bad_bounds2.check_invariant().is_err(),
             "mismatched feature_names length must be caught"
         );
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_values() {
+        let bounds = FeatureBounds {
+            feature_names: vec!["length".to_string(), "entropy".to_string()],
+            min_values: vec![0.0, 0.0],
+            max_values: vec![100.0, 5.0],
+        };
+        assert!(matches!(
+            bounds.validate(&[f32::NAN, 1.0]),
+            Err(ScorerError::FeatureOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            bounds.validate(&[10.0, f32::INFINITY]),
+            Err(ScorerError::FeatureOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn clamp_bounds_finite_extremes_and_rejects_non_finite() {
+        let bounds = FeatureBounds {
+            feature_names: vec!["a".to_string(), "b".to_string()],
+            min_values: vec![0.0, 1.0],
+            max_values: vec![10.0, 5.0],
+        };
+        let mut feats = [-3.0, 999.0];
+        let clamped = bounds.apply(BoundsPolicy::Clamp, &mut feats).unwrap();
+        assert_eq!(clamped, 2);
+        assert_eq!(feats, [0.0, 5.0]);
+
+        let mut bad = [5.0, f32::NAN];
+        assert!(matches!(
+            bounds.apply(BoundsPolicy::Clamp, &mut bad),
+            Err(ScorerError::FeatureOutOfBounds { .. })
+        ));
     }
 }

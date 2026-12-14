@@ -449,6 +449,26 @@ enum MlFeaturesKind {
         #[arg(long, default_value_t = 25)]
         regular_instants: usize,
     },
+    /// The 31 extended correlation features (T2 v2) of every process incarnation at several
+    /// instants of its life: one `{pid, generation, ts_ns, features, feature_names}` line per
+    /// instant.
+    SnapshotsV2 {
+        /// The capture, as `run --events` records it.
+        #[arg(long)]
+        events: std::path::PathBuf,
+        /// Correlation window in seconds, ending at each instant.
+        #[arg(long, default_value_t = 60.0)]
+        window: f64,
+        /// Leave out the instants with fewer modeled events than this in their window.
+        #[arg(long, default_value_t = 1)]
+        min_events: usize,
+        /// The first this many connects of an incarnation are instants.
+        #[arg(long, default_value_t = 40)]
+        connect_instants: usize,
+        /// This many evenly spaced instants per incarnation, on top of the connects.
+        #[arg(long, default_value_t = 25)]
+        regular_instants: usize,
+    },
     /// The 8 correlation features of every process of an `events.jsonl` capture: one
     /// `{pid, features, feature_names}` line per process, over its window at its last event.
     Correlation {
@@ -935,6 +955,32 @@ fn run_ml_features(kind: MlFeaturesKind) -> anyhow::Result<()> {
             )?;
             eprintln!(
                 "ml-features: {} events ({} modeled, {} lines skipped) -> {} vectors of {} incarnations",
+                summary.events,
+                summary.modeled,
+                summary.skipped_lines,
+                summary.vectors,
+                summary.incarnations
+            );
+        }
+        MlFeaturesKind::SnapshotsV2 {
+            events,
+            window,
+            min_events,
+            connect_instants,
+            regular_instants,
+        } => {
+            let summary = ml::export::correlation_snapshots_v2(
+                open_capture(&events)?,
+                &mut out,
+                &ml::export::SnapshotOptions {
+                    window: seconds(window)?,
+                    min_events,
+                    connect_instants,
+                    regular_instants,
+                },
+            )?;
+            eprintln!(
+                "ml-features: {} events ({} modeled, {} lines skipped) -> {} v2 vectors of {} incarnations",
                 summary.events,
                 summary.modeled,
                 summary.skipped_lines,

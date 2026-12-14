@@ -29,7 +29,7 @@ use schema::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::features::{cmdline, correlation, lineage, rarity, t1};
+use crate::features::{cmdline, correlation, correlation_v2, lineage, rarity, t1};
 
 /// Why an export stopped.
 #[derive(Debug, thiserror::Error)]
@@ -315,6 +315,77 @@ pub fn correlation_snapshots(
     Ok(summary)
 }
 
+/// One output line of [`correlation_snapshots_v2`].
+#[derive(Serialize)]
+struct SnapshotRowV2<'a> {
+    pid: u32,
+    generation: Option<u64>,
+    ts_ns: u64,
+    features: [f32; correlation_v2::FEATURE_COUNT],
+    feature_names: &'a [&'a str; correlation_v2::FEATURE_COUNT],
+}
+
+/// Writes the 31-feature T2 v2 correlation vector of every process incarnation at several
+/// instants of its life, using the same correlated event set that `CorrelationEngine` keeps on
+/// its [`EventBus`].
+///
+/// # Errors
+/// I/O failures, or a feature that is not finite.
+pub fn correlation_snapshots_v2(
+    input: impl BufRead,
+    mut out: impl Write,
+    options: &SnapshotOptions,
+) -> Result<SnapshotSummary, ExportError> {
+    let capture = read_capture_filtered(input, correlation_v2::is_modeled)?;
+    let mut summary = SnapshotSummary {
+        events: capture.events,
+        modeled: capture.modeled.len(),
+        skipped_lines: capture.skipped_lines,
+        incarnations: 0,
+        vectors: 0,
+    };
+    let mut by_incarnation: BTreeMap<(u32, Option<u64>), Vec<Event>> = BTreeMap::new();
+    for event in capture.modeled {
+        let meta = event.meta();
+        by_incarnation
+            .entry((meta.pid, meta.process_generation))
+            .or_default()
+            .push(event);
+    }
+
+    let window_ns = u64::try_from(options.window.as_nanos()).unwrap_or(u64::MAX);
+    for ((pid, generation), mut events) in by_incarnation {
+        events.sort_by_key(|e| e.meta().timestamp_ns);
+        summary.incarnations += 1;
+        let mut bus = EventBus::new(options.window);
+        let mut pushed_up_to: usize = 0;
+        for index in snapshot_indices(&events, options) {
+            let ts_ns = events[index].meta().timestamp_ns;
+            let cutoff = ts_ns.saturating_sub(window_ns);
+            let start = events[..=index].partition_point(|e| e.meta().timestamp_ns < cutoff);
+            if index + 1 - start < options.min_events {
+                continue;
+            }
+            let begin = pushed_up_to.max(start);
+            for event in &events[begin..=index] {
+                bus.push(event.clone());
+            }
+            pushed_up_to = index + 1;
+            let row = SnapshotRowV2 {
+                pid,
+                generation,
+                ts_ns,
+                features: correlation_v2::extract_features(&bus, pid, generation),
+                feature_names: &correlation_v2::FEATURE_NAMES,
+            };
+            serde_json::to_writer(&mut out, &row)?;
+            out.write_all(b"\n")?;
+            summary.vectors += 1;
+        }
+    }
+    Ok(summary)
+}
+
 /// What a read of a capture saw.
 struct Capture {
     /// The exec, connect, file-open and network-flow events, in file order.
@@ -346,6 +417,13 @@ pub fn capture_lines(mut input: impl BufRead) -> impl Iterator<Item = std::io::R
 }
 
 fn read_capture(input: impl BufRead) -> Result<Capture, ExportError> {
+    read_capture_filtered(input, correlation::is_modeled)
+}
+
+fn read_capture_filtered(
+    input: impl BufRead,
+    keep: fn(&Event) -> bool,
+) -> Result<Capture, ExportError> {
     let mut capture = Capture {
         modeled: Vec::new(),
         events: 0,
@@ -361,7 +439,7 @@ fn read_capture(input: impl BufRead) -> Result<Capture, ExportError> {
             continue;
         };
         capture.events += 1;
-        if correlation::is_modeled(&event) {
+        if keep(&event) {
             capture.modeled.push(event);
         }
     }
@@ -668,6 +746,7 @@ pub fn names() -> Value {
     json!({
         "cmdline": cmdline::FEATURE_NAMES,
         "correlation": correlation::FEATURE_NAMES,
+        "correlation_v2": correlation_v2::FEATURE_NAMES,
         "t1": t1::FEATURE_NAMES,
         "lineage": lineage::FEATURE_NAMES,
         "rarity": rarity::FEATURE_NAMES,

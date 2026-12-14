@@ -218,6 +218,13 @@ impl Forest {
         self.head.is_some()
     }
 
+    /// `true` when the model uses the additive tree-ensemble score head (gradient boosting)
+    /// rather than an Isolation Forest.
+    #[must_use]
+    pub fn is_additive(&self) -> bool {
+        matches!(self.head, Some(ScoreHead::Additive { .. }))
+    }
+
     /// The model's `scores` output for `x`, computed from the tree walk and the constants read
     /// back out of the graph, so no ONNX runtime is needed. For the isolation-forest shape this
     /// is sklearn's `IsolationForest.decision_function`; for the additive shape it is the base

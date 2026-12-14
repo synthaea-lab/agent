@@ -526,6 +526,39 @@ fn update_belief_with_ml_returns_the_strongest_ml_term_not_the_last_one() {
 }
 
 #[test]
+fn update_belief_with_ml_and_alert_emits_bayes_immediately_when_crossing() {
+    use crate::bayes::BAYES_THRESHOLD;
+
+    let mut engine = CorrelationEngine::new();
+    // Normal path + quick external connect raises log_odds without crossing BAYES_THRESHOLD.
+    let alerts = engine.on_event(exec_event(610, 0));
+    assert!(!alerts.iter().any(|a| a.technique == "BAYES"));
+    let alerts = engine.on_event(connect_event_external(610, 100_000_000));
+    assert!(!alerts.iter().any(|a| a.technique == "BAYES"));
+
+    let before = engine.belief_for_pid(610).unwrap().log_odds;
+    assert!(before <= BAYES_THRESHOLD);
+
+    // An ML term that tips log_odds over BAYES_THRESHOLD emits BAYES immediately.
+    let boost = (BAYES_THRESHOLD - before) + 0.25;
+    let (terms, alert) = engine
+        .update_belief_with_ml_and_alert(610, None, boost)
+        .unwrap();
+    assert!(terms.log_odds > BAYES_THRESHOLD);
+    assert_eq!(
+        alert.as_ref().map(|a| a.technique),
+        Some("BAYES"),
+        "crossing BAYES_THRESHOLD via ML must emit immediately"
+    );
+
+    // A second call at the same level must not double-alert.
+    let (_, second_alert) = engine
+        .update_belief_with_ml_and_alert(610, None, boost)
+        .unwrap();
+    assert!(second_alert.is_none());
+}
+
+#[test]
 fn belief_terms_add_up_to_the_log_odds() {
     let mut engine = CorrelationEngine::new();
     engine.on_event(exec_event_suspicious(603, 50, 0));

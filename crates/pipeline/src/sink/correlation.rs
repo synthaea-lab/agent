@@ -118,7 +118,7 @@ fn ml_evidence(
     match scorer.score(engine.bus(), pid, generation) {
         Ok(score) => score.map(|score| MlEvidence {
             score,
-            llr: ml::score_to_llr(score),
+            llr: scorer.score_to_llr_calibrated(score),
         }),
         Err(ml::ScorerError::FeatureOutOfBounds {
             feature,
@@ -191,7 +191,7 @@ impl DetectionSink {
     /// when it raised nothing.
     pub(super) fn correlate(&self, event: &Event) {
         let mut engine = self.correlator.lock_recovering();
-        let alerts = engine.on_event(event.clone());
+        let mut alerts = engine.on_event(event.clone());
 
         let pid = event.meta().pid;
         let generation = event.meta().process_generation;
@@ -199,19 +199,24 @@ impl DetectionSink {
             && self.ml_throttle.lock_recovering().should_score(event)
             && let Some(evidence) = ml_evidence(scorer, &engine, pid, generation)
         {
-            match engine.update_belief_with_ml(pid, generation, evidence.llr) {
-                Ok(terms) => tracing::debug!(
-                    pid,
-                    generation,
-                    comm = %event.meta().comm,
-                    score = evidence.score,
-                    llr = evidence.llr,
-                    log_odds = terms.log_odds,
-                    behavior = terms.behavior,
-                    ml_term = terms.ml,
-                    rarity = terms.rarity,
-                    "ML evidence folded into the belief"
-                ),
+            match engine.update_belief_with_ml_and_alert(pid, generation, evidence.llr) {
+                Ok((terms, bayes_alert)) => {
+                    tracing::debug!(
+                        pid,
+                        generation,
+                        comm = %event.meta().comm,
+                        score = evidence.score,
+                        llr = evidence.llr,
+                        log_odds = terms.log_odds,
+                        behavior = terms.behavior,
+                        ml_term = terms.ml,
+                        rarity = terms.rarity,
+                        "ML evidence folded into the belief"
+                    );
+                    if let Some(alert) = bayes_alert {
+                        alerts.push(alert);
+                    }
+                }
                 // Either `MlUpdateError` means the score has no belief to land on, not a
                 // failure: `UnknownPid` when the pid has no event on the bus (`on_event`
                 // skips event types the engine does not correlate), `NoBelief` for an
