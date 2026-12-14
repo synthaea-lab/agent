@@ -1,6 +1,8 @@
-//! On-device ML scoring: scores an Isolation Forest (ONNX) by walking its trees
+//! On-device ML scoring: scores a tree model (ONNX) by walking its trees
 //! ([`Forest::score`]) and pairs every score with the per-feature attribution from
 //! [`crate::forest`], so a detection is never a bare number (`docs/detection/ml.md`).
+//! Both score shapes are read: an Isolation Forest and an additive tree ensemble (see
+//! [`crate::forest`]). Both are decision-style, negative is anomalous.
 //!
 //! A model is loaded as data from the update channel, never embedded
 //! ([`CmdlineScorer::from_onnx_bytes`]). The ONNX file is the exchange format with the

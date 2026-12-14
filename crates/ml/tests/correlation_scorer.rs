@@ -12,7 +12,7 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use event_window::EventBus;
-use ml::CorrelationScorer;
+use ml::{CorrelationScorer, ScorerError};
 use schema::{ConnectEvent, Event, EventMeta, ExecEvent, FileOpenEvent, User};
 use serde_json::Value;
 
@@ -174,6 +174,47 @@ fn wrong_feature_arity_is_rejected() {
     // (8 features) must fail at load, not mis-score silently.
     let model = std::fs::read(fixture_path("cmdline_scorer.onnx")).unwrap();
     assert!(CorrelationScorer::from_onnx_bytes(&model).is_err());
+}
+
+#[test]
+fn the_additive_model_loads_only_with_eight_features() {
+    // An additive ensemble (one TreeEnsembleRegressor, `scores` its output) declaring the
+    // 8-column input this extractor produces: it loads, with or without metadata.
+    let model = std::fs::read(fixture_path("additive_gbm_tiny.onnx")).unwrap();
+    assert!(CorrelationScorer::from_onnx_bytes(&model).is_ok());
+    let metadata = br#"{"threshold": -0.05}"#;
+    assert!(CorrelationScorer::from_onnx_bytes_with_metadata(&model, Some(metadata)).is_ok());
+    // The same graph declaring 7 columns is refused on feature arity.
+    let narrow = with_input_width(&model, 7);
+    assert!(matches!(
+        CorrelationScorer::from_onnx_bytes(&narrow),
+        Err(ScorerError::FeatureArity {
+            model: 7,
+            extractor: 8
+        })
+    ));
+}
+
+/// The fixture with its input `X` declared `width` columns wide. The graph declares `X` as
+/// `[N, 8]`: the second dimension is `dim { dim_value: 8 }`, bytes `0a 02 08 08`, which occurs
+/// once in the file, and the width is its last byte.
+fn with_input_width(model: &[u8], width: u8) -> Vec<u8> {
+    let pattern = [0x0a, 0x02, 0x08, 0x08];
+    let hits: Vec<usize> = model
+        .windows(pattern.len())
+        .enumerate()
+        .filter(|(_, w)| *w == pattern)
+        .map(|(at, _)| at)
+        .collect();
+    let [at] = hits.as_slice() else {
+        panic!(
+            "expected one declaration of X's width, found {}",
+            hits.len()
+        );
+    };
+    let mut patched = model.to_vec();
+    patched[at + pattern.len() - 1] = width;
+    patched
 }
 
 #[test]

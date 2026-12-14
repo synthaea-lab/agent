@@ -1,6 +1,6 @@
-//! On-device behaviour scoring (T2): runs the correlation Isolation Forest (ONNX)
-//! over a pid's [`crate::features::correlation`] vector and turns the anomaly score into a
-//! log-odds term for the correlator's Bayesian belief state.
+//! On-device behaviour scoring (T2): runs the correlation model (ONNX: an Isolation Forest
+//! or an additive tree ensemble) over a pid's [`crate::features::correlation`] vector and
+//! turns the anomaly score into a log-odds term for the correlator's Bayesian belief state.
 //!
 //! Distinct from [`super::CmdlineScorer`] (T0) in every axis that matters
 //! (2026-08-27 decision, `docs/detection/correlation.md`):

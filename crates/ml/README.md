@@ -1,7 +1,8 @@
 # ml
 
 On-device machine learning for the agent: feature extraction from `schema` events and
-Isolation Forest scoring, computed in Rust from the trees of the exported ONNX model.
+Isolation Forest and additive tree-ensemble scoring, computed in Rust from the trees of the
+exported ONNX model.
 The models are trained, calibrated and exported by
 [synthaea-lab/ml](https://github.com/synthaea-lab/ml) and loaded from disk at start-up; a
 missing or invalid model leaves the agent running without ML evidence.
