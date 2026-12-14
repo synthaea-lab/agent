@@ -178,11 +178,7 @@ fn is_external_ip(addr: IpAddr) -> bool {
 /// Extracts the 31-feature T2 v2 correlation vector for `(pid, generation)` over the
 /// bus's current window, in [`FEATURE_NAMES`] order.
 #[must_use]
-pub fn extract_features(
-    bus: &EventBus,
-    pid: u32,
-    generation: Option<u64>,
-) -> [f32; FEATURE_COUNT] {
+pub fn extract_features(bus: &EventBus, pid: u32, generation: Option<u64>) -> [f32; FEATURE_COUNT] {
     let events: Vec<&Event> = bus
         .events_for_pid(pid, generation)
         .filter(|e| is_modeled(e))
@@ -403,7 +399,10 @@ mod tests {
     fn meta(pid: u32, ts_ns: u64, comm: &str) -> EventMeta {
         EventMeta {
             pid,
-            user: User::Unix { uid: 1000, gid: 1000 },
+            user: User::Unix {
+                uid: 1000,
+                gid: 1000,
+            },
             timestamp_ns: ts_ns,
             comm: comm.into(),
             ..schema::fixtures::meta()
