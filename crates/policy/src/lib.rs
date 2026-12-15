@@ -366,6 +366,26 @@ pub fn image_is_package_manager(image: Option<&str>) -> bool {
     PACKAGE_MANAGER_IMAGE_NAMES.contains(&name) || lower.starts_with(APT_METHODS_DIR)
 }
 
+/// APT's front ends, a subset of [`PACKAGE_MANAGER_IMAGE_NAMES`]: the images that run the
+/// commands APT's configuration names (`DPkg::Pre-Invoke`, `DPkg::Post-Invoke`,
+/// `APT::Update::Pre-Invoke`, …, from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or `-o`) as their own
+/// children, through `sh -c`. dpkg, which they run to install, is not one: its children are a
+/// package's maintainer scripts.
+const APT_FRONT_END_IMAGE_NAMES: &[&str] = &["apt", "apt-get", "aptitude"];
+
+/// Whether `image` is an APT front end ([`APT_FRONT_END_IMAGE_NAMES`]) that is a genuine
+/// package manager by [`image_is_package_manager`] (trusted system path, no `..`). Its child
+/// may be an APT hook, a command configuration names, rather than package code: the `rules`
+/// crate's persistence gate does not exempt a write whose nearest package-manager ancestor is
+/// one of these.
+#[must_use]
+pub fn image_is_apt_front_end(image: Option<&str>) -> bool {
+    image_is_package_manager(image)
+        && image.is_some_and(|path| {
+            APT_FRONT_END_IMAGE_NAMES.contains(&file_name(&path.to_ascii_lowercase()))
+        })
+}
+
 /// Interpreters that host a first-party package manager run as a script or module: Node.js
 /// (`npm`) and Python (`pip`). The interpreter's own image is generic — it runs any code —
 /// so it is recognised as a package manager only together with the first-party entry point
@@ -783,7 +803,27 @@ mod login_session_tests {
 
 #[cfg(test)]
 mod package_manager_tests {
-    use super::image_is_package_manager;
+    use super::{image_is_apt_front_end, image_is_package_manager};
+
+    #[test]
+    fn only_a_genuine_apt_front_end_is_one() {
+        for image in ["/usr/bin/apt", "/usr/bin/apt-get", "/usr/bin/aptitude"] {
+            assert!(image_is_apt_front_end(Some(image)), "{image}");
+        }
+        for image in [
+            // dpkg installs; its children are maintainer scripts, not hooks.
+            "/usr/bin/dpkg",
+            "/usr/bin/apt-key",
+            "/usr/lib/apt/methods/http",
+            "/usr/bin/dnf",
+            // A masquerade is not a package manager at all.
+            "/tmp/apt-get",
+            "/usr/../tmp/apt",
+        ] {
+            assert!(!image_is_apt_front_end(Some(image)), "{image}");
+        }
+        assert!(!image_is_apt_front_end(None));
+    }
 
     #[test]
     fn a_package_manager_at_a_trusted_system_path_is_recognised() {

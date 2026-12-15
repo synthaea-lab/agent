@@ -22,6 +22,11 @@ const SYSTEMD_SERVICE: &str = "T1543.002";
 /// `--on-calendar`, as root and as a user) was reported as T1543.002 (debian12, 2026-12-04).
 const SYSTEMD_TIMER: &str = "T1053.006";
 const SSH_AUTHORIZED_KEYS: &str = "T1098.004";
+/// T1546.016, Event Triggered Execution: Installer Packages. APT runs the commands its
+/// configuration names (`DPkg::Pre-Invoke`, `DPkg::Post-Invoke`, `APT::Update::Pre-Invoke`,
+/// …) as root, through `sh -c`, on every run, including the unattended ones `apt-daily.timer`
+/// starts. Elastic's persistence primer files APT hooks under this technique.
+const INSTALLER_PACKAGES: &str = "T1546.016";
 /// The paths added with the macOS sensor (#32) keep the original tag until their
 /// mapping is confirmed on that side (#495).
 const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
@@ -31,7 +36,10 @@ const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
 /// write many of these on every upgrade of the package that owns the file (a PAM module, a
 /// vendor unit, `/etc/skel/.bashrc`), so `RuleState` reports a write only when the writer's
 /// lineage holds no package manager (`RuleState::check_persistence_write`). A malicious
-/// package installs through that same path: that is T1546.016, not watched here. Windows Run
+/// package installs through that same path: that is T1546.016, not watched here. An APT hook
+/// is T1546.016 too, and is watched: its configuration file below, and the hook's own writes,
+/// which `RuleState` does not exempt when the nearest package manager above the writer is an
+/// APT front end rather than dpkg. Windows Run
 /// keys are registry writes, read by [`crate::registry_autostart`]. The system binary directories (T1554)
 /// are matched by segments after this list ([`SYSTEM_BINARY_DIRECTORIES`]).
 const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
@@ -50,6 +58,11 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (CRON, "/etc/cron.weekly/"),
     (CRON, "/etc/cron.monthly/"),
     (CRON, "/var/spool/cron/"),
+    // anacron's table: each line names a command and a period in days, run as root. RHEL's
+    // cronie-anacron starts anacron from `/etc/cron.hourly/0anacron`; Debian's anacron package
+    // from `/etc/cron.d/anacron` and `anacron.timer`. A job added there needs no write under
+    // any cron directory above. `/var/spool/anacron/` holds only timestamps, not jobs.
+    (CRON, "/etc/anacrontab"),
     (SYSTEMD_SERVICE, "/etc/systemd/system/"),
     // A key added there logs in without a password. The substring also covers
     // `authorized_keys2`, which sshd reads by default too. A key file replaced by a
@@ -106,6 +119,14 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (BOOT_OR_LOGON_INITIALIZATION_SCRIPTS, "/init.d/"),
     // `/etc/sudoers`, `/etc/sudoers.d/` and visudo's `/etc/sudoers.tmp`.
     (SUDO, "/etc/sudoers"),
+    // APT's configuration: the `apt.conf` file and, through the same substring, every file of
+    // `/etc/apt/apt.conf.d/` (as `/etc/ld.so.conf` covers `ld.so.conf.d/`). A hook declared
+    // there runs as root at the next `apt`/`apt-get` run. dpkg writes the files packages ship
+    // (`20listchanges`, `50unattended-upgrades`) as `.dpkg-new`, under its own lineage, which
+    // `RuleState` exempts; an administrator's own file (a proxy setting) is reported, like an
+    // edit of `/etc/sudoers`. A hook given on the command line (`-o`) or in a file `APT_CONFIG`
+    // names writes nothing here: its writes are what `RuleState` reports.
+    (INSTALLER_PACKAGES, "/etc/apt/apt.conf"),
 ];
 
 const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";

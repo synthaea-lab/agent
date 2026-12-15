@@ -127,8 +127,8 @@ the exclusion, because a sensor limitation is not evidence of masquerade.
 
 ### Linux package-management false positives
 
-Installing a package is routine administration, and three of its steps look like attacker
-behaviour to a single-event rule. All three exclusions below are keyed on the **image path**,
+Installing a package is routine administration, and four of its steps look like attacker
+behaviour to a single-event rule. All four exclusions below are keyed on the **image path**,
 never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update`,
 `benign-apt-install`, debian12, 2026-11-30):
 
@@ -173,11 +173,53 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   `dpkg → <maintainer-script shell> → base64` install path). Keying on the image, not `comm`,
   makes it anti-spoof: a `prctl(PR_SET_NAME, "dpkg")`, a renamed copy under `/tmp`, or an unknown
   parent image does not grant the suppression, and an attacker cannot forge their parent's
-  `/proc/<pid>/exe` nor make their stager a child of a genuine apt helper. The `encoded-stager`
+  `/proc/<pid>/exe`. With root, though, a command can be a child of a genuine `apt-get`: an APT
+  hook (next item) is exactly that, and this gate still exempts its `base64 -d`. The `encoded-stager`
   and `argv` scenarios (a `base64 … | sh` and an `sh -c '… | base64 -d'` from a scenario shell)
   keep firing T1059.004, because their parent is a shell, never an apt process. The
   complementary, non-deterministic signal stays the ML model's (`threat-model.md`); demoting this
   heuristic to belief-evidence is the roadmap's longer-term path.
+- **A persistence write by a package install.** dpkg writes `<file>.dpkg-new` for every
+  configuration file a package ships (`/etc/skel/.bashrc`, a PAM module, a vendor unit, a cron
+  job, a file of `/etc/apt/apt.conf.d/`), and its maintainer scripts write from inside its tree
+  (`dpkg → sh <postinst> → cp`). [`RuleState::check_persistence_write`](../../crates/rules/src/state.rs)
+  drops the alert when the nearest package manager on the writer's recorded lineage, read by
+  image at a trusted system path, is the writer itself or is not an APT front end. An APT front
+  end (`apt`, `apt-get`, `aptitude`:
+  [`policy::image_is_apt_front_end`](../../crates/policy/src/lib.rs)) above the writer is not
+  enough. It runs the commands APT's configuration names (`DPkg::Pre-Invoke`,
+  `DPkg::Post-Invoke`, `APT::Update::Pre-Invoke`, from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or
+  `-o`) as its own children, through `sh -c`, so a root user's hook that writes `/etc/cron.d/x`
+  used to inherit the exemption of a genuine apt run (audit, 2026-12-15). A package's own writes
+  come through dpkg, which the front end runs, so their walk meets dpkg first: `apt-get → dpkg →
+  <postinst shell> → cp` stays silent. The hook's declaration is watched as well, see
+  [Linux persistence locations](#linux-persistence-locations). rpm-based managers (dnf, yum,
+  zypper) run scriptlets in their own process tree, with no dpkg-like boundary to tell a
+  scriptlet from a plugin's command, so they keep the plain exemption; their plugin hooks
+  (`/etc/dnf/plugins/`, the `post-transaction-actions` plugin) are neither watched nor separated,
+  which is open. The `apt-hook-persistence` scenario runs the hook shape;
+  `benign-apt-install` is the package shape that must stay silent.
+
+### Linux persistence locations
+
+A write-intent open or a rename into a known persistence location raises the location's
+technique (`PERSISTENCE_PATH_PATTERNS` in
+[`persistence.rs`](../../crates/rules/src/stateless/persistence.rs)), subject to the
+package-install gate above. The path is read lexically first (`.`, `..`, repeated `/` and the
+`/proc/<pid>/root/` aliases resolved, [`lexical_path.rs`](../../crates/rules/src/lexical_path.rs)),
+so a spelling the kernel resolves into a location matches it. The cron family (T1053.003) is
+every place a cron daemon reads a job from: `/etc/cron.d/`, `/etc/crontab`, the run-parts
+directories `/etc/cron.{hourly,daily,weekly,monthly}/`, the user crontabs under
+`/var/spool/cron/`, and `/etc/anacrontab`, anacron's table, which RHEL's cronie-anacron (from
+`/etc/cron.hourly/0anacron`) and Debian's anacron package (from `/etc/cron.d/anacron` and
+`anacron.timer`) run as root (audit, 2026-12-15: no entry until then). `/var/spool/anacron/`
+holds timestamps, not jobs, and is not watched. APT's configuration, `/etc/apt/apt.conf` and, by
+the same substring, every file of `/etc/apt/apt.conf.d/`, is T1546.016 (Installer Packages,
+where Elastic's Linux persistence primer files APT hooks): a hook declared there runs as root at
+every `apt`/`apt-get` run, including the unattended ones `apt-daily.timer` starts. A hook given
+with `-o` or in a file `APT_CONFIG` names writes nothing there; its own writes are what the gate
+above no longer exempts. An administrator's own file there (a proxy setting) is reported, like an
+edit of `/etc/sudoers`.
 
 ### Linux account-service false positive
 

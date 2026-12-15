@@ -967,24 +967,54 @@ impl RuleState {
     /// ([`crate::recon`]), with one-shot shell wrappers collapsed, so both `apt-get → sh -c
     /// → base64` and `dpkg → <postinst shell> → base64` resolve to the package manager,
     /// while the attack shapes (`base64 … | sh` and `sh -c '… | base64 -d'` from a scenario
-    /// shell) never do. An attacker cannot make their payload a descendant of a genuine apt
-    /// transaction, nor forge an ancestor's image path. Bounded by
+    /// shell) never do. An attacker cannot forge an ancestor's image path. With root, though,
+    /// a payload can be a descendant of a genuine apt transaction: an APT hook
+    /// (`DPkg::Pre-Invoke`, `APT::Update::Pre-Invoke`) is a command `apt-get` runs as its own
+    /// child. The persistence gate therefore uses the narrower
+    /// [`Self::persistence_write_from_package_install`]; the other gates keep this walk.
+    /// Bounded by
     /// [`PACKAGE_MANAGER_ANCESTRY_DEPTH`]; a process the rules never saw exec'd (started
     /// before the agent, or whose exec the ring buffer dropped) has no recorded lineage and
     /// ends the walk — the direct-parent check above is what then carries the decision.
     fn lineage_rooted_in_package_manager(&self, lineage: crate::recon::Lineage) -> bool {
+        self.nearest_package_manager(lineage).is_some()
+    }
+
+    /// The nearest genuine package manager on the recorded lineage from `lineage` upward
+    /// ([`Self::lineage_rooted_in_package_manager`]'s walk): how many hops above the start it
+    /// is (0 for the process itself), and its image.
+    fn nearest_package_manager(&self, lineage: crate::recon::Lineage) -> Option<(usize, &str)> {
         let mut ancestor = Some(lineage);
-        for _ in 0..PACKAGE_MANAGER_ANCESTRY_DEPTH {
-            let Some((pid, generation)) = ancestor else {
-                return false;
-            };
+        for depth in 0..PACKAGE_MANAGER_ANCESTRY_DEPTH {
+            let (pid, generation) = ancestor?;
             let image = PidFact::current(&self.pid_image_path, pid, generation);
             if crate::stateless::image_is_package_manager(image) {
-                return true;
+                return image.map(|image| (depth, image));
             }
             ancestor = crate::recon::ExecLineage::current(self.exec_lineage.peek(&pid), generation);
         }
-        false
+        None
+    }
+
+    /// Whether a persistence write is a package install's, for
+    /// [`Self::check_persistence_write`]: the writer is a package manager itself, or the
+    /// nearest package manager above it ([`Self::nearest_package_manager`]) is not an APT front
+    /// end (`apt`, `apt-get`, `aptitude`: [`policy::image_is_apt_front_end`]).
+    ///
+    /// A front end above the writer is not enough, because it runs the commands APT's
+    /// configuration names (`DPkg::Pre-Invoke`, `DPkg::Post-Invoke`, `APT::Update::Pre-Invoke`,
+    /// from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or `-o`) as its own children: a hook that
+    /// writes `/etc/cron.d/x` is a descendant of a genuine apt transaction without being
+    /// package code. A package's files and maintainer scripts come from dpkg, which the front
+    /// end runs, so their walk meets dpkg first and stays exempt
+    /// (`apt-get → dpkg → <postinst shell> → cp`). rpm-based managers run scriptlets in their
+    /// own process tree with no dpkg-like boundary, so dnf, yum and zypper keep the exemption;
+    /// their plugin hooks are not separated here.
+    fn persistence_write_from_package_install(&self, lineage: crate::recon::Lineage) -> bool {
+        self.nearest_package_manager(lineage)
+            .is_some_and(|(depth, image)| {
+                depth == 0 || !policy::image_is_apt_front_end(Some(image))
+            })
     }
 
     /// T1134.004 — Parent PID Spoofing, gated on the true creator's image so a
@@ -1431,12 +1461,15 @@ impl RuleState {
     /// the writer is a package manager or runs under one: dpkg unpacks `<file>.dpkg-new`
     /// itself (`/etc/skel/.bashrc`, a PAM module, a vendor unit, on every upgrade), and a
     /// maintainer script (`dpkg → sh → pam-auth-update`) writes from inside its tree. Read by
-    /// image along the recorded lineage ([`Self::lineage_rooted_in_package_manager`]),
-    /// starting at the writer itself, never by `comm`. A writer whose exec the rules never saw
-    /// has no recorded image and is reported.
+    /// image along the recorded lineage ([`Self::persistence_write_from_package_install`]),
+    /// starting at the writer itself, never by `comm`. An APT hook, a command `apt-get` runs as
+    /// its own child, is not exempt. A writer whose exec the rules never saw has no recorded
+    /// image and is reported.
     fn check_persistence_write(&self, event: &FileOpenEvent) -> Option<Alert> {
         let alert = crate::stateless::check_persistence_write(event)?;
-        if self.lineage_rooted_in_package_manager((event.meta.pid, event.meta.process_generation)) {
+        if self
+            .persistence_write_from_package_install((event.meta.pid, event.meta.process_generation))
+        {
             return None;
         }
         // dracut assembles the image's root under `<tmp>/dracut.<id>/initramfs/`: every unit,

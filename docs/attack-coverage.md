@@ -215,6 +215,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1546.011 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1546.012 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1546.015 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
+| T1546.016 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1547.002 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.003 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.004 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
