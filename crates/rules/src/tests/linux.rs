@@ -1196,6 +1196,99 @@ fn a_maintainer_script_run_by_apt_get_through_dpkg_is_silent() {
 }
 
 #[test]
+fn a_hook_run_through_dpkg_or_rpm_given_a_command_alerts() {
+    // apt-get → sh -c → dpkg --post-invoke=… → sh -c → cp, and rpm --eval '%(…)' → sh: the
+    // nearest package manager runs the caller's command, not a package's.
+    for (image, comm, cmdline) in [
+        (
+            "/usr/bin/dpkg",
+            "dpkg",
+            "dpkg --post-invoke=cp /root/job /etc/cron.d/job --configure -a",
+        ),
+        (
+            "/usr/bin/rpm",
+            "rpm",
+            "rpm --eval %(cp /root/job /etc/cron.d/job)",
+        ),
+    ] {
+        let mut state = RuleState::new();
+        state.on_exec(&exec_with_image(
+            100,
+            1,
+            "apt-get",
+            "/usr/bin/apt-get",
+            "apt-get update",
+        ));
+        state.on_exec(&exec_with_image(101, 100, comm, image, cmdline));
+        state.on_exec(&exec_with_image(102, 101, "sh", "/bin/sh", "sh -c cp"));
+        let alerts = state.on_file_open(&write_by(102, "/etc/cron.d/job"));
+        assert!(raised(&alerts, "T1053.003"), "{cmdline}: {alerts:?}");
+    }
+}
+
+#[test]
+fn a_dpkg_without_a_command_on_its_line_keeps_the_exemption() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        101,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --force-confdef --configure -a",
+    ));
+    state.on_exec(&exec_with_image(
+        102,
+        101,
+        "sh",
+        "/bin/sh",
+        "/bin/sh /var/lib/dpkg/info/x.postinst configure",
+    ));
+    let alerts = state.on_file_open(&write_by(102, "/etc/cron.d/x"));
+    assert!(!raised(&alerts, "T1053.003"), "{alerts:?}");
+}
+
+#[test]
+fn an_apt_method_and_an_apt_front_end_itself_are_not_exempt() {
+    // A child of an APT method, and the front end's own write (a configuration-directed log or
+    // state path): neither is package code.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "apt-get",
+        "/usr/bin/apt-get",
+        "apt-get update",
+    ));
+    state.on_exec(&exec_with_image(
+        101,
+        100,
+        "gpgv",
+        "/usr/lib/apt/methods/gpgv",
+        "/usr/lib/apt/methods/gpgv",
+    ));
+    state.on_exec(&exec_with_image(102, 101, "sh", "/bin/sh", "sh -c x"));
+    let alerts = state.on_file_open(&write_by(102, "/etc/cron.d/x"));
+    assert!(raised(&alerts, "T1053.003"), "method child: {alerts:?}");
+    let alerts = state.on_file_open(&write_by(100, "/etc/profile.d/z.sh"));
+    assert!(raised(&alerts, "T1546.004"), "front end itself: {alerts:?}");
+}
+
+#[test]
+fn a_hook_declared_for_dpkg_or_rpm_is_t1546_016() {
+    for path in [
+        "/etc/dpkg/dpkg.cfg",
+        "/etc/dpkg/dpkg.cfg.d/99evil",
+        "/etc/rpm/macros",
+        "/etc/rpm/macros.evil",
+        "/root/.rpmmacros",
+    ] {
+        let alerts = all_file_open_alerts(&write_by(4242, path));
+        assert_eq!(alerts.len(), 1, "{path}: {alerts:?}");
+        assert_eq!(alerts[0].technique, "T1546.016", "{path}");
+    }
+}
+
+#[test]
 fn a_spoofed_dpkg_does_not_silence_a_persistence_write() {
     // A copy of dpkg under /tmp, with dpkg's comm: the walk keys on the image at a trusted
     // system path, so the write is reported.

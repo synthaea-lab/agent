@@ -127,6 +127,14 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     // edit of `/etc/sudoers`. A hook given on the command line (`-o`) or in a file `APT_CONFIG`
     // names writes nothing here: its writes are what `RuleState` reports.
     (INSTALLER_PACKAGES, "/etc/apt/apt.conf"),
+    // dpkg's own configuration, `dpkg.cfg` and every file of `dpkg.cfg.d/`: a
+    // `pre-invoke`/`post-invoke`/`status-logger` line there runs a command as dpkg's child at
+    // every run, under the exemption `RuleState` gives dpkg's tree.
+    (INSTALLER_PACKAGES, "/etc/dpkg/dpkg.cfg"),
+    // rpm's macro files, `/etc/rpm/macros` and `macros.*`, and root's `~/.rpmmacros`: a macro
+    // holding `%(…)` runs a shell command whenever rpm, or dnf through librpm, expands it.
+    (INSTALLER_PACKAGES, "/etc/rpm/macros"),
+    (INSTALLER_PACKAGES, "/.rpmmacros"),
 ];
 
 const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
@@ -158,12 +166,12 @@ const AT_OUTPUT_SPOOL: &str = "/var/spool/cron/atspool/";
 const AT_OUTPUT_DIR: &str = "spool";
 
 /// The at(1) job `path` schedules, if it is a job file of the queue.
-fn at_job_location(path: &str) -> Option<Option<(&'static str, &'static str)>> {
-    if path.starts_with(AT_OUTPUT_SPOOL) {
+fn at_job_location(path: &str, unresolved: bool) -> Option<Option<(&'static str, &'static str)>> {
+    if holds_location(path, AT_OUTPUT_SPOOL, unresolved) {
         return Some(None);
     }
     AT_JOB_SPOOLS.iter().find_map(|spool| {
-        let name = path.strip_prefix(spool)?;
+        let name = rooted_rest(path, spool, unresolved)?;
         Some(
             (!name.is_empty()
                 && !name.starts_with('.')
@@ -226,13 +234,14 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
     } else {
         normalized.clone()
     };
+    let unresolved = crate::lexical_path::through_unresolved_alias(&candidate);
     // Before the list: the at spool is under the cron spool, which the cron entry matches.
-    if let Some(at_job) = at_job_location(&candidate) {
+    if let Some(at_job) = at_job_location(&candidate, unresolved) {
         return at_job;
     }
     PERSISTENCE_PATH_PATTERNS
         .iter()
-        .find(|(_, pattern)| holds_location(&candidate, pattern))
+        .find(|(_, pattern)| holds_location(&candidate, pattern, unresolved))
         .copied()
         .map(|(technique, pattern)| {
             if technique == SYSTEMD_SERVICE && is_timer_unit_file(&candidate) {
@@ -249,25 +258,33 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
 /// Whether the normalized `path` is in the persistence location `pattern`. A pattern under
 /// `/etc/` or `/var/` names one place from the root, so it must start the path: the same
 /// segments inside a build or staging tree (`debian/pkg/etc/cron.d/x`, a `DESTDIR`, a
-/// debootstrap target) are not that place. macOS reports those directories under `/private`,
-/// which is accepted. The prefix still extends past the pattern on purpose: `/etc/ld.so.conf`
-/// covers `ld.so.conf.d/`, `/etc/sudoers` covers `sudoers.d/` and `sudoers.tmp`, and
-/// `/etc/crontab` covers the `.dpkg-new` an atomic save renames from, which
-/// [`check_persistence_rename`] needs to recognise. Any other pattern names a place wherever it
-/// is (`.bashrc`, `/lib/systemd/system/`, `/init.d/`) and matches anywhere in the path.
-fn holds_location(path: &str, pattern: &str) -> bool {
-    if pattern.starts_with("/etc/") || pattern.starts_with("/var/") {
-        path.starts_with(pattern)
-            || path
-                .strip_prefix(MACOS_PRIVATE)
-                .is_some_and(|rest| rest.starts_with(pattern))
-    } else {
-        path.contains(pattern)
-    }
+/// debootstrap target) are not that place. macOS reports those directories under `/private`
+/// (or `/System/Volumes/Data/private`), which is accepted. A path that continues below a
+/// working-directory or descriptor link (`unresolved`, see
+/// [`crate::lexical_path::through_unresolved_alias`]) is relative to a directory the rules
+/// cannot know, so the pattern is searched anywhere in it, as before anchoring. The prefix still
+/// extends past the pattern on purpose: `/etc/ld.so.conf` covers `ld.so.conf.d/`,
+/// `/etc/sudoers` covers `sudoers.d/` and `sudoers.tmp`, and `/etc/crontab` covers the
+/// `.dpkg-new` an atomic save renames from, which [`check_persistence_rename`] needs to
+/// recognise. Any other pattern names a place wherever it is (`.bashrc`,
+/// `/lib/systemd/system/`, `/init.d/`) and matches anywhere in the path.
+fn holds_location(path: &str, pattern: &str, unresolved: bool) -> bool {
+    rooted_rest(path, pattern, unresolved).is_some()
 }
 
-/// Where macOS keeps `/etc`, `/var` and `/tmp`, which are links into it.
-const MACOS_PRIVATE: &str = "/private";
+/// What follows `pattern` in `path`, by the matching [`holds_location`] describes.
+fn rooted_rest<'p>(path: &'p str, pattern: &str, unresolved: bool) -> Option<&'p str> {
+    if !(pattern.starts_with("/etc/") || pattern.starts_with("/var/")) || unresolved {
+        return path.split_once(pattern).map(|(_, rest)| rest);
+    }
+    MACOS_SYSTEM_PREFIXES
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix)?.strip_prefix(pattern))
+}
+
+/// The prefixes a rooted location may follow: none, and the macOS spellings of `/etc` and
+/// `/var` (links into `/private`, itself on the Data volume).
+const MACOS_SYSTEM_PREFIXES: &[&str] = &["", "/private", "/System/Volumes/Data/private"];
 
 /// Whether a file of a systemd unit directory defines or overrides a timer: `<name>.timer`, or
 /// a drop-in under `<name>.timer.d/`.
@@ -328,9 +345,15 @@ pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert>
     // Suppress only atomic in-place saves inside the same normalized parent directory
     // (e.g. `/etc/cron.d/.tmp` -> `/etc/cron.d/job`), never cross-directory renames from a
     // staging path that merely contains the same substring (`/tmp/etc/cron.d/x` -> `/etc/cron.d/x`).
-    let same_parent = crate::lexical_path::normalized_parent(&event.old_path)
-        .zip(crate::lexical_path::normalized_parent(&event.new_path))
-        .is_some_and(|(old_dir, new_dir)| old_dir == new_dir);
+    // A side reached through `/proc/<pid>/root` is never an in-place save, even when its
+    // normalized parent is the same: `/proc/<chrooted pid>/root/etc/cron.d/x` → `/etc/cron.d/x`
+    // moves a file staged in a chroot.
+    let through_alias = crate::lexical_path::crosses_proc_root_alias(&event.old_path)
+        || crate::lexical_path::crosses_proc_root_alias(&event.new_path);
+    let same_parent = !through_alias
+        && crate::lexical_path::normalized_parent(&event.old_path)
+            .zip(crate::lexical_path::normalized_parent(&event.new_path))
+            .is_some_and(|(old_dir, new_dir)| old_dir == new_dir);
     if same_parent
         && persistence_location(&event.old_path).is_some_and(|(_, from)| from == matched_pattern)
     {
@@ -872,12 +895,28 @@ mod persistence_lexical_path_tests {
             ("foo/../../etc/cron.d/evil", "T1053.003"),
             ("./.profile", "T1546.004"),
             ("../../../etc/anacrontab", "T1053.003"),
-            // macOS reports /etc and /var under /private.
+            // macOS reports /etc and /var under /private, possibly on the Data volume.
             (
                 "/private/etc/periodic/daily/999.evil",
                 "T1037.004/T1053.003",
             ),
             ("/private/var/at/tabs/root", "T1037.004/T1053.003"),
+            (
+                "/System/Volumes/Data/private/var/at/tabs/root",
+                "T1037.004/T1053.003",
+            ),
+            // A /proc root link is `/` even before a `..`.
+            ("/proc/self/root/../etc/cron.d/evil", "T1053.003"),
+            ("/proc/1/root/../var/spool/cron/crontabs/root", "T1053.003"),
+            ("/proc/self/root/../var/spool/at/a0001", "T1053.002"),
+            // Below a working-directory or descriptor link the base is unknown: the pattern is
+            // searched anywhere, as before anchoring.
+            ("/proc/1/cwd/etc/cron.d/evil", "T1053.003"),
+            ("/proc/self/cwd/etc/sudoers.d/evil", "T1548.003"),
+            ("/proc/42/task/43/cwd/etc/crontab", "T1053.003"),
+            ("/dev/fd/3/etc/cron.d/evil", "T1053.003"),
+            ("/proc/self/fd/3/etc/ld.so.preload", "T1574.006"),
+            ("/proc/1/cwd/var/spool/at/a0001", "T1053.002"),
         ];
         for (path, expected) in cases {
             let alert = check_persistence_write(&write_open(path))
@@ -908,6 +947,24 @@ mod persistence_lexical_path_tests {
             check_persistence_rename(&staged_bypass).is_some(),
             "cross-directory rename from /tmp/etc/cron.d/evil must not be suppressed"
         );
+
+        // Renames through a descriptor link, and from a chroot through its /proc root link.
+        for (old_path, new_path) in [
+            ("/tmp/x", "/proc/1/cwd/etc/cron.d/x"),
+            ("/proc/4242/root/etc/cron.d/x", "/etc/cron.d/x"),
+            ("/etc/cron.d/.x", "/proc/self/root/etc/cron.d/x"),
+        ] {
+            let rename = FileRenameEvent {
+                meta: meta(),
+                old_path: old_path.to_string(),
+                new_path: new_path.to_string(),
+                executable_path: None,
+            };
+            assert!(
+                check_persistence_rename(&rename).is_some(),
+                "{old_path} -> {new_path} must alert"
+            );
+        }
 
         // Atomic in-place save inside `/etc/cron.d/` still stays suppressed.
         let atomic_save = FileRenameEvent {

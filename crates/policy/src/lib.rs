@@ -386,6 +386,51 @@ pub fn image_is_apt_front_end(image: Option<&str>) -> bool {
         })
 }
 
+/// Whether `image` is one of APT's transport back ends ([`APT_METHODS_DIR`]) that is a genuine
+/// package manager by [`image_is_package_manager`]. A method fetches and verifies; it installs
+/// nothing, so nothing it runs is package code.
+#[must_use]
+pub fn image_is_apt_method(image: Option<&str>) -> bool {
+    image_is_package_manager(image)
+        && image.is_some_and(|path| path.to_ascii_lowercase().starts_with(APT_METHODS_DIR))
+}
+
+/// dpkg options that make it run a command of the caller's choosing as its own child
+/// (dpkg(1)): before and after its run, and once per status change.
+const DPKG_HOOK_OPTIONS: &[&str] = &["--pre-invoke", "--post-invoke", "--status-logger"];
+
+/// rpm options that run a command or expand macros of the caller's choosing (rpm(8)): a
+/// `%(…)` macro is a shell command, and `--pipe` pipes rpm's output into one.
+const RPM_HOOK_LONG_OPTIONS: &[&str] = &["--eval", "--define", "--macros", "--load", "--pipe"];
+/// The short forms of `--eval` and `--define`, alone or with their value attached.
+const RPM_HOOK_SHORT_OPTIONS: &[&str] = &["-E", "-D"];
+
+/// Whether the exec of the package manager `image` with the arguments `args` (after the
+/// program, case kept) is given a
+/// command to run on the command line: a dpkg `--pre-invoke`, `--post-invoke` or
+/// `--status-logger`, or an rpm `--eval`, `--define`, `--macros`, `--load`, `--pipe`, `-E` or
+/// `-D`. What such a package manager runs is the caller's, not a package's, so the `rules`
+/// crate's persistence gate does not exempt it. Matched on the image basename, like
+/// [`image_is_package_manager`].
+#[must_use]
+pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> bool {
+    let Some(path) = image.filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    let (long, short): (&[&str], &[&str]) = match file_name(&lower) {
+        "dpkg" => (DPKG_HOOK_OPTIONS, &[]),
+        "rpm" => (RPM_HOOK_LONG_OPTIONS, RPM_HOOK_SHORT_OPTIONS),
+        _ => return false,
+    };
+    args.iter().any(|arg| {
+        long.iter().any(|option| {
+            arg.strip_prefix(option)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        }) || short.iter().any(|option| arg.starts_with(option))
+    })
+}
+
 /// Interpreters that host a first-party package manager run as a script or module: Node.js
 /// (`npm`) and Python (`pip`). The interpreter's own image is generic — it runs any code —
 /// so it is recognised as a package manager only together with the first-party entry point
@@ -803,7 +848,58 @@ mod login_session_tests {
 
 #[cfg(test)]
 mod package_manager_tests {
-    use super::{image_is_apt_front_end, image_is_package_manager};
+    use super::{
+        argv_names_package_manager_hook, image_is_apt_front_end, image_is_apt_method,
+        image_is_package_manager,
+    };
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn an_apt_method_is_recognised_only_under_the_methods_directory() {
+        assert!(image_is_apt_method(Some("/usr/lib/apt/methods/gpgv")));
+        assert!(!image_is_apt_method(Some("/usr/bin/apt-get")));
+        assert!(!image_is_apt_method(Some("/tmp/usr/lib/apt/methods/http")));
+    }
+
+    #[test]
+    fn a_dpkg_or_rpm_given_a_command_to_run_is_a_hook() {
+        for (image, words) in [
+            (
+                "/usr/bin/dpkg",
+                &["--post-invoke=sh -c x", "--configure", "-a"][..],
+            ),
+            ("/usr/bin/dpkg", &["--pre-invoke", "x", "-i", "a.deb"][..]),
+            ("/usr/bin/dpkg", &["--status-logger=x", "-i", "a.deb"][..]),
+            ("/usr/bin/rpm", &["--eval", "%(id)"][..]),
+            ("/usr/bin/rpm", &["-E", "%(id)"][..]),
+            ("/usr/bin/rpm", &["-E%(id)"][..]),
+            ("/usr/bin/rpm", &["-D", "x %(id)", "-q", "bash"][..]),
+            ("/usr/bin/rpm", &["-qa", "--pipe", "sh"][..]),
+        ] {
+            assert!(
+                argv_names_package_manager_hook(Some(image), &args(words)),
+                "{words:?}"
+            );
+        }
+        for (image, words) in [
+            ("/usr/bin/dpkg", &["--configure", "-a"][..]),
+            ("/usr/bin/dpkg", &["--force-confdef", "-i", "a.deb"][..]),
+            ("/usr/bin/dpkg", &["--post-invokex"][..]),
+            ("/usr/bin/rpm", &["-qa"][..]),
+            ("/usr/bin/rpm", &["-Uvh", "a.rpm"][..]),
+            ("/usr/bin/apt-get", &["--eval"][..]),
+            // rpm's -e (erase) is not -E.
+            ("/usr/bin/rpm", &["-e", "bash"][..]),
+        ] {
+            assert!(
+                !argv_names_package_manager_hook(Some(image), &args(words)),
+                "{words:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_genuine_apt_front_end_is_one() {

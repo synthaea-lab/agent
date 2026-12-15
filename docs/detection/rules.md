@@ -184,40 +184,59 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   job, a file of `/etc/apt/apt.conf.d/`), and its maintainer scripts write from inside its tree
   (`dpkg → sh <postinst> → cp`). [`RuleState::check_persistence_write`](../../crates/rules/src/state.rs)
   drops the alert when the nearest package manager on the writer's recorded lineage, read by
-  image at a trusted system path, is the writer itself or is not an APT front end. An APT front
-  end (`apt`, `apt-get`, `aptitude`:
-  [`policy::image_is_apt_front_end`](../../crates/policy/src/lib.rs)) above the writer is not
-  enough. It runs the commands APT's configuration names (`DPkg::Pre-Invoke`,
-  `DPkg::Post-Invoke`, `APT::Update::Pre-Invoke`, from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or
-  `-o`) as its own children, through `sh -c`, so a root user's hook that writes `/etc/cron.d/x`
-  used to inherit the exemption of a genuine apt run (audit, 2026-12-15). A package's own writes
-  come through dpkg, which the front end runs, so their walk meets dpkg first: `apt-get → dpkg →
-  <postinst shell> → cp` stays silent. The hook's declaration is watched as well, see
-  [Linux persistence locations](#linux-persistence-locations). rpm-based managers (dnf, yum,
-  zypper) run scriptlets in their own process tree, with no dpkg-like boundary to tell a
-  scriptlet from a plugin's command, so they keep the plain exemption; their plugin hooks
-  (`/etc/dnf/plugins/`, the `post-transaction-actions` plugin) are neither watched nor separated,
-  which is open. The `apt-hook-persistence` scenario runs the hook shape;
-  `benign-apt-install` is the package shape that must stay silent.
+  image at a trusted system path and the writer itself included, installs packages and runs
+  only their code. Three kinds do not qualify, at any depth (audit, 2026-12-15):
+  - an APT front end (`apt`, `apt-get`, `aptitude`:
+    [`policy::image_is_apt_front_end`](../../crates/policy/src/lib.rs)). It runs the commands
+    APT's configuration names (`DPkg::Pre-Invoke`, `DPkg::Post-Invoke`,
+    `APT::Update::Pre-Invoke`, from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or `-o`) as its own
+    children, through `sh -c`, and its own configuration-directed writes are the caller's too.
+    A package's writes come through dpkg, which the front end runs, so their walk meets dpkg
+    first: `apt-get → dpkg → <postinst shell> → cp` stays silent;
+  - an APT method (`/usr/lib/apt/methods/`, [`policy::image_is_apt_method`](../../crates/policy/src/lib.rs)):
+    it fetches and verifies, and nothing it runs is package code;
+  - a dpkg or rpm given a command on its command line (dpkg `--pre-invoke`, `--post-invoke`,
+    `--status-logger`; rpm `--eval`, `--define`, `--macros`, `--load`, `--pipe`, `-E`, `-D`:
+    [`policy::argv_names_package_manager_hook`](../../crates/policy/src/lib.rs)), recorded at its
+    exec. A hook that reaches dpkg or rpm this way, from an APT hook or a shell, is the
+    caller's.
+
+  The declarations of those hooks are watched as well, see
+  [Linux persistence locations](#linux-persistence-locations): APT's configuration, dpkg's
+  `dpkg.cfg(.d)` and rpm's macro files. rpm-based managers (dnf, yum, zypper) run scriptlets in
+  their own process tree, with no dpkg-like boundary to tell a scriptlet from a plugin's
+  command, so they keep the exemption; their plugin hooks (`/etc/dnf/plugins/`, the
+  `post-transaction-actions` plugin) are neither watched nor separated, which is open. Under
+  apt-get, `dpkg-preconfigure`'s package configuration scripts are no longer exempt either; no
+  real one is known to write a persistence location. The `apt-hook-persistence` scenario runs
+  the APT hook shape; `benign-apt-install` is the package shape that must stay silent.
 
 ### Linux persistence locations
 
 A write-intent open or a rename into a known persistence location raises the location's
 technique (`PERSISTENCE_PATH_PATTERNS` in
 [`persistence.rs`](../../crates/rules/src/stateless/persistence.rs)), subject to the
-package-install gate above. The path is read lexically first (`.`, `..`, repeated `/` and the
-`/proc/<pid>/root/` aliases resolved, [`lexical_path.rs`](../../crates/rules/src/lexical_path.rs)),
-so a spelling the kernel resolves into a location matches it. A relative path, left only when
+package-install gate above. The path is read lexically first ([`lexical_path.rs`](../../crates/rules/src/lexical_path.rs)):
+`.`, `..` and repeated `/` resolved, and a `/proc/<pid>/root` link (also `self`, `thread-self`,
+`task/<tid>`) read as `/` where it is met, before any later `..`, so
+`/proc/self/root/../etc/cron.d/x` is `/etc/cron.d/x`. A path that continues below a link whose
+target the rules cannot know, a working directory (`/proc/<pid>/cwd/`) or a descriptor
+(`/proc/<pid>/fd/<n>/`, `/dev/fd/<n>/`), is relative to an unknown directory: there the
+patterns are searched anywhere in it, as for any pattern before anchoring. A symlink is not
+followed. A relative path, left only when
 the working directory was not resolved, is read from `/` when it climbs above its own start
 (`../../etc/cron.d/x`, `a/../../etc/cron.d/x`) or names a `.profile`, and stays relative
 otherwise, so `etc/cron.d/sample` in a build tree matches nothing. A location under `/etc/` or
-`/var/` must start the path (or follow macOS's `/private`): the same segments inside a build or
+`/var/` must start the path (or follow macOS's `/private` or `/System/Volumes/Data/private`): the same segments inside a build or
 staging tree (`debian/pkg/etc/cron.d/x`, a `DESTDIR`, a debootstrap target) are not that place,
 and a write there is not reported. Such a pattern still extends past its end, on purpose
 (`/etc/ld.so.conf` covers `ld.so.conf.d/`, `/etc/crontab` its `.dpkg-new`); the other patterns
 (`.bashrc`, `/lib/systemd/system/`, `/init.d/`) name a place wherever it is and match anywhere.
 A host process writing into a container's root filesystem through its overlay directory is no
-longer reported by this rule (audit, 2026-12-15); through `/proc/<pid>/root/` it still is. The
+longer reported by this rule (audit, 2026-12-15); through `/proc/<pid>/root/` it still is. A rename is
+taken for an in-place save, and not reported, only when both sides have the same normalized
+directory and neither went through a `/proc/<pid>/root` link: moving a file staged in a chroot,
+`/proc/<pid>/root/etc/cron.d/x` → `/etc/cron.d/x`, is reported. The
 cron family (T1053.003) is
 every place a cron daemon reads a job from: `/etc/cron.d/`, `/etc/crontab`, the run-parts
 directories `/etc/cron.{hourly,daily,weekly,monthly}/`, the user crontabs under
@@ -230,7 +249,10 @@ where Elastic's Linux persistence primer files APT hooks): a hook declared there
 every `apt`/`apt-get` run, including the unattended ones `apt-daily.timer` starts. A hook given
 with `-o` or in a file `APT_CONFIG` names writes nothing there; its own writes are what the gate
 above no longer exempts. An administrator's own file there (a proxy setting) is reported, like an
-edit of `/etc/sudoers`.
+edit of `/etc/sudoers`. The same holds for dpkg's own configuration, `/etc/dpkg/dpkg.cfg` and
+`dpkg.cfg.d/`, where a `post-invoke` line runs a command as dpkg's child at every run, and for
+rpm's macro files, `/etc/rpm/macros*` and `~/.rpmmacros`, where a `%(…)` macro runs a shell
+command whenever rpm, or dnf through librpm, expands it: both are T1546.016.
 
 ### Linux account-service false positive
 

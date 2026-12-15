@@ -121,6 +121,11 @@ pub struct RuleState {
     /// keeps, recomputed here because a detection engine must not depend on the correlator.
     /// LRU-bounded like `pid_image_path`.
     package_managers: BoundedMap<u32, Option<u64>>,
+    /// pid → the exec generation at which this pid's image was a genuine package manager given
+    /// a command to run on its command line (`policy::argv_names_package_manager_hook`: a dpkg
+    /// `--post-invoke`, an rpm `--eval`). What it runs is the caller's, so
+    /// [`Self::persistence_write_from_package_install`] does not exempt its tree.
+    hooked_package_managers: BoundedMap<u32, Option<u64>>,
     /// pid → generation of the processes of an initramfs build (Debian's, dracut): the builder's own exec,
     /// each exec whose exec-time parent image is the builder ([`crate::stateless::is_initramfs_builder`]), that parent
     /// itself (the script, or the forked subshell it runs `cp` from, which never execs), and every
@@ -253,6 +258,7 @@ impl RuleState {
             pid_comm: BoundedMap::new(PID_COMM_CAP),
             pid_image_path: BoundedMap::new(PID_COMM_CAP),
             package_managers: BoundedMap::new(PID_COMM_CAP),
+            hooked_package_managers: BoundedMap::new(PID_COMM_CAP),
             initramfs_tree: BoundedMap::new(PID_COMM_CAP),
             set_times: crate::settime::SetTimeQueue::default(),
             shadow_reads: crate::settime::ExecWaitQueue::default(),
@@ -980,16 +986,19 @@ impl RuleState {
         self.nearest_package_manager(lineage).is_some()
     }
 
-    /// The nearest genuine package manager on the recorded lineage from `lineage` upward
-    /// ([`Self::lineage_rooted_in_package_manager`]'s walk): how many hops above the start it
-    /// is (0 for the process itself), and its image.
-    fn nearest_package_manager(&self, lineage: crate::recon::Lineage) -> Option<(usize, &str)> {
+    /// The nearest genuine package manager on the recorded lineage from `lineage` upward, the
+    /// process itself included ([`Self::lineage_rooted_in_package_manager`]'s walk): its
+    /// incarnation and image.
+    fn nearest_package_manager(
+        &self,
+        lineage: crate::recon::Lineage,
+    ) -> Option<(crate::recon::Lineage, &str)> {
         let mut ancestor = Some(lineage);
-        for depth in 0..PACKAGE_MANAGER_ANCESTRY_DEPTH {
+        for _ in 0..PACKAGE_MANAGER_ANCESTRY_DEPTH {
             let (pid, generation) = ancestor?;
             let image = PidFact::current(&self.pid_image_path, pid, generation);
             if crate::stateless::image_is_package_manager(image) {
-                return image.map(|image| (depth, image));
+                return image.map(|image| ((pid, generation), image));
             }
             ancestor = crate::recon::ExecLineage::current(self.exec_lineage.peek(&pid), generation);
         }
@@ -997,24 +1006,38 @@ impl RuleState {
     }
 
     /// Whether a persistence write is a package install's, for
-    /// [`Self::check_persistence_write`]: the writer is a package manager itself, or the
-    /// nearest package manager above it ([`Self::nearest_package_manager`]) is not an APT front
-    /// end (`apt`, `apt-get`, `aptitude`: [`policy::image_is_apt_front_end`]).
+    /// [`Self::check_persistence_write`]: the nearest package manager on the writer's lineage
+    /// ([`Self::nearest_package_manager`], the writer itself included) is one that installs
+    /// packages and runs only their code.
     ///
-    /// A front end above the writer is not enough, because it runs the commands APT's
-    /// configuration names (`DPkg::Pre-Invoke`, `DPkg::Post-Invoke`, `APT::Update::Pre-Invoke`,
-    /// from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or `-o`) as its own children: a hook that
-    /// writes `/etc/cron.d/x` is a descendant of a genuine apt transaction without being
-    /// package code. A package's files and maintainer scripts come from dpkg, which the front
-    /// end runs, so their walk meets dpkg first and stays exempt
-    /// (`apt-get → dpkg → <postinst shell> → cp`). rpm-based managers run scriptlets in their
-    /// own process tree with no dpkg-like boundary, so dnf, yum and zypper keep the exemption;
-    /// their plugin hooks are not separated here.
+    /// Three kinds of package manager do not qualify, at any depth:
+    /// - an APT front end (`apt`, `apt-get`, `aptitude`: [`policy::image_is_apt_front_end`]).
+    ///   It runs the commands APT's configuration names (`DPkg::Pre-Invoke`,
+    ///   `APT::Update::Pre-Invoke`, from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or `-o`) as its
+    ///   own children, and its own configuration-directed writes are the caller's too. A
+    ///   package's files and maintainer scripts come from dpkg, which the front end runs, so
+    ///   their walk meets dpkg first (`apt-get → dpkg → <postinst shell> → cp`);
+    /// - an APT method ([`policy::image_is_apt_method`]): it fetches and verifies, and nothing
+    ///   it runs is package code;
+    /// - a dpkg or rpm given a command on its command line (`--post-invoke`, `--eval`, …:
+    ///   [`policy::argv_names_package_manager_hook`]), recorded at its exec. A hook declared in
+    ///   `dpkg.cfg.d/` or an rpm macro file is not on the command line: the write that declares
+    ///   it is a persistence location of its own.
+    ///
+    /// rpm-based managers run scriptlets in their own process tree, with no dpkg-like boundary,
+    /// so dnf, yum and zypper otherwise keep the exemption; their plugin hooks are not separated
+    /// here.
     fn persistence_write_from_package_install(&self, lineage: crate::recon::Lineage) -> bool {
-        self.nearest_package_manager(lineage)
-            .is_some_and(|(depth, image)| {
-                depth == 0 || !policy::image_is_apt_front_end(Some(image))
-            })
+        let Some(((pid, generation), image)) = self.nearest_package_manager(lineage) else {
+            return false;
+        };
+        let runs_callers_commands = policy::image_is_apt_front_end(Some(image))
+            || policy::image_is_apt_method(Some(image))
+            || self
+                .hooked_package_managers
+                .peek(&pid)
+                .is_some_and(|&recorded| same_incarnation(recorded, generation));
+        !runs_callers_commands
     }
 
     /// T1134.004 — Parent PID Spoofing, gated on the true creator's image so a
@@ -1098,6 +1121,17 @@ impl RuleState {
         // the running process's to rewrite; read later by the scan rules when a connect
         // arrives. A re-exec into a non-manager removes the pid, so only the incarnation
         // that is the package manager is shielded.
+        if policy::image_is_package_manager(Some(event.image_path.as_str()))
+            && policy::argv_names_package_manager_hook(
+                Some(event.image_path.as_str()),
+                &crate::recon::args_cased(event),
+            )
+        {
+            self.hooked_package_managers
+                .insert(event.meta.pid, generation);
+        } else {
+            self.hooked_package_managers.remove(&event.meta.pid);
+        }
         if policy::exec_is_package_manager(Some(event.resolved_image_path()), &event.argv) {
             self.package_managers.insert(event.meta.pid, generation);
         } else {
