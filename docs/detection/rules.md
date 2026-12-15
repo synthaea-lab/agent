@@ -207,7 +207,18 @@ technique (`PERSISTENCE_PATH_PATTERNS` in
 [`persistence.rs`](../../crates/rules/src/stateless/persistence.rs)), subject to the
 package-install gate above. The path is read lexically first (`.`, `..`, repeated `/` and the
 `/proc/<pid>/root/` aliases resolved, [`lexical_path.rs`](../../crates/rules/src/lexical_path.rs)),
-so a spelling the kernel resolves into a location matches it. The cron family (T1053.003) is
+so a spelling the kernel resolves into a location matches it. A relative path, left only when
+the working directory was not resolved, is read from `/` when it climbs above its own start
+(`../../etc/cron.d/x`, `a/../../etc/cron.d/x`) or names a `.profile`, and stays relative
+otherwise, so `etc/cron.d/sample` in a build tree matches nothing. A location under `/etc/` or
+`/var/` must start the path (or follow macOS's `/private`): the same segments inside a build or
+staging tree (`debian/pkg/etc/cron.d/x`, a `DESTDIR`, a debootstrap target) are not that place,
+and a write there is not reported. Such a pattern still extends past its end, on purpose
+(`/etc/ld.so.conf` covers `ld.so.conf.d/`, `/etc/crontab` its `.dpkg-new`); the other patterns
+(`.bashrc`, `/lib/systemd/system/`, `/init.d/`) name a place wherever it is and match anywhere.
+A host process writing into a container's root filesystem through its overlay directory is no
+longer reported by this rule (audit, 2026-12-15); through `/proc/<pid>/root/` it still is. The
+cron family (T1053.003) is
 every place a cron daemon reads a job from: `/etc/cron.d/`, `/etc/crontab`, the run-parts
 directories `/etc/cron.{hourly,daily,weekly,monthly}/`, the user crontabs under
 `/var/spool/cron/`, and `/etc/anacrontab`, anacron's table, which RHEL's cronie-anacron (from

@@ -159,11 +159,11 @@ const AT_OUTPUT_DIR: &str = "spool";
 
 /// The at(1) job `path` schedules, if it is a job file of the queue.
 fn at_job_location(path: &str) -> Option<Option<(&'static str, &'static str)>> {
-    if path.contains(AT_OUTPUT_SPOOL) {
+    if path.starts_with(AT_OUTPUT_SPOOL) {
         return Some(None);
     }
     AT_JOB_SPOOLS.iter().find_map(|spool| {
-        let (_, name) = path.split_once(spool)?;
+        let name = path.strip_prefix(spool)?;
         Some(
             (!name.is_empty()
                 && !name.starts_with('.')
@@ -215,12 +215,13 @@ fn system_binary_location(path: &str) -> Option<(&'static str, &'static str)> {
 /// and non-persistence traversals such as `/etc/cron.d/../hosts` do not false-positive.
 fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
     let normalized = crate::lexical_path::normalize_lexical_path(path);
-    // Only prepend `/` when an unresolved relative path explicitly traversed upward with
-    // `../` (e.g. `../../../etc/cron.d/evil`) or is bare `.profile`: arbitrary relative paths
-    // like `bin/foo` or `etc/cron.d/foo` inside a repo/build tree must NOT become rooted.
+    // A relative path reaches the rules only when the working directory was not resolved. It
+    // is rooted when it climbs above its own start (`../../etc/cron.d/x`, `./../x`,
+    // `a/../../x`: the kernel walks toward `/`) or names a `.profile` (`./.profile`), never
+    // otherwise: `bin/foo` or `etc/cron.d/sample` in a build tree stays relative.
     let candidate = if normalized.starts_with('/') {
         normalized.clone()
-    } else if path.starts_with("../") || path == ".profile" {
+    } else if crate::lexical_path::climbs_above_start(path) || normalized == ".profile" {
         format!("/{normalized}")
     } else {
         normalized.clone()
@@ -231,7 +232,7 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
     }
     PERSISTENCE_PATH_PATTERNS
         .iter()
-        .find(|(_, pattern)| candidate.contains(*pattern))
+        .find(|(_, pattern)| holds_location(&candidate, pattern))
         .copied()
         .map(|(technique, pattern)| {
             if technique == SYSTEMD_SERVICE && is_timer_unit_file(&candidate) {
@@ -244,6 +245,29 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
         // `system_binary_location` preserves its contract of never judging relative paths.
         .or_else(|| system_binary_location(&normalized))
 }
+
+/// Whether the normalized `path` is in the persistence location `pattern`. A pattern under
+/// `/etc/` or `/var/` names one place from the root, so it must start the path: the same
+/// segments inside a build or staging tree (`debian/pkg/etc/cron.d/x`, a `DESTDIR`, a
+/// debootstrap target) are not that place. macOS reports those directories under `/private`,
+/// which is accepted. The prefix still extends past the pattern on purpose: `/etc/ld.so.conf`
+/// covers `ld.so.conf.d/`, `/etc/sudoers` covers `sudoers.d/` and `sudoers.tmp`, and
+/// `/etc/crontab` covers the `.dpkg-new` an atomic save renames from, which
+/// [`check_persistence_rename`] needs to recognise. Any other pattern names a place wherever it
+/// is (`.bashrc`, `/lib/systemd/system/`, `/init.d/`) and matches anywhere in the path.
+fn holds_location(path: &str, pattern: &str) -> bool {
+    if pattern.starts_with("/etc/") || pattern.starts_with("/var/") {
+        path.starts_with(pattern)
+            || path
+                .strip_prefix(MACOS_PRIVATE)
+                .is_some_and(|rest| rest.starts_with(pattern))
+    } else {
+        path.contains(pattern)
+    }
+}
+
+/// Where macOS keeps `/etc`, `/var` and `/tmp`, which are links into it.
+const MACOS_PRIVATE: &str = "/private";
 
 /// Whether a file of a systemd unit directory defines or overrides a timer: `<name>.timer`, or
 /// a drop-in under `<name>.timer.d/`.
@@ -843,6 +867,17 @@ mod persistence_lexical_path_tests {
             (".profile", "T1546.004"),
             (".ssh/./authorized_keys", "T1098.004"),
             ("foo/../.bashrc", "T1546.004"),
+            // Climbing above the start, however spelled, roots the path (cwd unresolved).
+            ("./../etc/cron.d/evil", "T1053.003"),
+            ("foo/../../etc/cron.d/evil", "T1053.003"),
+            ("./.profile", "T1546.004"),
+            ("../../../etc/anacrontab", "T1053.003"),
+            // macOS reports /etc and /var under /private.
+            (
+                "/private/etc/periodic/daily/999.evil",
+                "T1037.004/T1053.003",
+            ),
+            ("/private/var/at/tabs/root", "T1037.004/T1053.003"),
         ];
         for (path, expected) in cases {
             let alert = check_persistence_write(&write_open(path))
@@ -886,8 +921,29 @@ mod persistence_lexical_path_tests {
         // Resolves to `/etc/hosts`, NOT inside `/etc/cron.d/`.
         assert!(check_persistence_write(&write_open("/etc/cron.d/../hosts")).is_none());
 
+        // A rooted location's segments inside a build or staging tree are not that location.
+        for staged in [
+            "/home/u/pkg/debian/cron/etc/cron.d/job",
+            "/var/tmp/rpmbuild/BUILDROOT/x/etc/crontab",
+            "/srv/chroot/etc/sudoers.d/admin",
+            "/home/u/src/x/var/spool/cron/crontabs/root",
+            "/home/u/src/x/var/spool/at/a0001",
+            "/opt/img/etc/apt/apt.conf.d/99x",
+        ] {
+            assert!(
+                check_persistence_write(&write_open(staged)).is_none(),
+                "{staged} is not a persistence location"
+            );
+        }
+
         // Relative build/repo paths must NOT falsely trigger T1554 or rooted persistence rules.
-        for safe_relative in ["bin/foo", "./bin/foo", "usr/bin/foo", "etc/cron.d/sample"] {
+        for safe_relative in [
+            "bin/foo",
+            "./bin/foo",
+            "usr/bin/foo",
+            "etc/cron.d/sample",
+            "a/b/../etc/cron.d/sample",
+        ] {
             assert!(
                 check_persistence_write(&write_open(safe_relative)).is_none(),
                 "relative path {safe_relative} must not false-positive"

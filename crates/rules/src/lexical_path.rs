@@ -18,6 +18,24 @@ pub(crate) fn lexical_segments(path: &str) -> Vec<&str> {
     segments
 }
 
+/// Whether reading the relative `path` lexically climbs above its own start: a `..` with no
+/// segment left to pop (`../x`, `./../x`, `a/../../x`). The kernel then resolves it above the
+/// unknown working directory, toward `/`.
+pub(crate) fn climbs_above_start(path: &str) -> bool {
+    let mut depth = 0usize;
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => match depth.checked_sub(1) {
+                Some(up) => depth = up,
+                None => return true,
+            },
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
 fn is_proc_pid_token(segment: &str) -> bool {
     segment == "self"
         || segment == "thread-self"
@@ -88,6 +106,24 @@ pub(crate) fn normalized_parent(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{absolute_segments, lexical_segments};
+
+    #[test]
+    fn a_relative_path_climbs_above_its_start_only_when_a_dotdot_has_nothing_to_pop() {
+        for path in ["../x", "./../x", "a/../../x", "a/./../.././b", ".."] {
+            assert!(super::climbs_above_start(path), "{path}");
+        }
+        for path in [
+            "x",
+            "./x",
+            "a/../x",
+            "a/b/../../x",
+            "a/..",
+            ".hidden/x",
+            "..x/y",
+        ] {
+            assert!(!super::climbs_above_start(path), "{path}");
+        }
+    }
 
     #[test]
     fn dot_dot_and_empty_segments_resolve_as_the_kernel_resolves_them() {
