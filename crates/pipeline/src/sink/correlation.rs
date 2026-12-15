@@ -342,8 +342,9 @@ fn retain_anomalous_attributions(
 
 #[cfg(test)]
 mod attribution_filter_tests {
-    use super::retain_anomalous_attributions;
     use schema::detection::ScoreAttribution;
+
+    use super::retain_anomalous_attributions;
 
     fn attr(feature: &str, value: f64, contribution: f64) -> ScoreAttribution {
         ScoreAttribution {
