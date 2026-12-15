@@ -60,13 +60,34 @@ pub(super) fn locate_model_dir(roots: &[&Path], family: &str) -> PathBuf {
         .clone()
 }
 
+/// Resolves the directory containing `model.onnx`, checking `primary` across `roots`
+/// first and falling back to `fallback` (when set) only if no primary model is present.
+pub(super) fn locate_model_dir_with_fallback(
+    roots: &[&Path],
+    primary: &str,
+    fallback: Option<&str>,
+) -> PathBuf {
+    let primary_dir = locate_model_dir(roots, primary);
+    if primary_dir.join("model.onnx").is_file() {
+        return primary_dir;
+    }
+    if let Some(fb) = fallback {
+        let fb_dir = locate_model_dir(roots, fb);
+        if fb_dir.join("model.onnx").is_file() {
+            return fb_dir;
+        }
+    }
+    primary_dir
+}
+
 /// The ML correlation scorer of this platform, or `None` (logged) when it cannot be
 /// loaded: the agent then runs on the hand-calibrated features alone. Where it looks
 /// and why: `docs/detection/ml.md`, "Loading and degraded mode".
 pub(super) fn load_correlation_scorer(model_root: &Path) -> Option<ml::CorrelationScorer> {
-    let model_dir = locate_model_dir(
+    let model_dir = locate_model_dir_with_fallback(
         &[model_root, Path::new("ml/registry")],
         crate::host::MODEL_FAMILY,
+        crate::host::MODEL_FAMILIES.get(1).copied(),
     );
     match try_load_scorer(&model_dir) {
         Ok(scorer) => {
@@ -379,5 +400,32 @@ mod attribution_filter_tests {
         retain_anomalous_attributions(&mut attrs, 2);
         let names: Vec<&str> = attrs.iter().map(|a| a.feature.as_str()).collect();
         assert_eq!(names, vec!["f0", "f1"]);
+    }
+
+    #[test]
+    fn locate_model_dir_prefers_primary_and_falls_back_to_legacy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let legacy = root.join("correlation-iforest-linux").join("0.1.0");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("model.onnx"), b"stub").unwrap();
+
+        let found = super::locate_model_dir_with_fallback(
+            &[root],
+            "correlation-gbm-linux",
+            Some("correlation-iforest-linux"),
+        );
+        assert_eq!(found, legacy);
+
+        let primary = root.join("correlation-gbm-linux").join("0.1.0");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::write(primary.join("model.onnx"), b"stub").unwrap();
+
+        let found_primary = super::locate_model_dir_with_fallback(
+            &[root],
+            "correlation-gbm-linux",
+            Some("correlation-iforest-linux"),
+        );
+        assert_eq!(found_primary, primary);
     }
 }

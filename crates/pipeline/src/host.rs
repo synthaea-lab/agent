@@ -3,15 +3,18 @@
 //! These are facts about the platform's sensor and account model, not behaviour: the code
 //! that uses them is the same on every OS.
 
-/// The ML correlation model family of this platform.
+/// The ML correlation model families of this platform, in preference order.
 #[cfg(target_os = "linux")]
-pub(crate) const MODEL_FAMILY: &str = "correlation-iforest-linux";
-/// The ML correlation model family of this platform.
+pub(crate) const MODEL_FAMILIES: &[&str] = &["correlation-gbm-linux", "correlation-iforest-linux"];
+/// The ML correlation model families of this platform, in preference order.
 #[cfg(target_os = "windows")]
-pub(crate) const MODEL_FAMILY: &str = "correlation-iforest-windows";
-/// The ML correlation model family of this platform.
+pub(crate) const MODEL_FAMILIES: &[&str] = &["correlation-iforest-windows"];
+/// The ML correlation model families of this platform, in preference order.
 #[cfg(target_os = "macos")]
-pub(crate) const MODEL_FAMILY: &str = "correlation-iforest-macos";
+pub(crate) const MODEL_FAMILIES: &[&str] = &["correlation-iforest-macos"];
+
+/// The primary ML correlation model family of this platform.
+pub(crate) const MODEL_FAMILY: &str = MODEL_FAMILIES[0];
 
 /// Whether a signature verdict on an exec event means the certificate chain was verified.
 /// Only the Windows sensor verifies it; `codesign` and the Endpoint Security flags call
