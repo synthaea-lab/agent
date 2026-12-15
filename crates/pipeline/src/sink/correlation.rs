@@ -87,7 +87,7 @@ pub(super) fn load_correlation_scorer(model_root: &Path) -> Option<ml::Correlati
     let model_dir = locate_model_dir_with_fallback(
         &[model_root, Path::new("ml/registry")],
         crate::host::MODEL_FAMILY,
-        crate::host::FALLBACK_MODEL_FAMILY,
+        crate::host::MODEL_FAMILIES.get(1).copied(),
     );
     match try_load_scorer(&model_dir) {
         Ok(scorer) => {
