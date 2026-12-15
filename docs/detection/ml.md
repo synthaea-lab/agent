@@ -228,7 +228,9 @@ models when emitting `ML_BEHAVIOR` detections. Isolation Forest T2 models still 
 ### Loading and degraded mode
 
 At construction, [`load_correlation_scorer`](../../crates/pipeline/src/sink/correlation.rs) looks for
-`correlation-iforest-{linux,windows,macos}/0.1.0/model.onnx` under
+`correlation-gbm-linux/0.1.0/model.onnx` on Linux (falling back to legacy
+`correlation-iforest-linux/0.1.0/model.onnx` if not yet installed) and
+`correlation-iforest-{windows,macos}/0.1.0/model.onnx` on Windows/macOS under
 `<state_dir>/ml/registry` (`model_root`), then under `ml/registry` relative to the working
 directory (for a source checkout). The `model_metadata.json` next to it is optional. On any
 failure it logs `ML correlation scorer unavailable — agent works without ML` and runs with
@@ -306,13 +308,13 @@ What the cap rests on (agent#465, `correlation-iforest-linux` 0.1.0, 2026-12-07)
   operating systems). The simulated scenarios are benign by construction and ran on one OS.
 - `agent replay --events <capture> --model-root <registry>` reproduces the effect offline.
 
-A supervised T2 v2 model (`correlation-gbm-linux` 0.1.0, 31 features, calibrated on per-process
-minimum benign scores) is registered in the `ml` repo and validated offline on Linux lab captures
-(Debian 12/13 + admin-root + Rocky 9). The `+0.5` cap on the `BAYES` ML term remains unchanged
-pending validation on non-Sigma / non-root attacks; additive models instead surface standalone
-signals through the non-killing `ML_BEHAVIOR` alert. Default `MODEL_FAMILY` discovery in
-[`host.rs`](../../crates/pipeline/src/host.rs) still points at `correlation-iforest-{linux,windows,macos}`
-until the fleet cutover.
+A supervised T2 v2 model (`correlation-gbm-linux` 0.1.0, 31 features, calibrated on worst-site
+per-process minimum benign scores) is registered in the `ml` repo, validated offline and live on
+Debian 13 (`edr-lab-debian`), and selected by default on Linux in
+[`host.rs`](../../crates/pipeline/src/host.rs) (with fallback to `correlation-iforest-linux`).
+The `+0.5` cap on the `BAYES` ML term remains unchanged pending validation on non-Sigma / non-root
+attacks; additive models instead surface standalone signals through the non-killing `ML_BEHAVIOR`
+alert.
 
 ## Rarity and the common set
 
