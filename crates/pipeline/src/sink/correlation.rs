@@ -229,15 +229,16 @@ impl DetectionSink {
             }
 
             // Supervised additive models emit a standalone, non-killing `ML_BEHAVIOR`
-            // detection (at most once per process incarnation) with top-3 feature
-            // attributions so analyst-facing detections are decoupled from the `BAYES`
-            // auto-kill gate.
+            // detection (at most once per process incarnation) with top-3 anomaly-driving
+            // feature attributions so analyst-facing detections are decoupled from the
+            // `BAYES` auto-kill gate.
             if scorer.is_additive() {
                 let mut alerted = self.ml_alerted.lock_recovering();
                 if alerted.peek(&(pid, generation)).is_none()
-                    && let Ok(Some(explained)) =
-                        scorer.score_explained(engine.bus(), pid, generation, 3)
+                    && let Ok(Some(mut explained)) =
+                        scorer.score_explained(engine.bus(), pid, generation, 31)
                 {
+                    retain_anomalous_attributions(&mut explained.attributions, 3);
                     alerted.insert((pid, generation), ());
                     ml_explained = Some(explained);
                 }
@@ -311,5 +312,72 @@ impl DetectionSink {
         if let Some(pid) = high_confidence_pid {
             self.maybe_kill(pid, shield);
         }
+    }
+}
+
+/// Keeps up to `k` feature attributions that push the score *toward anomalous*
+/// (`contribution > 0.0`), ordered by descending contribution.
+///
+/// `ml::top_attributions` ranks by `|contribution|`, which can surface benign-pulling
+/// features (e.g. `parent_is_webserver=0.0` with a large negative contribution) in an
+/// anomaly alert message. Falls back to the original `|contribution|` order if no
+/// positive contribution is present.
+fn retain_anomalous_attributions(
+    attributions: &mut Vec<schema::detection::ScoreAttribution>,
+    k: usize,
+) {
+    let mut positive: Vec<_> = attributions
+        .iter()
+        .filter(|a| a.contribution > 0.0)
+        .cloned()
+        .collect();
+    if positive.is_empty() {
+        attributions.truncate(k);
+        return;
+    }
+    positive.sort_by(|a, b| b.contribution.total_cmp(&a.contribution));
+    positive.truncate(k);
+    *attributions = positive;
+}
+
+#[cfg(test)]
+mod attribution_filter_tests {
+    use schema::detection::ScoreAttribution;
+
+    use super::retain_anomalous_attributions;
+
+    fn attr(feature: &str, value: f64, contribution: f64) -> ScoreAttribution {
+        ScoreAttribution {
+            feature: feature.to_string(),
+            value,
+            contribution,
+        }
+    }
+
+    #[test]
+    fn excludes_benign_pulling_negative_contributions_when_positive_exist() {
+        let mut attrs = vec![
+            attr("parent_is_webserver", 0.0, -0.35),
+            attr("parent_is_shell", 1.0, 0.22),
+            attr("img_in_tmp", 1.0, 0.18),
+            attr("argc", 4.0, 0.09),
+            attr("event_count", 6.0, 0.04),
+        ];
+        retain_anomalous_attributions(&mut attrs, 3);
+        let names: Vec<&str> = attrs.iter().map(|a| a.feature.as_str()).collect();
+        assert_eq!(names, vec!["parent_is_shell", "img_in_tmp", "argc"]);
+    }
+
+    #[test]
+    fn falls_back_to_original_order_when_no_positive_contribution_exists() {
+        let mut attrs = vec![
+            attr("f0", 0.0, -0.10),
+            attr("f1", 0.0, -0.05),
+            attr("f2", 0.0, 0.0),
+            attr("f3", 0.0, -0.01),
+        ];
+        retain_anomalous_attributions(&mut attrs, 2);
+        let names: Vec<&str> = attrs.iter().map(|a| a.feature.as_str()).collect();
+        assert_eq!(names, vec!["f0", "f1"]);
     }
 }
