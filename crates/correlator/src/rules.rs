@@ -1,7 +1,10 @@
 //! Co-occurrence rules — one function per scenario, evaluated by the engine over the
 //! bus's current window.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+};
 
 use event_window::EventBus;
 use schema::{Event, EventMeta, ExecEvent, HttpRequestEvent, detection::Severity};
@@ -528,4 +531,165 @@ pub(crate) fn web_request_key(
             .client
             .map_or_else(|| "unknown".to_owned(), |c| c.to_string()),
     )
+}
+
+/// Legitimate clients that routinely read local credential material and connect to
+/// external hosts (SSH, cloud CLIs, git, rsync, Kerberos/SSSD).
+const CREDENTIAL_EGRESS_ALLOWED_COMMS: &[&str] = &[
+    "ssh", "scp", "sftp", "git", "aws", "kubectl", "gcloud", "az", "kinit", "sshd", "sssd", "rsync",
+];
+
+fn is_sensitive_credential_path(path: &str) -> bool {
+    if matches!(
+        path,
+        "/etc/shadow"
+            | "/etc/gshadow"
+            | "/etc/kubernetes/admin.conf"
+            | "/etc/krb5.keytab"
+            | "/var/run/secrets/kubernetes.io/serviceaccount/token"
+            | "/run/secrets/kubernetes.io/serviceaccount/token"
+    ) {
+        return true;
+    }
+    if path.contains("/.ssh/id_") && !path.ends_with(".pub") {
+        return true;
+    }
+    path.ends_with("/.aws/credentials") || path.contains("/tmp/krb5cc_")
+}
+
+fn is_external_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_private() && !v4.is_link_local(),
+        IpAddr::V6(v6) => !v6.is_unique_local() && !v6.is_unicast_link_local(),
+    }
+}
+
+/// T1552.001 / T1041 — A non-allowlisted process reads a high-sensitivity credential file
+/// (`/etc/shadow`, SSH private key, AWS credentials, Kubernetes `ServiceAccount` token or
+/// admin kubeconfig, Kerberos keytab/ccache) AND opens an external (public-IP) outbound
+/// network connection within the same correlation window.
+pub(crate) fn rule_credential_read_external_egress(
+    pid: u32,
+    generation: Option<u64>,
+    bus: &EventBus,
+) -> Option<CorrelationAlert> {
+    let events: Vec<&Event> = bus.events_for_pid(pid, generation).collect();
+
+    let mut cred_path: Option<(&str, &str)> = None;
+    let mut external_peer: Option<(IpAddr, u16)> = None;
+
+    for event in events {
+        let comm = event.meta().comm.as_str();
+        if CREDENTIAL_EGRESS_ALLOWED_COMMS.contains(&comm) {
+            return None;
+        }
+        match event {
+            Event::FileOpen(fo)
+                if cred_path.is_none() && is_sensitive_credential_path(&fo.path) =>
+            {
+                cred_path = Some((comm, fo.path.as_str()));
+            }
+            Event::Connect(conn) if external_peer.is_none() && is_external_ip(conn.daddr) => {
+                external_peer = Some((conn.daddr, conn.dport));
+            }
+            _ => {}
+        }
+    }
+
+    let ((comm, path), (daddr, dport)) = (cred_path?, external_peer?);
+    Some(CorrelationAlert {
+        technique: "T1552.001/T1041",
+        severity: Severity::High,
+        trigger_event: None,
+        message: format!(
+            "pid={pid} comm={comm}: sensitive credential read ({path}) + external network connection ({daddr}:{dport}) in the same window — suspected credential exfiltration"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod credential_egress_tests {
+    use std::time::Duration;
+
+    use event_window::EventBus;
+    use schema::{ConnectEvent, Event, EventMeta, FileOpenEvent, User};
+
+    use super::rule_credential_read_external_egress;
+
+    fn meta(pid: u32, comm: &str, ts: u64) -> EventMeta {
+        EventMeta {
+            pid,
+            ppid: 1000,
+            user: User::Unix {
+                uid: 1000,
+                gid: 1000,
+            },
+            timestamp_ns: ts,
+            comm: comm.to_string(),
+            process_generation: Some(42),
+            parent_process_generation: Some(1),
+            container: None,
+        }
+    }
+
+    fn open(pid: u32, comm: &str, path: &str, ts: u64) -> Event {
+        Event::FileOpen(FileOpenEvent {
+            meta: meta(pid, comm, ts),
+            path: path.to_string(),
+            flags: 0,
+        })
+    }
+
+    fn connect(pid: u32, comm: &str, daddr: &str, dport: u16, ts: u64) -> Event {
+        Event::Connect(ConnectEvent {
+            meta: meta(pid, comm, ts),
+            daddr: daddr.parse().expect("valid IP literal"),
+            dport,
+        })
+    }
+
+    #[test]
+    fn fires_on_credential_read_plus_external_connect() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(open(500, "syncd", "/home/alice/.aws/credentials", 1_000));
+        bus.push(connect(500, "syncd", "198.51.100.77", 443, 2_000));
+        let alert = rule_credential_read_external_egress(500, Some(42), &bus)
+            .expect("should alert on credential read + external egress");
+        assert_eq!(alert.technique, "T1552.001/T1041");
+        assert!(alert.message.contains("/home/alice/.aws/credentials"));
+        assert!(alert.message.contains("198.51.100.77:443"));
+    }
+
+    #[test]
+    fn ignores_private_and_loopback_destinations() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(open(501, "syncd", "/etc/shadow", 1_000));
+        bus.push(connect(501, "syncd", "127.0.0.1", 8080, 2_000));
+        bus.push(connect(501, "syncd", "10.0.0.5", 443, 3_000));
+        assert!(rule_credential_read_external_egress(501, Some(42), &bus).is_none());
+    }
+
+    #[test]
+    fn ignores_allowlisted_credential_clients() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(open(502, "ssh", "/home/alice/.ssh/id_ed25519", 1_000));
+        bus.push(connect(502, "ssh", "198.51.100.77", 22, 2_000));
+        assert!(rule_credential_read_external_egress(502, Some(42), &bus).is_none());
+    }
+
+    #[test]
+    fn ignores_public_ssh_keys() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(open(
+            503,
+            "python3",
+            "/home/alice/.ssh/id_ed25519.pub",
+            1_000,
+        ));
+        bus.push(connect(503, "python3", "198.51.100.77", 443, 2_000));
+        assert!(rule_credential_read_external_egress(503, Some(42), &bus).is_none());
+    }
 }

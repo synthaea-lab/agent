@@ -105,7 +105,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1056.002 | 3 | `rules:crates/rules/src/osascript.rs` |
 | T1110 | 3 | `rules:crates/rules/src/auth_state.rs` |
 | T1552 | 3 | `rules:crates/rules/src/ldap.rs` |
-| T1552.001 | 3 | `rules:crates/rules/src/credfiles.rs`, `sigma:rules/sigma/linux/node_spawned_credential_scanner.yml`, `sigma:rules/sigma/linux/proc_environ_credential_dump.yml`, `sigma:rules/sigma/linux/suid_or_htpasswd_search.yml`, `sigma:rules/sigma/linux/trufflehog_scan.yml` |
+| T1552.001 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/credfiles.rs`, `sigma:rules/sigma/linux/node_spawned_credential_scanner.yml`, `sigma:rules/sigma/linux/proc_environ_credential_dump.yml`, `sigma:rules/sigma/linux/suid_or_htpasswd_search.yml`, `sigma:rules/sigma/linux/trufflehog_scan.yml` |
 | T1552.004 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1555.001 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1555.003 | 3 | `rules:crates/rules/src/credfiles.rs` |
@@ -155,7 +155,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
-| T1041 | 3 | `rules:crates/rules/src/network_state.rs`, `sigma:rules/sigma/linux/wget_curl_sensitive_file_exfil.yml`, `sigma:rules/sigma/windows/bitsadmin_upload_job.yml` |
+| T1041 | 3, 6 | `correlator:crates/correlator/src/rules.rs`, `rules:crates/rules/src/network_state.rs`, `sigma:rules/sigma/linux/wget_curl_sensitive_file_exfil.yml`, `sigma:rules/sigma/windows/bitsadmin_upload_job.yml` |
 | T1048.003 | 6 | `correlator:crates/correlator/src/rules.rs` |
 | T1567.002 | 3 | `rules:crates/rules/src/egressdomain.rs`, `sigma:rules/sigma/linux/curl_upload_to_cloud_storage.yml`, `sigma:rules/sigma/windows/curl_upload_to_cloud_storage.yml` |
 | T1567.003 | 3 | `rules:crates/rules/src/egressdomain.rs`, `sigma:rules/sigma/linux/curl_upload_to_paste_service.yml` |

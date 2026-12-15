@@ -15,9 +15,9 @@ use crate::{
     event::is_correlated,
     rules::{
         CorrelationAlert, WEB_SHELL_GRACE_NS, WEB_SHELL_LATE_REQUEST_NS, rule_assembly_connect,
-        rule_assembly_smb, rule_connect_filewrite, rule_dns_exfil, rule_exec_smb,
-        rule_spawn_connect_filewrite, rule_web_request_shell, web_request_is_after_shell,
-        web_request_key,
+        rule_assembly_smb, rule_connect_filewrite, rule_credential_read_external_egress,
+        rule_dns_exfil, rule_exec_smb, rule_spawn_connect_filewrite, rule_web_request_shell,
+        web_request_is_after_shell, web_request_key,
     },
     udp_flows::{UdpFlowGate, UdpSendShedding},
 };
@@ -1080,6 +1080,10 @@ impl CorrelationEngine {
 
         if let Some(alert) = rule_dns_exfil(pid, generation, &self.bus) {
             push_once(&mut self.fired, "dns_exfil", alert);
+        }
+
+        if let Some(alert) = rule_credential_read_external_egress(pid, generation, &self.bus) {
+            push_once(&mut self.fired, "credential_read_external_egress", alert);
         }
 
         // New-telemetry rules — AssemblyLoad + SmbConnect.
