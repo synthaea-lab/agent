@@ -16,7 +16,8 @@ use crate::{
     rules::{
         CorrelationAlert, WEB_SHELL_GRACE_NS, WEB_SHELL_LATE_REQUEST_NS, rule_assembly_connect,
         rule_assembly_smb, rule_connect_filewrite, rule_credential_read_external_egress,
-        rule_dns_exfil, rule_exec_smb, rule_spawn_connect_filewrite, rule_web_request_shell,
+        rule_dns_exfil, rule_exec_smb, rule_external_connect_persistence,
+        rule_spawn_connect_filewrite, rule_temp_exec_external_egress, rule_web_request_shell,
         web_request_is_after_shell, web_request_key,
     },
     udp_flows::{UdpFlowGate, UdpSendShedding},
@@ -1075,6 +1076,14 @@ impl CorrelationEngine {
 
             if let Some(alert) = rule_connect_filewrite(pid, generation, &self.bus, browser) {
                 push_once(&mut self.fired, "connect_filewrite", alert);
+            }
+
+            if let Some(alert) = rule_external_connect_persistence(pid, generation, &self.bus) {
+                push_once(&mut self.fired, "external_connect_persistence", alert);
+            }
+
+            if let Some(alert) = rule_temp_exec_external_egress(pid, generation, &self.bus) {
+                push_once(&mut self.fired, "temp_exec_external_egress", alert);
             }
         }
 
