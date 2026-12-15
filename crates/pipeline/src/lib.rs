@@ -28,6 +28,7 @@ pub mod integrity;
 pub mod inventory;
 pub mod ipc_handler;
 pub mod ml_export;
+pub mod ml_threshold_sync;
 mod own_traffic;
 pub mod protected;
 pub mod quarantine_cmd;

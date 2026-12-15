@@ -65,6 +65,9 @@ pub struct DetectionSink {
     /// Bounded per-incarnation deduplication set for standalone `ML_BEHAVIOR` detections:
     /// at most one analyst-facing ML alert per `(pid, generation)`.
     ml_alerted: Mutex<store::BoundedMap<(u32, Option<u64>), ()>>,
+    /// Bounded per-incarnation minimum benign correlation score buffer reported periodically
+    /// to `POST /api/ml/scores` for per-site threshold recalibration.
+    ml_score_samples: Mutex<store::BoundedMap<(u32, Option<u64>), f32>>,
     /// Sigma rules from `<content_root>/rules/sigma` when the folder exists —
     /// otherwise the agent runs without a Sigma engine, and that is not an
     /// error (the load failure path IS an error: content present but
@@ -279,6 +282,7 @@ impl DetectionSink {
             ml_scorer: Mutex::new(correlation::load_correlation_scorer(&storage.model_root)),
             ml_throttle: Mutex::new(ml_throttle::MlThrottle::new()),
             ml_alerted: Mutex::new(store::BoundedMap::new(4096)),
+            ml_score_samples: Mutex::new(store::BoundedMap::new(500)),
             sigma: Mutex::new(load_sigma_rules(&content_root).into_option()),
             common_set,
             ioc,

@@ -194,6 +194,21 @@ impl TransportConfig {
         format!("{}/api/snapshot/artifact", self.server_url)
     }
 
+    /// Returns the full URL for uploading benign per-process ML correlation score samples.
+    #[must_use]
+    pub fn ml_scores_url(&self) -> String {
+        format!("{}/api/ml/scores", self.server_url)
+    }
+
+    /// Returns the full URL for fetching the tenant's signed per-site ML threshold manifest.
+    #[must_use]
+    pub fn ml_threshold_url(&self, model_family: &str, model_version: &str) -> String {
+        format!(
+            "{}/api/ml/threshold?model_family={model_family}&model_version={model_version}",
+            self.server_url
+        )
+    }
+
     /// Returns the full URL for the signed binary-release manifest endpoint
     /// (issue #30's update trigger). Unlike the content manifest it
     /// carries no ring in the path: which release an agent is offered is the
