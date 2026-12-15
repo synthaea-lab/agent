@@ -132,6 +132,11 @@ pub enum UpdaterError {
     #[error("snapshot artifact does not match its manifest: {0}")]
     SnapshotArtifactMismatch(String),
 
+    /// A per-site ML threshold manifest failed semantic validation (non-finite or out-of-bounds
+    /// threshold, non-positive rates, or model family/version mismatch).
+    #[error("ML site threshold manifest is invalid: {0}")]
+    SiteThresholdInvalid(&'static str),
+
     /// A key-rotation manifest is not well formed: it names no key, half a pair, a key
     /// that is not canonical hex, a window that is empty or too long, or its result would break
     /// the split between roles. Checked before its signature is trusted for anything.

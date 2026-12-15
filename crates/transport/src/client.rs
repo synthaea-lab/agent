@@ -189,7 +189,12 @@ impl TransportClient {
     }
 
     /// Performs a POST request with JSON body.
-    fn post_json<T: Serialize, R: serde::de::DeserializeOwned>(
+    /// POSTs a JSON payload to `url` using the agent's mTLS identity and parses the JSON reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] on connection, HTTP status, or JSON decode failure.
+    pub fn post_json<T: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         url: &str,
         payload: &T,

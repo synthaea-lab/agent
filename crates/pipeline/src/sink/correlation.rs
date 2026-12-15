@@ -126,21 +126,16 @@ struct MlEvidence {
     llr: f32,
 }
 
-/// The scorer's score and log-likelihood ratio for the pid's behavior over the correlator
-/// window, or `None` when it has no evidence to give: too few events yet, a score at or
-/// above the model's threshold, a feature outside the training bounds (logged), or a scorer
-/// failure (logged; fail open). `None` means "no evidence", never "benign".
-fn ml_evidence(
-    scorer: &mut ml::CorrelationScorer,
+/// Evaluates the correlation scorer's raw score for `pid` over the correlator window,
+/// logging OOD rejections and errors while failing open.
+fn ml_raw_score(
+    scorer: &ml::CorrelationScorer,
     engine: &correlator::CorrelationEngine,
     pid: u32,
     generation: Option<u64>,
-) -> Option<MlEvidence> {
-    match scorer.score(engine.bus(), pid, generation) {
-        Ok(score) => score.map(|score| MlEvidence {
-            score,
-            llr: scorer.score_to_llr_calibrated(score),
-        }),
+) -> Option<f32> {
+    match scorer.score_raw(engine.bus(), pid, generation) {
+        Ok(score) => score,
         Err(ml::ScorerError::FeatureOutOfBounds {
             feature,
             value,
@@ -165,6 +160,58 @@ fn ml_evidence(
 }
 
 impl DetectionSink {
+    /// Returns `true` when an ML correlation scorer is loaded on this sink.
+    #[must_use]
+    pub fn has_ml_scorer(&self) -> bool {
+        self.ml_scorer.lock_recovering().is_some()
+    }
+
+    /// Hot-reloads the active ML correlation scorer's conformal decision threshold from a
+    /// verified per-site calibration manifest. Returns `true` if updated.
+    pub fn apply_ml_site_threshold(&self, threshold: f32) -> bool {
+        let mut guard = self.ml_scorer.lock_recovering();
+        let Some(scorer) = guard.as_mut() else {
+            return false;
+        };
+        let previous = scorer.threshold();
+        if !scorer.set_threshold(threshold) {
+            return false;
+        }
+        tracing::info!(
+            previous_threshold = ?previous,
+            new_threshold = threshold,
+            "ML correlation scorer threshold hot-reloaded"
+        );
+        true
+    }
+
+    /// Drains up to `max` aggregated per-process minimum benign scores collected since the
+    /// last upload, ready for `POST /api/ml/scores`.
+    #[must_use]
+    pub fn drain_ml_score_samples(&self, max: usize) -> Vec<(u32, Option<u64>, f32)> {
+        let mut samples = self.ml_score_samples.lock_recovering();
+        let keys: Vec<(u32, Option<u64>)> = samples.iter().take(max).map(|(k, _)| *k).collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(score) = samples.remove(&key) {
+                out.push((key.0, key.1, score));
+            }
+        }
+        out
+    }
+
+    /// Records the minimum raw score per `(pid, generation)` for processes without alerts.
+    fn record_benign_ml_score(&self, pid: u32, generation: Option<u64>, score: f32) {
+        if !score.is_finite() {
+            return;
+        }
+        let mut samples = self.ml_score_samples.lock_recovering();
+        let entry = samples.get_or_insert_with((pid, generation), || score);
+        if score < *entry {
+            *entry = score;
+        }
+    }
+
     /// Starts the one-second clock that expires pending web-shell correlations even
     /// when the sensor has stopped producing events. The worker holds only a `Weak`
     /// reference while sleeping, and releases the correlator mutex before log I/O.
@@ -219,49 +266,61 @@ impl DetectionSink {
         let mut ml_explained: Option<ml::Score> = None;
         if let Some(ref mut scorer) = *self.ml_scorer.lock_recovering()
             && self.ml_throttle.lock_recovering().should_score(event)
-            && let Some(evidence) = ml_evidence(scorer, &engine, pid, generation)
+            && let Some(raw_score) = ml_raw_score(scorer, &engine, pid, generation)
         {
-            match engine.update_belief_with_ml_and_alert(pid, generation, evidence.llr) {
-                Ok((terms, bayes_alert)) => {
-                    tracing::debug!(
-                        pid,
-                        generation,
-                        comm = %event.meta().comm,
-                        score = evidence.score,
-                        llr = evidence.llr,
-                        log_odds = terms.log_odds,
-                        behavior = terms.behavior,
-                        ml_term = terms.ml,
-                        rarity = terms.rarity,
-                        "ML evidence folded into the belief"
-                    );
-                    if let Some(alert) = bayes_alert {
-                        alerts.push(alert);
-                    }
-                }
-                // Either `MlUpdateError` means the score has no belief to land on, not a
-                // failure: `UnknownPid` when the pid has no event on the bus (`on_event`
-                // skips event types the engine does not correlate), `NoBelief` for an
-                // evicted or replaced entity (#592). Debug, not warn: both are expected,
-                // and the event is still scored, only without the ML term.
-                Err(error) => {
-                    tracing::debug!(pid, %error, "ML score not folded into the belief");
-                }
+            // Collect per-process min score when no correlator rule alert fired on this event
+            // so per-site calibration sees the true benign distribution (including its left tail).
+            if alerts.is_empty() {
+                self.record_benign_ml_score(pid, generation, raw_score);
             }
 
-            // Supervised additive models emit a standalone, non-killing `ML_BEHAVIOR`
-            // detection (at most once per process incarnation) with top-3 anomaly-driving
-            // feature attributions so analyst-facing detections are decoupled from the
-            // `BAYES` auto-kill gate.
-            if scorer.is_additive() {
-                let mut alerted = self.ml_alerted.lock_recovering();
-                if alerted.peek(&(pid, generation)).is_none()
-                    && let Ok(Some(mut explained)) =
-                        scorer.score_explained(engine.bus(), pid, generation, 31)
-                {
-                    retain_anomalous_attributions(&mut explained.attributions, 3);
-                    alerted.insert((pid, generation), ());
-                    ml_explained = Some(explained);
+            if scorer.threshold().is_none_or(|t| raw_score < t) {
+                let evidence = MlEvidence {
+                    score: raw_score,
+                    llr: scorer.score_to_llr_calibrated(raw_score),
+                };
+                match engine.update_belief_with_ml_and_alert(pid, generation, evidence.llr) {
+                    Ok((terms, bayes_alert)) => {
+                        tracing::debug!(
+                            pid,
+                            generation,
+                            comm = %event.meta().comm,
+                            score = evidence.score,
+                            llr = evidence.llr,
+                            log_odds = terms.log_odds,
+                            behavior = terms.behavior,
+                            ml_term = terms.ml,
+                            rarity = terms.rarity,
+                            "ML evidence folded into the belief"
+                        );
+                        if let Some(alert) = bayes_alert {
+                            alerts.push(alert);
+                        }
+                    }
+                    // Either `MlUpdateError` means the score has no belief to land on, not a
+                    // failure: `UnknownPid` when the pid has no event on the bus (`on_event`
+                    // skips event types the engine does not correlate), `NoBelief` for an
+                    // evicted or replaced entity (#592). Debug, not warn: both are expected,
+                    // and the event is still scored, only without the ML term.
+                    Err(error) => {
+                        tracing::debug!(pid, %error, "ML score not folded into the belief");
+                    }
+                }
+
+                // Supervised additive models emit a standalone, non-killing `ML_BEHAVIOR`
+                // detection (at most once per process incarnation) with top-3 anomaly-driving
+                // feature attributions so analyst-facing detections are decoupled from the
+                // `BAYES` auto-kill gate.
+                if scorer.is_additive() {
+                    let mut alerted = self.ml_alerted.lock_recovering();
+                    if alerted.peek(&(pid, generation)).is_none()
+                        && let Ok(Some(mut explained)) =
+                            scorer.score_explained(engine.bus(), pid, generation, 31)
+                    {
+                        retain_anomalous_attributions(&mut explained.attributions, 3);
+                        alerted.insert((pid, generation), ());
+                        ml_explained = Some(explained);
+                    }
                 }
             }
         }

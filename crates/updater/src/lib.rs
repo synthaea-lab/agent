@@ -33,6 +33,7 @@ pub mod key;
 #[cfg(target_os = "linux")]
 pub mod layout;
 pub mod manifest;
+pub mod ml_threshold;
 pub mod rotation;
 mod signed;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub mod trust_state;
 pub use content::{ContentEntry, ContentManifest};
 pub use error::UpdaterError;
 pub use manifest::ReleaseManifest;
+pub use ml_threshold::SiteCalibrationManifest;
 pub use rotation::KeyRotationManifest;
 pub use snapshot::SnapshotManifest;
 

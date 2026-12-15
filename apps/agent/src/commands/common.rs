@@ -257,9 +257,15 @@ fn wire_run_pipeline(
         );
     }
 
-    // The fleet common-set snapshot: off unless this build embeds a `snapshot` key.
+    // The fleet common-set snapshot and per-site ML threshold calibration:
+    // off unless this build embeds a `snapshot` key.
     if let Some(handle) = &transport {
         pipeline::snapshot_fetch::spawn_if_enabled(
+            Arc::clone(&handle.client),
+            content_dir.to_path_buf(),
+            Arc::clone(&sink),
+        );
+        pipeline::ml_threshold_sync::spawn_if_enabled(
             Arc::clone(&handle.client),
             content_dir.to_path_buf(),
             Arc::clone(&sink),

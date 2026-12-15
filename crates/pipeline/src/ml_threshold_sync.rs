@@ -1,0 +1,489 @@
+//! Per-site ML threshold calibration loop:
+//! 1. Uploads bounded batches of benign per-process correlation scores to `POST /api/ml/scores`.
+//! 2. Polls `GET /api/ml/threshold` for the tenant's Ed25519-signed [`SiteCalibrationManifest`].
+//! 3. Verifies signature, freshness, expiry, and model match, persists the manifest atomically
+//!    under `<content_root>/ml/site-threshold.json`, and hot-reloads the threshold in
+//!    [`DetectionSink`] without restarting the agent or replacing `model.onnx`.
+//!
+//! Off unless a `snapshot` key is embedded (`updater::key::SNAPSHOT_PUBLIC_KEY`) and the sink
+//! has an ML correlation scorer loaded.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::Context as _;
+use serde::Serialize;
+use transport::{TransportClient, TransportError};
+use updater::{
+    SiteCalibrationManifest, UpdaterError, ml_threshold::DEFAULT_ML_THRESHOLD_MAX_AGE_SECS,
+};
+
+use crate::sink::DetectionSink;
+
+/// Default correlation model version queried on the control plane.
+pub const DEFAULT_ML_MODEL_VERSION: &str = "0.1.0";
+
+/// Maximum samples uploaded per `POST /api/ml/scores` request (mirrors server cap).
+pub const MAX_UPLOAD_BATCH: usize = 500;
+
+/// Default sync cadence; overridable for lab tests via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`.
+const POLL_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const MIN_POLL_SECS: u64 = 5;
+const POLL_ENV: &str = "SYNTHAEA_ML_THRESHOLD_POLL_SECS";
+
+fn threshold_manifest_path(content_root: &Path) -> PathBuf {
+    content_root.join("ml").join("site-threshold.json")
+}
+
+/// Wire payload matching `server/lib/content/ml-site-threshold-publish.ts` (`MlScoreBatchPayload`).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ScoreBatchRequest<'a> {
+    pub model_family: &'a str,
+    pub model_version: &'a str,
+    pub samples: Vec<ScoreSampleWire>,
+}
+
+/// One per-process minimum score entry in [`ScoreBatchRequest`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ScoreSampleWire {
+    pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub score: f64,
+}
+
+/// Outcome of one threshold poll.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ThresholdOutcome {
+    /// Control plane has not published a threshold for this tenant/model yet (HTTP 404).
+    NothingPublished,
+    /// Server's manifest matches the `calibrated_at` already on disk.
+    UpToDate,
+    /// Server offered an older `calibrated_at` than the one on disk; ignored.
+    OlderOffer { offered: u64, current: u64 },
+    /// Server's manifest is past the maximum age; ignored.
+    Expired { calibrated_at: u64 },
+    /// Verified manifest was persisted and its threshold should be applied.
+    Applied {
+        calibrated_at: u64,
+        threshold: f64,
+        process_count: u64,
+        hosts_covered: u64,
+    },
+}
+
+/// Transport abstraction for unit tests without a live HTTP server.
+pub(crate) trait MlCalibrationSource {
+    fn upload_scores(&self, batch: &ScoreBatchRequest<'_>) -> anyhow::Result<()>;
+    fn fetch_threshold(
+        &self,
+        model_family: &str,
+        model_version: &str,
+    ) -> anyhow::Result<Option<SiteCalibrationManifest>>;
+}
+
+impl MlCalibrationSource for TransportClient {
+    fn upload_scores(&self, batch: &ScoreBatchRequest<'_>) -> anyhow::Result<()> {
+        let _: serde_json::Value = self.post_json(&self.config().ml_scores_url(), batch)?;
+        Ok(())
+    }
+
+    fn fetch_threshold(
+        &self,
+        model_family: &str,
+        model_version: &str,
+    ) -> anyhow::Result<Option<SiteCalibrationManifest>> {
+        let url = self.config().ml_threshold_url(model_family, model_version);
+        match self.get_json(&url) {
+            Ok(manifest) => Ok(Some(manifest)),
+            Err(TransportError::ServerError { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Reads and verifies the cached manifest on disk, returning `None` if absent, invalid,
+/// for a different model, or expired.
+pub(crate) fn load_verified_cached_manifest(
+    content_root: &Path,
+    model_family: &str,
+    model_version: &str,
+    now_secs: u64,
+) -> Option<SiteCalibrationManifest> {
+    let bytes = std::fs::read(threshold_manifest_path(content_root)).ok()?;
+    let manifest: SiteCalibrationManifest = serde_json::from_slice(&bytes).ok()?;
+    manifest.verify_signature().ok()?;
+    manifest.check_model(model_family, model_version).ok()?;
+    if manifest.is_expired(now_secs, DEFAULT_ML_THRESHOLD_MAX_AGE_SECS) {
+        return None;
+    }
+    Some(manifest)
+}
+
+fn calibrated_at_in_force(
+    content_root: &Path,
+    model_family: &str,
+    model_version: &str,
+) -> Option<u64> {
+    let bytes = std::fs::read(threshold_manifest_path(content_root)).ok()?;
+    let manifest: SiteCalibrationManifest = serde_json::from_slice(&bytes).ok()?;
+    manifest.verify_signature().ok()?;
+    manifest.check_model(model_family, model_version).ok()?;
+    Some(manifest.calibrated_at)
+}
+
+/// Uploads any pending benign per-process scores drained from `sink`.
+pub(crate) fn upload_pending_scores(
+    source: &dyn MlCalibrationSource,
+    samples: Vec<(u32, Option<u64>, f32)>,
+    model_family: &str,
+    model_version: &str,
+) -> anyhow::Result<usize> {
+    if samples.is_empty() {
+        return Ok(0);
+    }
+    let wire: Vec<ScoreSampleWire> = samples
+        .into_iter()
+        .filter(|(pid, _, score)| *pid > 0 && score.is_finite())
+        .take(MAX_UPLOAD_BATCH)
+        .map(|(pid, generation, score)| ScoreSampleWire {
+            pid,
+            generation,
+            score: f64::from(score),
+        })
+        .collect();
+    if wire.is_empty() {
+        return Ok(0);
+    }
+    let count = wire.len();
+    let batch = ScoreBatchRequest {
+        model_family,
+        model_version,
+        samples: wire,
+    };
+    source
+        .upload_scores(&batch)
+        .context("uploading benign ML score samples")?;
+    Ok(count)
+}
+
+/// Polls, verifies, and persists a per-site threshold manifest when newer than what is on disk.
+///
+/// # Errors
+///
+/// Returns an error if transport fails, the manifest signature/model/bounds are invalid,
+/// the timestamp is in the future, or atomic persistence fails. The threshold in force is
+/// untouched on any error.
+pub(crate) fn poll_threshold_once(
+    source: &dyn MlCalibrationSource,
+    content_root: &Path,
+    model_family: &str,
+    model_version: &str,
+    now_secs: u64,
+) -> anyhow::Result<ThresholdOutcome> {
+    let Some(manifest) = source
+        .fetch_threshold(model_family, model_version)
+        .context("fetching ML site threshold manifest")?
+    else {
+        return Ok(ThresholdOutcome::NothingPublished);
+    };
+
+    manifest
+        .verify_signature()
+        .context("ML site threshold manifest signature invalid")?;
+    manifest
+        .check_model(model_family, model_version)
+        .context("ML site threshold manifest model mismatch")?;
+
+    match manifest.check_freshness(
+        calibrated_at_in_force(content_root, model_family, model_version),
+        now_secs,
+    ) {
+        Ok(()) => {}
+        Err(UpdaterError::SnapshotNotNewer { offered, current }) if offered == current => {
+            return Ok(ThresholdOutcome::UpToDate);
+        }
+        Err(UpdaterError::SnapshotNotNewer { offered, current }) => {
+            return Ok(ThresholdOutcome::OlderOffer { offered, current });
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    if manifest.is_expired(now_secs, DEFAULT_ML_THRESHOLD_MAX_AGE_SECS) {
+        return Ok(ThresholdOutcome::Expired {
+            calibrated_at: manifest.calibrated_at,
+        });
+    }
+
+    let dest = threshold_manifest_path(content_root);
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(&manifest).context("serializing verified manifest")?;
+    updater::fsutil::write_atomically(content_root, &dest, &bytes)
+        .with_context(|| format!("writing {}", dest.display()))?;
+
+    Ok(ThresholdOutcome::Applied {
+        calibrated_at: manifest.calibrated_at,
+        threshold: manifest.threshold,
+        process_count: manifest.process_count,
+        hosts_covered: manifest.hosts_covered,
+    })
+}
+
+fn poll_interval(override_secs: Option<&str>) -> Duration {
+    match override_secs.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(secs) => Duration::from_secs(secs.max(MIN_POLL_SECS)),
+        None => POLL_INTERVAL,
+    }
+}
+
+fn jittered(interval: Duration) -> Duration {
+    let mut bytes = [0u8; 4];
+    if getrandom::fill(&mut bytes).is_err() {
+        return interval;
+    }
+    let fraction = f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX);
+    interval.mul_f64(0.9 + 0.2 * fraction)
+}
+
+/// Starts the per-site ML threshold sync thread when a `snapshot` verification key is
+/// embedded and the sink has an ML correlation scorer loaded.
+pub fn spawn_if_enabled(
+    client: Arc<TransportClient>,
+    content_root: PathBuf,
+    sink: Arc<DetectionSink>,
+) {
+    if updater::key::SNAPSHOT_PUBLIC_KEY.is_none() {
+        tracing::info!("ml threshold sync: off, this build embeds no snapshot key");
+        return;
+    }
+    if !sink.has_ml_scorer() {
+        tracing::debug!("ml threshold sync: off, no ML correlation scorer loaded");
+        return;
+    }
+
+    let model_family = crate::host::MODEL_FAMILY;
+    let model_version = DEFAULT_ML_MODEL_VERSION;
+
+    // Immediately apply any verified, non-expired cached threshold on startup.
+    if let Some(cached) = load_verified_cached_manifest(
+        &content_root,
+        model_family,
+        model_version,
+        crate::clock::unix_now_secs(),
+    ) {
+        #[allow(clippy::cast_possible_truncation)]
+        let threshold_f32 = cached.threshold as f32;
+        if sink.apply_ml_site_threshold(threshold_f32) {
+            tracing::info!(
+                calibrated_at = cached.calibrated_at,
+                threshold = cached.threshold,
+                "ml threshold sync: applied cached verified site threshold at startup"
+            );
+        }
+    }
+
+    let interval = poll_interval(std::env::var(POLL_ENV).ok().as_deref());
+    let spawned = std::thread::Builder::new()
+        .name("ml-threshold-sync".into())
+        .spawn(move || {
+            std::thread::sleep(jittered(Duration::from_secs(30).min(interval)));
+            loop {
+                let pending = sink.drain_ml_score_samples(MAX_UPLOAD_BATCH);
+                match upload_pending_scores(&*client, pending, model_family, model_version) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::debug!(samples = n, "ml threshold sync: uploaded benign scores");
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "ml threshold sync: benign score upload failed"
+                    ),
+                }
+
+                match poll_threshold_once(
+                    &*client,
+                    &content_root,
+                    model_family,
+                    model_version,
+                    crate::clock::unix_now_secs(),
+                ) {
+                    Ok(ThresholdOutcome::Applied {
+                        calibrated_at,
+                        threshold,
+                        process_count,
+                        hosts_covered,
+                    }) => {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let threshold_f32 = threshold as f32;
+                        sink.apply_ml_site_threshold(threshold_f32);
+                        tracing::info!(
+                            calibrated_at,
+                            threshold,
+                            process_count,
+                            hosts_covered,
+                            "ml threshold sync: applied new site threshold"
+                        );
+                    }
+                    Ok(ThresholdOutcome::NothingPublished) => {
+                        tracing::debug!("ml threshold sync: nothing published yet");
+                    }
+                    Ok(ThresholdOutcome::UpToDate) => {
+                        tracing::debug!("ml threshold sync: up to date");
+                    }
+                    Ok(ThresholdOutcome::OlderOffer { offered, current }) => {
+                        tracing::warn!(
+                            offered,
+                            current,
+                            "ml threshold sync: server offered older threshold, ignored"
+                        );
+                    }
+                    Ok(ThresholdOutcome::Expired { calibrated_at }) => {
+                        tracing::warn!(
+                            calibrated_at,
+                            "ml threshold sync: server threshold is expired, ignored"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %format!("{e:#}"),
+                            "ml threshold sync: threshold in force is kept"
+                        );
+                    }
+                }
+
+                std::thread::sleep(jittered(interval));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "ml threshold sync: could not start thread");
+    }
+}
+
+#[cfg(all(test, feature = "test-key"))]
+mod tests {
+    use std::cell::RefCell;
+
+    use updater::ml_threshold::{KIND_ML_SITE_THRESHOLD, ML_THRESHOLD_SCHEMA_VERSION};
+
+    use super::*;
+
+    const NOW: u64 = 1_797_336_000;
+    const FAMILY: &str = "correlation-gbm-linux";
+    const VERSION: &str = "0.1.0";
+
+    fn signed_manifest(calibrated_at: u64, threshold: f64) -> SiteCalibrationManifest {
+        let mut m = SiteCalibrationManifest {
+            benign_baseline_rate: 1000.0,
+            calibrated_at,
+            fp_budget_per_endpoint_day: 5.0,
+            hosts_covered: 3,
+            kind: KIND_ML_SITE_THRESHOLD.into(),
+            model_family: FAMILY.into(),
+            model_version: VERSION.into(),
+            process_count: 1200,
+            schema_version: ML_THRESHOLD_SCHEMA_VERSION,
+            signature: String::new(),
+            threshold,
+        };
+        m.sign(&updater::key::test_snapshot_key_pair());
+        m
+    }
+
+    struct FakeSource {
+        uploaded: RefCell<Vec<usize>>,
+        manifest: RefCell<Option<SiteCalibrationManifest>>,
+    }
+
+    impl MlCalibrationSource for FakeSource {
+        fn upload_scores(&self, batch: &ScoreBatchRequest<'_>) -> anyhow::Result<()> {
+            self.uploaded.borrow_mut().push(batch.samples.len());
+            Ok(())
+        }
+
+        fn fetch_threshold(
+            &self,
+            _model_family: &str,
+            _model_version: &str,
+        ) -> anyhow::Result<Option<SiteCalibrationManifest>> {
+            Ok(self.manifest.borrow().clone())
+        }
+    }
+
+    #[test]
+    fn poll_verifies_persists_and_enforces_monotonicity_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = FakeSource {
+            uploaded: RefCell::new(Vec::new()),
+            manifest: RefCell::new(Some(signed_manifest(NOW, -0.0412))),
+        };
+
+        // First poll applies and persists.
+        let outcome = poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW).unwrap();
+        assert_eq!(
+            outcome,
+            ThresholdOutcome::Applied {
+                calibrated_at: NOW,
+                threshold: -0.0412,
+                process_count: 1200,
+                hosts_covered: 3,
+            }
+        );
+
+        // Cached manifest reloads cleanly on startup.
+        let cached = load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 60).unwrap();
+        assert_eq!(cached.threshold, -0.0412);
+
+        // Same timestamp -> UpToDate.
+        assert_eq!(
+            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW + 10).unwrap(),
+            ThresholdOutcome::UpToDate
+        );
+
+        // Older timestamp -> OlderOffer.
+        *source.manifest.borrow_mut() = Some(signed_manifest(NOW - 10, -0.05));
+        assert_eq!(
+            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW + 10).unwrap(),
+            ThresholdOutcome::OlderOffer {
+                offered: NOW - 10,
+                current: NOW,
+            }
+        );
+
+        // Tampered manifest is rejected without touching disk.
+        let mut tampered = signed_manifest(NOW + 100, -0.05);
+        tampered.threshold = -0.09;
+        *source.manifest.borrow_mut() = Some(tampered);
+        assert!(poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW + 100).is_err());
+        let still_cached =
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 100).unwrap();
+        assert_eq!(still_cached.threshold, -0.0412);
+    }
+
+    #[test]
+    fn upload_pending_scores_skips_empty_and_filters_non_finite() {
+        let source = FakeSource {
+            uploaded: RefCell::new(Vec::new()),
+            manifest: RefCell::new(None),
+        };
+        assert_eq!(
+            upload_pending_scores(&source, vec![], FAMILY, VERSION).unwrap(),
+            0
+        );
+        assert!(source.uploaded.borrow().is_empty());
+
+        let count = upload_pending_scores(
+            &source,
+            vec![(100, Some(1), 0.05), (0, None, 0.1), (101, None, f32::NAN)],
+            FAMILY,
+            VERSION,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(*source.uploaded.borrow(), vec![1]);
+    }
+}

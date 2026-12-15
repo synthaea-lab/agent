@@ -119,6 +119,22 @@ impl CorrelationScorer {
         self.forest.is_additive()
     }
 
+    /// Active conformal decision threshold (scores strictly below this value are anomalous).
+    #[must_use]
+    pub fn threshold(&self) -> Option<f32> {
+        self.threshold
+    }
+
+    /// Updates the active conformal decision threshold in place (used for verified per-site
+    /// threshold hot-reloads). Rejects non-finite values and leaves the threshold unchanged.
+    pub fn set_threshold(&mut self, threshold: f32) -> bool {
+        if !threshold.is_finite() {
+            return false;
+        }
+        self.threshold = Some(threshold);
+        true
+    }
+
     /// The LLR mapping parameters active for this scorer (from `model_metadata.json`, or the
     /// conservative defaults).
     #[must_use]
@@ -166,9 +182,37 @@ impl CorrelationScorer {
         }
     }
 
+    /// Computes the raw correlation score for `pid` without applying the conformal threshold
+    /// gate — returns `Ok(None)` only when the window holds fewer than [`MIN_EVENT_COUNT`]
+    /// events. Used by the pipeline to collect benign site calibration samples alongside
+    /// threshold-gated alerting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScorerError::FeatureOutOfBounds`] under `BoundsPolicy::Reject` or any
+    /// underlying inference error.
+    pub fn score_raw(
+        &self,
+        bus: &EventBus,
+        pid: u32,
+        generation: Option<u64>,
+    ) -> Result<Option<f32>, ScorerError> {
+        let mut features = self.extract(bus, pid, generation);
+        if features[EVENT_COUNT_IDX] < MIN_EVENT_COUNT {
+            return Ok(None);
+        }
+
+        // OOD validation / clamping (if bounds available)
+        if let Some(ref bounds) = self.bounds {
+            bounds.apply(self.bounds_policy, &mut features)?;
+        }
+
+        Ok(Some(self.run(&features)?))
+    }
+
     /// The anomaly score of `pid`'s behaviour over the bus's current window, or
     /// `None` when the window holds fewer than [`MIN_EVENT_COUNT`] events for the pid
-    /// (nothing to score yet), or when the score is below the conformal threshold
+    /// (nothing to score yet), or when the score is at or above the conformal threshold
     /// (normal behaviour, FP budget enforcement).
     ///
     /// `IsolationForest.decision_function`: negative = anomalous, positive = normal.
@@ -187,17 +231,9 @@ impl CorrelationScorer {
         pid: u32,
         generation: Option<u64>,
     ) -> Result<Option<f32>, ScorerError> {
-        let mut features = self.extract(bus, pid, generation);
-        if features[EVENT_COUNT_IDX] < MIN_EVENT_COUNT {
+        let Some(score) = self.score_raw(bus, pid, generation)? else {
             return Ok(None);
-        }
-
-        // OOD validation / clamping (if bounds available)
-        if let Some(ref bounds) = self.bounds {
-            bounds.apply(self.bounds_policy, &mut features)?;
-        }
-
-        let score = self.run(&features)?;
+        };
 
         // Conformal threshold: anomaly if score < threshold (issue #46).
         // Normal scores (>= threshold) return None — they don't contribute to
