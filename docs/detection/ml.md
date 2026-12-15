@@ -1,10 +1,11 @@
 # On-device ML (`ml`)
 
 The [`ml`](../../crates/ml/src/lib.rs) crate turns events into feature vectors and scores them
-with Isolation Forest models trained by the Python pipeline in the public `ml` repo. The model
-file is ONNX, the exchange format with that pipeline, and no ONNX runtime executes it: the agent
-parses the trees out of the file and walks them itself ([`Forest::score`](../../crates/ml/src/forest/mod.rs)).
-Every score can come with a per-feature attribution, computed from the same parsed trees.
+with Isolation Forest or additive gradient-boosted (GBM) tree models trained by the Python
+pipeline in the public `ml` repo. The model file is ONNX, the exchange format with that pipeline,
+and no ONNX runtime executes it: the agent parses the trees out of the file and walks them itself
+([`Forest::score`](../../crates/ml/src/forest/mod.rs)). Every score can come with a per-feature
+attribution, computed from the same parsed trees.
 
 Models are data. They are read from disk at load time, never embedded in the binary. A model
 that is missing or broken degrades the agent to "no ML evidence"; it never stops detection.
@@ -15,7 +16,7 @@ that is missing or broken degrades the agent to "no ML evidence"; it never stops
 | --- | --- | --- | --- | --- |
 | T0 | [`CmdlineScorer`](../../crates/ml/src/scorer.rs) | one command line, 9 features | anomaly score, alert on its own budget | **no** |
 | T1 | [`BehaviorScorer`](../../crates/ml/src/scorer/behavior.rs) | one process incarnation, 17 features (cmdline 9 + correlation 8) | anomaly score | **no**, waits for a model trained on a real capture |
-| T2 | [`CorrelationScorer`](../../crates/ml/src/scorer/correlation.rs) | one pid's correlator window, 8 features | a log-odds term for the correlator's belief, never an alert on its own | **yes**, when a model is present |
+| T2 | [`CorrelationScorer`](../../crates/ml/src/scorer/correlation.rs) | one pid's correlator window, 8 features (v1) or 31 features (v2) | a bounded log-odds term for the correlator's belief; additive supervised models also emit at most one non-killing `ML_BEHAVIOR` (`Medium`) alert per incarnation | **yes**, when a model is present |
 
 The tiers differ in when their input is available and in what it measures. A command line is
 ready the moment an `Exec` arrives. A behaviour vector needs several events in the correlator
@@ -34,6 +35,7 @@ read it, or they score vectors they were never trained on.
 | --- | --- | --- |
 | [`cmdline`](../../crates/ml/src/features/cmdline.rs) | `length`, `entropy`, `suspicious_token_count`, `token_count`, `max_token_length`, `shell_metachar_count`, `digit_ratio`, `is_suspicious_win_path`, `is_legit_win_path` | [`features_golden.rs`](../../crates/ml/tests/features_golden.rs) |
 | [`correlation`](../../crates/ml/src/features/correlation.rs) | `spawn_count`, `connect_count`, `filewrite_count`, `unique_daddr_count`, `unique_dport_count`, `has_full_chain`, `span_s`, `event_count` | [`capture_parity.rs`](../../crates/ml/tests/capture_parity.rs) (a real capture) |
+| [`correlation_v2`](../../crates/ml/src/features/correlation_v2.rs) | 31 `EventBus` features: the 8 v1 counters + `fileread`/`dns`/`udp`/`distinct_event_types` + `/tmp`, `/etc`, sensitive and hidden paths + external IPs/timing + non-leaking process context (including `parent_is_webserver`, excluding `uid == 0` and `parent_cmdline`) | [`correlation_scorer.rs`](../../crates/ml/tests/correlation_scorer.rs), [`export_snapshots.rs`](../../crates/ml/tests/export_snapshots.rs) |
 | [`t1`](../../crates/ml/src/features/t1.rs) | cmdline (9) then correlation (8) | [`t1_golden.rs`](../../crates/ml/tests/t1_golden.rs) |
 | [`lineage`](../../crates/ml/src/features/lineage.rs) | 6 parent-lineage flags | [`lineage_golden.rs`](../../crates/ml/tests/lineage_golden.rs) |
 | [`rarity`](../../crates/ml/src/features/rarity.rs) | `rarity_known`, `image_in_common_set` | [`rarity_golden.rs`](../../crates/ml/tests/rarity_golden.rs) |
@@ -76,7 +78,8 @@ needs no configuration file (the training machine has no install). The ml repo c
 | `lineage` | one `{parent_comm?, parent_image_path?}` per line | one 6-number array per line |
 | `rarity --snapshots FILE` | one `{sha256, snapshot, min_hosts}` per line; the file holds `{id, hosts_covered, common}` lines | one 2-number array per line |
 | `correlation --events F [--window 60] [--min-events 1]` | a capture as `run --events` records it | one `{pid, features, feature_names}` per process, over its window at its last event |
-| `snapshots --events F [--window 60] [--min-events 1] [--connect-instants 40] [--regular-instants 25]` | a capture | one `{pid, generation, ts_ns, features, feature_names}` per instant of each `(pid, process_generation)`: its first connects, evenly spaced events and its last event, each over the window ending there |
+| `snapshots --events F [--window 60] [--min-events 1] [--connect-instants 40] [--regular-instants 25]` | a capture | one `{pid, generation, ts_ns, features, feature_names}` per instant of each `(pid, process_generation)` (8 v1 features): its first connects, evenly spaced events and its last event, each over the window ending there |
+| `snapshots-v2 --events F [--window 60] [--min-events 1] [--connect-instants 40] [--regular-instants 25]` | a capture | same incremental `O(N)` snapshot export as `snapshots`, emitting the 31-feature T2 v2 vector over the correlated `EventBus` event set |
 | `incarnations --events F [--window S] [--min-events 1] [--require-exec]` | a capture | one record per `(pid, process_generation)`: the exec's fields, `correlation_features` and the 17 T1 `features` |
 | `behavior --events F [--window 60]` | a capture | one `{pid, vectors}` per process: the Bayes filter's 9-feature vectors, one per window |
 | `names` | nothing | the feature names of every vector and the lineage word lists |
@@ -146,23 +149,39 @@ flowchart LR
     Y -.score_explained.-> A[Forest::attribute → top-k]
 ```
 
-- **Score.** `Forest::score` computes `IsolationForest.decision_function`: negative is anomalous,
-  positive is normal. It sums the leaf values of the trees and applies the arithmetic skl2onnx
-  puts after them (`0.5 - 2^(-sum / divisor)`), with the constants read back out of the graph.
-  A graph whose tail is not that shape is refused at load, never scored with other arithmetic
-  (`ScorerError::Parse`). The walk is pinned against onnxruntime by
-  [`forest_score_parity.rs`](../../crates/ml/tests/forest_score_parity.rs).
+- **Score.** `Forest::score` supports two ONNX score heads (`ScoreHead` in
+  [`forest/onnx.rs`](../../crates/ml/src/forest/onnx.rs)), both using decision-style sign
+  (negative is anomalous, positive is normal):
+  - **Isolation Forest** (`ScoreHead::IsolationForest`): sums the leaf values of the trees and
+    applies the arithmetic skl2onnx puts after them (`0.5 - 2^(-sum / divisor)`), with the
+    constants read back out of the graph. Pinned against onnxruntime by
+    [`forest_score_parity.rs`](../../crates/ml/tests/forest_score_parity.rs).
+  - **Additive GBM** (`ScoreHead::Additive`): a single `TreeEnsembleRegressor` with `SUM`
+    aggregation and one base value, returning `base_value + sum(leaf_weights)` summed in `f64`
+    and rounded once to `f32`. Pinned against onnxruntime by
+    [`additive_score_parity.rs`](../../crates/ml/tests/additive_score_parity.rs).
+  Any other graph shape is refused at load (`ScorerError::Parse`).
 - **Conformal threshold.** `threshold` in `model_metadata.json` is calibrated in the pipeline
-  against a false-positive budget on held-out benign data. A score at or above it returns
-  `Ok(None)`. A normal point contributes nothing, so the budget is enforced on the device.
-- **Out-of-distribution guard.** [`FeatureBounds`](../../crates/ml/src/bounds.rs) holds a
-  per-feature `[min, max]` from training, with a margin. A vector outside it returns
-  `ScorerError::FeatureOutOfBounds`. Callers treat that as **no score**, not as benign: an
-  Isolation Forest scores a value beyond its training range no more anomalous than the range's
-  edge, so its score there means nothing. `check_invariant` refuses bounds whose three arrays
-  differ in length at load time, so `validate` cannot index out of range.
-- **Arity.** Every scorer refuses a model whose input width differs from its extractor
-  (`ScorerError::FeatureArity`). That catches a T0 model shipped to the T2 slot.
+  against a false-positive budget on held-out benign data (for T2 v2, on the minimum score per
+  benign process incarnation to match agent semantics). A score at or above it returns `Ok(None)`.
+  A normal point contributes nothing, so the budget is enforced on the device.
+- **Out-of-distribution guard (`BoundsPolicy`).** [`FeatureBounds`](../../crates/ml/src/bounds.rs)
+  holds a per-feature `[min, max]` from training, with a margin, and rejects `NaN`/`Inf`
+  explicitly in all modes. Two policies exist (configurable via `bounds_policy` in
+  `model_metadata.json`):
+  - `Reject` (default for Isolation Forests): a vector outside `[min, max]` returns
+    `ScorerError::FeatureOutOfBounds` (**no score**, never "benign"), because an Isolation Forest
+    scores a value beyond its training range no more anomalous than the range's edge.
+  - `Clamp` (default for additive GBM models): finite out-of-range features are clamped to
+    `[min, max]` before tree traversal, matching tree-split semantics and avoiding OOD drops on
+    long-lived or bursty processes.
+  `check_invariant` refuses bounds whose three arrays differ in length at load time, so
+  `validate` cannot index out of range.
+- **Arity and v1/v2 dispatch.** Every scorer refuses a model whose input width differs from its
+  extractor (`ScorerError::FeatureArity`). `CorrelationScorer` automatically dispatches between
+  v1 (8 features) and v2 (31 features) based on the loaded model's declared input width.
+- **Optional LLR metadata.** `model_metadata.json` may specify `llr_gain`, `llr_max`, and
+  `llr_min` (defaults: `20.0`, `+0.5`, `-0.25`).
 - **Metadata modes.** T0 and T2 accept metadata with either field or none (legacy: no
   threshold, no guard). T1 is stricter: metadata must carry **both** the threshold and bounds for
   exactly the 17 T1 features, in order, or the model is refused. Without metadata T1 runs
@@ -196,8 +215,13 @@ skips unknown fields, is bounded, and fails closed with `ParseError` (`Truncated
 `Malformed`). Because score and attribution come from the same bytes, the explanation always
 describes the model that produced the score.
 
-`score_explained` (top-k attributions) exists on every scorer, but the agent does not call it
-yet. The T2 path uses `score` only.
+For **additive** models, the leaf value is the leaf weight itself (summed across trees rather
+than averaged), so per-feature contributions telescope to `expected_score - score` (pinned by
+[`additive_score_parity.rs`](../../crates/ml/tests/additive_score_parity.rs), with the caveat that
+the expectation is a uniform mean over the model's leaves).
+
+`score_explained` (top-3 attributions) is called by the agent's T2 path for additive supervised
+models when emitting `ML_BEHAVIOR` detections. Isolation Forest T2 models still use `score` only.
 
 ## T2 in the agent
 
@@ -228,11 +252,11 @@ This cannot hide a rule alert (the rules never read the ML term) and cannot clea
 strongest score seen and a skipped score adds nothing, so scoring less often can only miss a peak, within the
 +0.5 cap of the term.
 
-| `score()` result | Effect |
+| `score()` / `score_explained()` result | Effect |
 | --- | --- |
-| `Ok(Some(s))` | `update_belief_with_ml(pid, gen, score_to_llr(s))`, then a debug line (below) |
+| `Ok(Some(s))` | `update_belief_with_ml_and_alert(pid, gen, score_to_llr(s))` (immediately evaluates `BAYES` without a one-event lag on short processes), debug line; for additive supervised models, also emits at most one non-killing `ML_BEHAVIOR` (`Severity::Medium`, `DetectionSource::Ml`) alert per `(pid, generation)` incarnation carrying the top-3 attributions |
 | `Ok(None)` (gated or normal) | nothing: no evidence, which is not "benign" |
-| `Err(FeatureOutOfBounds)` | warning with the feature and its bounds, no evidence |
+| `Err(FeatureOutOfBounds)` | warning with the feature and its bounds, no evidence (`Reject` policy only; additive models clamp finite values by default) |
 | other `Err` | error logged, no evidence (fail open) |
 
 The correlator cannot call `ml` itself, because `ml` depends on `correlator` for `EventBus`. So
@@ -282,8 +306,13 @@ What the cap rests on (agent#465, `correlation-iforest-linux` 0.1.0, 2026-12-07)
   operating systems). The simulated scenarios are benign by construction and ran on one OS.
 - `agent replay --events <capture> --model-root <registry>` reproduces the effect offline.
 
-No T2 model is trained on real multi-event captures yet. The extractor and the scorer exist so
-that data can be scored as soon as it does.
+A supervised T2 v2 model (`correlation-gbm-linux` 0.1.0, 31 features, calibrated on per-process
+minimum benign scores) is registered in the `ml` repo and validated offline on Linux lab captures
+(Debian 12/13 + admin-root + Rocky 9). The `+0.5` cap on the `BAYES` ML term remains unchanged
+pending validation on non-Sigma / non-root attacks; additive models instead surface standalone
+signals through the non-killing `ML_BEHAVIOR` alert. Default `MODEL_FAMILY` discovery in
+[`host.rs`](../../crates/pipeline/src/host.rs) still points at `correlation-iforest-{linux,windows,macos}`
+until the fleet cutover.
 
 ## Rarity and the common set
 
@@ -327,6 +356,8 @@ libstdc++).
 | --- | --- |
 | [`scorer.rs`](../../crates/ml/tests/scorer.rs) | T0: Rust extraction and scoring reproduce the Python/onnxruntime scores (`scorer_golden.json`) |
 | [`forest_score_parity.rs`](../../crates/ml/tests/forest_score_parity.rs) | `Forest::score` against what onnxruntime scored for the fixture models (`forest_score_reference.jsonl`, regenerated by `tools/gen-forest-score-reference.py`): 300 inputs each, NaN and out-of-range values included, tolerance 1e-6. When the walk replaced onnxruntime it was run live on 8 models, 4,000 inputs each: worst difference 1.9e-7 |
+| [`additive_score_parity.rs`](../../crates/ml/tests/additive_score_parity.rs) | `ScoreHead::Additive` parity against onnxruntime (1e-5), attribution telescoping identity, and refusal of out-of-width splits |
+| [`export_snapshots.rs`](../../crates/ml/tests/export_snapshots.rs) | `ml-features snapshots` and `snapshots-v2` (31-feature incremental export) parity against the live `EventBus` extractors |
 | [`correlation_scorer.rs`](../../crates/ml/tests/correlation_scorer.rs) | T2: scores from an `EventBus` window match the Python reference, including the `MIN_EVENT_COUNT` gate |
 | [`t1_scorer.rs`](../../crates/ml/tests/t1_scorer.rs) | T1: score parity, recycled pids scored as their own incarnation, threshold, out-of-bounds error, metadata strictness |
 | golden tests above | Rust/Python feature parity, attribution parity, snapshot format |
