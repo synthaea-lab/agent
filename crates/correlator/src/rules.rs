@@ -539,9 +539,58 @@ const CREDENTIAL_EGRESS_ALLOWED_COMMS: &[&str] = &[
     "ssh", "scp", "sftp", "git", "aws", "kubectl", "gcloud", "az", "kinit", "sshd", "sssd", "rsync",
 ];
 
+fn is_proc_pid_token(segment: &str) -> bool {
+    segment == "self"
+        || segment == "thread-self"
+        || (!segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Lexically normalizes a POSIX `/`-separated path: resolves `.`, `..`, empty segments,
+/// and any nested `/proc/<pid|self|thread-self>/root/` or `/proc/<pid>/task/<tid>/root/`
+/// aliases so obfuscated paths cannot bypass correlator path checks.
+fn normalize_lexical_path(path: &str) -> String {
+    if !path.contains('/') {
+        return path.to_string();
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if path.starts_with('/') {
+        let mut slice = segments.as_slice();
+        loop {
+            if let ["proc", pid, "root", rest @ ..] = slice
+                && is_proc_pid_token(pid)
+            {
+                slice = rest;
+                continue;
+            }
+            if let ["proc", pid, "task", tid, "root", rest @ ..] = slice
+                && is_proc_pid_token(pid)
+                && !tid.is_empty()
+                && tid.bytes().all(|b| b.is_ascii_digit())
+            {
+                slice = rest;
+                continue;
+            }
+            break;
+        }
+        format!("/{}", slice.join("/"))
+    } else {
+        segments.join("/")
+    }
+}
+
 fn is_sensitive_credential_path(path: &str) -> bool {
+    let normalized = normalize_lexical_path(path);
     if matches!(
-        path,
+        normalized.as_str(),
         "/etc/shadow"
             | "/etc/gshadow"
             | "/etc/kubernetes/admin.conf"
@@ -551,10 +600,21 @@ fn is_sensitive_credential_path(path: &str) -> bool {
     ) {
         return true;
     }
-    if path.contains("/.ssh/id_") && !path.ends_with(".pub") {
+    // Kubernetes secret mounts also expose the token via `..data/token` or `..<ts>/token`.
+    if (normalized.starts_with("/var/run/secrets/kubernetes.io/serviceaccount/")
+        || normalized.starts_with("/run/secrets/kubernetes.io/serviceaccount/"))
+        && normalized.ends_with("/token")
+    {
         return true;
     }
-    path.ends_with("/.aws/credentials") || path.contains("/tmp/krb5cc_")
+    if (normalized.contains("/.ssh/id_") || normalized.starts_with(".ssh/id_"))
+        && !normalized.ends_with(".pub")
+    {
+        return true;
+    }
+    normalized.ends_with("/.aws/credentials")
+        || normalized == ".aws/credentials"
+        || normalized.contains("/tmp/krb5cc_")
 }
 
 fn is_external_ip(ip: IpAddr) -> bool {
@@ -648,9 +708,17 @@ fn is_persistence_write_event(event: &Event) -> Option<&str> {
         Event::FileRename(fr) => fr.new_path.as_str(),
         _ => return None,
     };
+    let normalized = normalize_lexical_path(path);
+    let candidate = if normalized.starts_with('/') {
+        normalized
+    } else if path.starts_with("../") || path == ".profile" {
+        format!("/{normalized}")
+    } else {
+        normalized
+    };
     CORRELATOR_PERSISTENCE_PATTERNS
         .iter()
-        .any(|pat| path.contains(pat))
+        .any(|pat| candidate.contains(pat))
         .then_some(path)
 }
 
@@ -726,13 +794,14 @@ pub(crate) fn rule_temp_exec_external_egress(
             return None;
         }
         match event {
-            Event::Exec(exec)
-                if temp_exec.is_none()
-                    && TEMP_EXEC_PREFIXES
-                        .iter()
-                        .any(|prefix| exec.image_path.starts_with(prefix)) =>
-            {
-                temp_exec = Some((comm, exec.image_path.as_str()));
+            Event::Exec(exec) if temp_exec.is_none() => {
+                let normalized = normalize_lexical_path(&exec.image_path);
+                if TEMP_EXEC_PREFIXES
+                    .iter()
+                    .any(|prefix| normalized.starts_with(prefix))
+                {
+                    temp_exec = Some((comm, exec.image_path.as_str()));
+                }
             }
             Event::Connect(conn) if external_peer.is_none() && is_external_ip(conn.daddr) => {
                 external_peer = Some((conn.daddr, conn.dport));
@@ -932,5 +1001,45 @@ mod linux_lot2_correlation_tests {
         bus.push(exec_event(701, "go", "/tmp/go-build123/main", 1_000));
         bus.push(connect(701, "go", "203.0.113.9", 443, 2_000));
         assert!(rule_temp_exec_external_egress(701, Some(99), &bus).is_none());
+    }
+
+    #[test]
+    fn catches_obfuscated_dotdot_and_proc_root_paths_in_correlator_rules() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(connect(710, "bash", "198.51.100.42", 4444, 1_000));
+        bus.push(Event::FileOpen(FileOpenEvent {
+            meta: meta(710, "bash", 2_000),
+            path: "/proc/self/root/etc/foo/../cron.d/evil".to_string(),
+            flags: 0o101,
+        }));
+        assert!(rule_external_connect_persistence(710, Some(99), &bus).is_some());
+
+        let mut bus2 = EventBus::new(Duration::from_secs(60));
+        bus2.push(exec_event(
+            711,
+            "implant",
+            "/var/../dev/shm/./implant",
+            1_000,
+        ));
+        bus2.push(connect(711, "implant", "203.0.113.9", 443, 2_000));
+        assert!(rule_temp_exec_external_egress(711, Some(99), &bus2).is_some());
+
+        let mut bus3 = EventBus::new(Duration::from_secs(60));
+        bus3.push(Event::FileOpen(FileOpenEvent {
+            meta: meta(712, "syncd", 1_000),
+            path: "/proc/self/root/proc/self/task/1234/root/etc/foo/../shadow".to_string(),
+            flags: 0,
+        }));
+        bus3.push(connect(712, "syncd", "198.51.100.77", 443, 2_000));
+        assert!(super::rule_credential_read_external_egress(712, Some(99), &bus3).is_some());
+
+        let mut bus4 = EventBus::new(Duration::from_secs(60));
+        bus4.push(Event::FileOpen(FileOpenEvent {
+            meta: meta(713, "syncd", 1_000),
+            path: "/var/run/secrets/kubernetes.io/serviceaccount/..data/token".to_string(),
+            flags: 0,
+        }));
+        bus4.push(connect(713, "syncd", "198.51.100.77", 443, 2_000));
+        assert!(super::rule_credential_read_external_egress(713, Some(99), &bus4).is_some());
     }
 }

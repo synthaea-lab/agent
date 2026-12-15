@@ -18,20 +18,71 @@ pub(crate) fn lexical_segments(path: &str) -> Vec<&str> {
     segments
 }
 
-/// The segments of the absolute path `path` names, with the `/proc/<pid>/root/` and
-/// `/proc/self/root/` aliases removed, or `None` for a relative path.
+fn is_proc_pid_token(segment: &str) -> bool {
+    segment == "self"
+        || segment == "thread-self"
+        || (!segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The segments of the absolute path `path` names, with any nested `/proc/<pid>/root/`,
+/// `/proc/self/root/`, `/proc/thread-self/root/`, and `/proc/<pid>/task/<tid>/root/`
+/// aliases removed, or `None` for a relative path.
 pub(crate) fn absolute_segments(path: &str) -> Option<Vec<&str>> {
     if !path.starts_with('/') {
         return None;
     }
     let segments = lexical_segments(path);
-    if let [first, pid, "root", rest @ ..] = segments.as_slice()
-        && *first == "proc"
-        && (*pid == "self" || (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())))
-    {
-        return Some(rest.to_vec());
+    let mut slice = segments.as_slice();
+    loop {
+        if let ["proc", pid, "root", rest @ ..] = slice
+            && is_proc_pid_token(pid)
+        {
+            slice = rest;
+            continue;
+        }
+        if let ["proc", pid, "task", tid, "root", rest @ ..] = slice
+            && is_proc_pid_token(pid)
+            && !tid.is_empty()
+            && tid.bytes().all(|b| b.is_ascii_digit())
+        {
+            slice = rest;
+            continue;
+        }
+        break;
     }
-    Some(segments)
+    Some(slice.to_vec())
+}
+
+/// Lexically normalizes a POSIX `/`-separated path: collapses empty and `.` segments,
+/// resolves `..`, and strips `/proc/<pid>/root/` or `/proc/self/root/` aliases on absolute
+/// paths. Non-POSIX paths without `/` (e.g. bare filenames or Windows `\` paths) are
+/// returned unchanged.
+pub(crate) fn normalize_lexical_path(path: &str) -> String {
+    if !path.contains('/') {
+        return path.to_string();
+    }
+    if let Some(segments) = absolute_segments(path) {
+        let mut out = format!("/{}", segments.join("/"));
+        if path.ends_with('/') && !segments.is_empty() {
+            out.push('/');
+        }
+        return out;
+    }
+    let segments = lexical_segments(path);
+    let mut out = segments.join("/");
+    if path.ends_with('/') && !segments.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// The normalized parent directory of an absolute POSIX path, or `None` for relative paths
+/// or `/`. Used by `check_persistence_rename` so atomic saves inside the same directory
+/// suppress duplicate alerts while renames from `/tmp/etc/cron.d/x` to `/etc/cron.d/x` alert.
+pub(crate) fn normalized_parent(path: &str) -> Option<String> {
+    let segments = absolute_segments(path)?;
+    let (_, parent) = segments.split_last()?;
+    Some(format!("/{}", parent.join("/")))
 }
 
 #[cfg(test)]

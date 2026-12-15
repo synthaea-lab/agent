@@ -187,23 +187,41 @@ fn system_binary_location(path: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The first persistence location `path` holds, with its technique.
+///
+/// The path is normalized lexically first ([`crate::lexical_path::normalize_lexical_path`])
+/// so obfuscated paths such as `/etc//cron.d/evil`, `/etc/foo/../cron.d/evil`,
+/// `/etc/./crontab`, or `/proc/self/root/etc/cron.d/evil` cannot bypass the pattern match,
+/// and non-persistence traversals such as `/etc/cron.d/../hosts` do not false-positive.
 fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
+    let normalized = crate::lexical_path::normalize_lexical_path(path);
+    // Only prepend `/` when an unresolved relative path explicitly traversed upward with
+    // `../` (e.g. `../../../etc/cron.d/evil`) or is bare `.profile`: arbitrary relative paths
+    // like `bin/foo` or `etc/cron.d/foo` inside a repo/build tree must NOT become rooted.
+    let candidate = if normalized.starts_with('/') {
+        normalized.clone()
+    } else if path.starts_with("../") || path == ".profile" {
+        format!("/{normalized}")
+    } else {
+        normalized.clone()
+    };
     // Before the list: the at spool is under the cron spool, which the cron entry matches.
-    if let Some(at_job) = at_job_location(path) {
+    if let Some(at_job) = at_job_location(&candidate) {
         return at_job;
     }
     PERSISTENCE_PATH_PATTERNS
         .iter()
-        .find(|(_, pattern)| path.contains(*pattern))
+        .find(|(_, pattern)| candidate.contains(*pattern))
         .copied()
         .map(|(technique, pattern)| {
-            if technique == SYSTEMD_SERVICE && is_timer_unit_file(path) {
+            if technique == SYSTEMD_SERVICE && is_timer_unit_file(&candidate) {
                 (SYSTEMD_TIMER, pattern)
             } else {
                 (technique, pattern)
             }
         })
-        .or_else(|| system_binary_location(path))
+        // Pass the original `normalized` (NOT the synthetically rooted `candidate`) so
+        // `system_binary_location` preserves its contract of never judging relative paths.
+        .or_else(|| system_binary_location(&normalized))
 }
 
 /// Whether a file of a systemd unit directory defines or overrides a timer: `<name>.timer`, or
@@ -262,7 +280,15 @@ pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
 #[must_use]
 pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert> {
     let (technique, matched_pattern) = persistence_location(&event.new_path)?;
-    if persistence_location(&event.old_path).is_some_and(|(_, from)| from == matched_pattern) {
+    // Suppress only atomic in-place saves inside the same normalized parent directory
+    // (e.g. `/etc/cron.d/.tmp` -> `/etc/cron.d/job`), never cross-directory renames from a
+    // staging path that merely contains the same substring (`/tmp/etc/cron.d/x` -> `/etc/cron.d/x`).
+    let same_parent = crate::lexical_path::normalized_parent(&event.old_path)
+        .zip(crate::lexical_path::normalized_parent(&event.new_path))
+        .is_some_and(|(old_dir, new_dir)| old_dir == new_dir);
+    if same_parent
+        && persistence_location(&event.old_path).is_some_and(|(_, from)| from == matched_pattern)
+    {
         return None;
     }
     Some(Alert {
@@ -744,5 +770,107 @@ mod bpf_tests {
         assert!(evaluate_bpf_operation(&bpf_event("systemd", 5)).is_empty());
         assert!(evaluate_bpf_operation(&bpf_event("dockerd", 5)).is_empty());
         assert!(evaluate_bpf_operation(&bpf_event("containerd", 5)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod persistence_lexical_path_tests {
+    use schema::{EventMeta, FileOpenEvent, FileRenameEvent, User};
+
+    use super::{check_persistence_rename, check_persistence_write};
+
+    fn meta() -> EventMeta {
+        EventMeta {
+            pid: 1234,
+            ppid: 100,
+            user: User::Unix { uid: 0, gid: 0 },
+            timestamp_ns: 1_000,
+            comm: "sh".to_string(),
+            process_generation: Some(1),
+            parent_process_generation: Some(1),
+            container: None,
+        }
+    }
+
+    fn write_open(path: &str) -> FileOpenEvent {
+        FileOpenEvent {
+            meta: meta(),
+            path: path.to_string(),
+            flags: 0o101, // O_WRONLY | O_CREAT
+        }
+    }
+
+    #[test]
+    fn catches_dotdot_dot_double_slash_and_proc_root_persistence_bypasses() {
+        let cases = [
+            ("/etc//cron.d/evil", "T1053.003"),
+            ("/etc/./cron.d/evil", "T1053.003"),
+            ("/etc/foo/../cron.d/evil", "T1053.003"),
+            ("/tmp/../etc/./crontab", "T1053.003"),
+            ("/proc/self/root/etc//cron.d/evil", "T1053.003"),
+            ("/proc/self/root/proc/self/root/usr/bin/sshd", "T1554"),
+            ("/proc/self/task/1234/root/usr/bin/sshd", "T1554"),
+            ("/proc/thread-self/root/etc/cron.d/evil", "T1053.003"),
+            ("/proc/thread-self/root/usr/bin/sshd", "T1554"),
+            (
+                "/proc/42/root/etc/./systemd/system/evil.service",
+                "T1543.002",
+            ),
+            ("/home/alice/.ssh/foo/../authorized_keys", "T1098.004"),
+            ("/home/alice/./.bashrc", "T1546.004"),
+            ("../../../etc/cron.d/evil", "T1053.003"),
+            (".profile", "T1546.004"),
+            (".ssh/./authorized_keys", "T1098.004"),
+            ("foo/../.bashrc", "T1546.004"),
+        ];
+        for (path, expected) in cases {
+            let alert = check_persistence_write(&write_open(path))
+                .unwrap_or_else(|| panic!("expected persistence alert for {path}"));
+            assert_eq!(alert.technique, expected, "wrong technique for {path}");
+        }
+    }
+
+    #[test]
+    fn catches_obfuscated_rename_into_cron_and_ignores_traversals_out_of_cron() {
+        let rename = FileRenameEvent {
+            meta: meta(),
+            old_path: "/tmp/staged".to_string(),
+            new_path: "/etc/foo/../cron.d/evil".to_string(),
+            executable_path: None,
+        };
+        let alert = check_persistence_rename(&rename).expect("obfuscated rename must alert");
+        assert_eq!(alert.technique, "T1053.003");
+
+        // Staging path containing `/etc/cron.d/` in `/tmp` must NOT suppress the rename into real `/etc/cron.d/`.
+        let staged_bypass = FileRenameEvent {
+            meta: meta(),
+            old_path: "/tmp/etc/cron.d/evil".to_string(),
+            new_path: "/etc/cron.d/evil".to_string(),
+            executable_path: None,
+        };
+        assert!(
+            check_persistence_rename(&staged_bypass).is_some(),
+            "cross-directory rename from /tmp/etc/cron.d/evil must not be suppressed"
+        );
+
+        // Atomic in-place save inside `/etc/cron.d/` still stays suppressed.
+        let atomic_save = FileRenameEvent {
+            meta: meta(),
+            old_path: "/etc/cron.d/.job.tmp".to_string(),
+            new_path: "/etc/cron.d/job".to_string(),
+            executable_path: None,
+        };
+        assert!(check_persistence_rename(&atomic_save).is_none());
+
+        // Resolves to `/etc/hosts`, NOT inside `/etc/cron.d/`.
+        assert!(check_persistence_write(&write_open("/etc/cron.d/../hosts")).is_none());
+
+        // Relative build/repo paths must NOT falsely trigger T1554 or rooted persistence rules.
+        for safe_relative in ["bin/foo", "./bin/foo", "usr/bin/foo", "etc/cron.d/sample"] {
+            assert!(
+                check_persistence_write(&write_open(safe_relative)).is_none(),
+                "relative path {safe_relative} must not false-positive"
+            );
+        }
     }
 }
