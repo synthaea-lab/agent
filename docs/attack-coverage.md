@@ -174,7 +174,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | Technique | Layer(s) | Source(s) |
 | --- | --- | --- |
 | T1003.007 | 3 | `rules:crates/rules/src/proc_mem_state.rs`, `sigma:rules/sigma/linux/process_memory_dump_cli.yml` |
-| T1014 | 3 | `sigma:rules/sigma/linux/triple_cross_execve_hijack.yml`, `sigma:rules/sigma/linux/triple_cross_tc_install.yml` |
+| T1014 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/triple_cross_execve_hijack.yml`, `sigma:rules/sigma/linux/triple_cross_tc_install.yml` |
 | T1021.001 | 3 | `rules:crates/rules/src/rdp.rs` |
 | T1027.010 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1037.001 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
@@ -205,6 +205,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1505.003 | 1, 3, 6 | `correlator:crates/correlator/src/rules.rs`, `sigma:rules/sigma/linux/webshell_child_recon.yml`, `yara:rules/yara/webshell/webshell_jsp_runtime_exec.yar`, `yara:rules/yara/webshell/webshell_php_superglobal_exec.yar` |
 | T1531 | 3 | `sigma:rules/sigma/linux/account_locked.yml` |
 | T1539 | 3 | `rules:crates/rules/src/credfiles.rs` |
+| T1546 | 6 | `correlator:crates/correlator/src/rules.rs` |
 | T1546.002 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1546.003 | 3 | `rules:crates/rules/src/wmi_subscription.rs` |
 | T1546.007 | 3 | `rules:crates/rules/src/registry_autostart.rs` |

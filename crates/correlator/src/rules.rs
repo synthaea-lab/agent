@@ -610,6 +610,148 @@ pub(crate) fn rule_credential_read_external_egress(
     })
 }
 
+/// Processes allowed to combine external connections with persistence writes (e.g., config
+/// management or SSH daemon) without raising the Layer 6 network-to-persistence chain.
+const PERSISTENCE_CONNECT_ALLOWED_COMMS: &[&str] = &[
+    "sshd",
+    "systemd",
+    "cloud-init",
+    "ansible",
+    "ansible-playboo",
+    "puppet",
+    "chef-client",
+];
+
+/// High-signal Linux persistence paths (both root and non-root) watched by
+/// [`rule_external_connect_persistence`].
+const CORRELATOR_PERSISTENCE_PATTERNS: &[&str] = &[
+    ".bashrc",
+    ".zshrc",
+    "/.profile",
+    ".bash_profile",
+    ".ssh/authorized_keys",
+    "/etc/cron.d/",
+    "/etc/crontab",
+    "/var/spool/cron/",
+    "/etc/systemd/system/",
+    "/systemd/user/",
+    "/etc/ld.so.preload",
+    "/.config/autostart/",
+];
+
+/// Linux `O_WRONLY | O_RDWR | O_CREAT | O_TRUNC` write-intent mask for `FileOpenEvent::flags`.
+const LINUX_WRITE_INTENT_MASK: u32 = 0o1 | 0o2 | 0o100 | 0o1000;
+
+fn is_persistence_write_event(event: &Event) -> Option<&str> {
+    let path = match event {
+        Event::FileOpen(fo) if (fo.flags & LINUX_WRITE_INTENT_MASK) != 0 => fo.path.as_str(),
+        Event::FileRename(fr) => fr.new_path.as_str(),
+        _ => return None,
+    };
+    CORRELATOR_PERSISTENCE_PATTERNS
+        .iter()
+        .any(|pat| path.contains(pat))
+        .then_some(path)
+}
+
+/// T1071 / T1546 — A non-allowlisted process opens an external (public-IP) network
+/// connection AND writes to a Linux persistence location (root or non-root: `.bashrc`,
+/// `.ssh/authorized_keys`, cron, systemd unit/user unit, `/etc/ld.so.preload`, XDG autostart)
+/// within the same correlation window.
+pub(crate) fn rule_external_connect_persistence(
+    pid: u32,
+    generation: Option<u64>,
+    bus: &EventBus,
+) -> Option<CorrelationAlert> {
+    let events: Vec<&Event> = bus.events_for_pid(pid, generation).collect();
+
+    let mut persist_path: Option<(&str, &str)> = None;
+    let mut external_peer: Option<(IpAddr, u16)> = None;
+
+    for event in events {
+        let comm = event.meta().comm.as_str();
+        if PERSISTENCE_CONNECT_ALLOWED_COMMS.contains(&comm) {
+            return None;
+        }
+        if persist_path.is_none()
+            && let Some(path) = is_persistence_write_event(event)
+        {
+            persist_path = Some((comm, path));
+        }
+        if external_peer.is_none()
+            && let Event::Connect(conn) = event
+            && is_external_ip(conn.daddr)
+        {
+            external_peer = Some((conn.daddr, conn.dport));
+        }
+    }
+
+    let ((comm, path), (daddr, dport)) = (persist_path?, external_peer?);
+    Some(CorrelationAlert {
+        technique: "T1071/T1546",
+        severity: Severity::High,
+        trigger_event: None,
+        message: format!(
+            "pid={pid} comm={comm}: external network connection ({daddr}:{dport}) + persistence write ({path}) in the same window"
+        ),
+    })
+}
+
+/// Ephemeral / world-writable staging directories on Linux from which compiled implants
+/// and droppers commonly execute before phoning home.
+const TEMP_EXEC_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
+
+/// Build/dev tool comms that legitimately execute ephemeral binaries from `/tmp` while
+/// contacting external registries or endpoints.
+const TEMP_EXEC_EGRESS_ALLOWED_COMMS: &[&str] = &[
+    "go", "cargo", "rustc", "gcc", "cc", "clang", "pip", "pip3", "npm", "node", "pytest",
+];
+
+/// T1059 / T1071 — A process executes a binary located in an ephemeral staging directory
+/// (`/tmp/`, `/var/tmp/`, `/dev/shm/`, `/run/shm/`) AND opens an external (public-IP)
+/// network connection within the same correlation window.
+pub(crate) fn rule_temp_exec_external_egress(
+    pid: u32,
+    generation: Option<u64>,
+    bus: &EventBus,
+) -> Option<CorrelationAlert> {
+    let events: Vec<&Event> = bus.events_for_pid(pid, generation).collect();
+
+    let mut temp_exec: Option<(&str, &str)> = None;
+    let mut external_peer: Option<(IpAddr, u16)> = None;
+
+    for event in events {
+        let comm = event.meta().comm.as_str();
+        if TEMP_EXEC_EGRESS_ALLOWED_COMMS.contains(&comm) {
+            return None;
+        }
+        match event {
+            Event::Exec(exec)
+                if temp_exec.is_none()
+                    && TEMP_EXEC_PREFIXES
+                        .iter()
+                        .any(|prefix| exec.image_path.starts_with(prefix)) =>
+            {
+                temp_exec = Some((comm, exec.image_path.as_str()));
+            }
+            Event::Connect(conn) if external_peer.is_none() && is_external_ip(conn.daddr) => {
+                external_peer = Some((conn.daddr, conn.dport));
+            }
+            _ => {}
+        }
+    }
+
+    let ((comm, path), (daddr, dport)) = (temp_exec?, external_peer?);
+    Some(CorrelationAlert {
+        technique: "T1059/T1071",
+        severity: Severity::High,
+        trigger_event: None,
+        message: format!(
+            "pid={pid} comm={comm}: execution from staging path ({path}) + external network connection ({daddr}:{dport}) in the same window"
+        ),
+    })
+}
+
 #[cfg(test)]
 mod credential_egress_tests {
     use std::time::Duration;
@@ -691,5 +833,104 @@ mod credential_egress_tests {
         ));
         bus.push(connect(503, "python3", "198.51.100.77", 443, 2_000));
         assert!(rule_credential_read_external_egress(503, Some(42), &bus).is_none());
+    }
+}
+
+#[cfg(test)]
+mod linux_lot2_correlation_tests {
+    use std::time::Duration;
+
+    use event_window::EventBus;
+    use schema::{ConnectEvent, Event, EventMeta, FileOpenEvent, FileRenameEvent, User};
+
+    use super::{rule_external_connect_persistence, rule_temp_exec_external_egress};
+
+    fn meta(pid: u32, comm: &str, ts: u64) -> EventMeta {
+        EventMeta {
+            pid,
+            ppid: 1000,
+            user: User::Unix {
+                uid: 1000,
+                gid: 1000,
+            },
+            timestamp_ns: ts,
+            comm: comm.to_string(),
+            process_generation: Some(99),
+            parent_process_generation: Some(1),
+            container: None,
+        }
+    }
+
+    fn connect(pid: u32, comm: &str, daddr: &str, dport: u16, ts: u64) -> Event {
+        Event::Connect(ConnectEvent {
+            meta: meta(pid, comm, ts),
+            daddr: daddr.parse().expect("valid IP literal"),
+            dport,
+        })
+    }
+
+    #[test]
+    fn alerts_on_external_connect_plus_non_root_persistence_write() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(connect(600, "bash", "198.51.100.42", 4444, 1_000));
+        bus.push(Event::FileOpen(FileOpenEvent {
+            meta: meta(600, "bash", 2_000),
+            path: "/home/alice/.bashrc".to_string(),
+            flags: 0o101, // O_WRONLY | O_CREAT
+        }));
+        let alert = rule_external_connect_persistence(600, Some(99), &bus)
+            .expect("should alert on external connect + .bashrc write");
+        assert_eq!(alert.technique, "T1071/T1546");
+        assert!(alert.message.contains("/home/alice/.bashrc"));
+    }
+
+    #[test]
+    fn ignores_readonly_open_or_private_ip_for_persistence_chain() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(connect(601, "bash", "198.51.100.42", 443, 1_000));
+        bus.push(Event::FileOpen(FileOpenEvent {
+            meta: meta(601, "bash", 2_000),
+            path: "/home/alice/.bashrc".to_string(),
+            flags: 0, // O_RDONLY
+        }));
+        assert!(rule_external_connect_persistence(601, Some(99), &bus).is_none());
+
+        let mut bus2 = EventBus::new(Duration::from_secs(60));
+        bus2.push(connect(602, "bash", "10.0.0.10", 443, 1_000));
+        bus2.push(Event::FileRename(FileRenameEvent {
+            meta: meta(602, "bash", 2_000),
+            old_path: "/tmp/keys.tmp".to_string(),
+            new_path: "/home/alice/.ssh/authorized_keys".to_string(),
+            executable_path: None,
+        }));
+        assert!(rule_external_connect_persistence(602, Some(99), &bus2).is_none());
+    }
+
+    fn exec_event(pid: u32, comm: &str, image_path: &str, ts: u64) -> Event {
+        let mut ev = schema::fixtures::exec();
+        ev.meta = meta(pid, comm, ts);
+        ev.image_path = image_path.to_string();
+        ev.cmdline = image_path.to_string();
+        ev.argv = vec![image_path.to_string()];
+        Event::Exec(ev)
+    }
+
+    #[test]
+    fn alerts_on_temp_staging_exec_plus_external_egress() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(exec_event(700, "implant", "/dev/shm/implant", 1_000));
+        bus.push(connect(700, "implant", "203.0.113.9", 443, 2_000));
+        let alert = rule_temp_exec_external_egress(700, Some(99), &bus)
+            .expect("should alert on /dev/shm exec + external egress");
+        assert_eq!(alert.technique, "T1059/T1071");
+        assert!(alert.message.contains("/dev/shm/implant"));
+    }
+
+    #[test]
+    fn ignores_allowlisted_build_tools_and_standard_paths_for_temp_exec() {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(exec_event(701, "go", "/tmp/go-build123/main", 1_000));
+        bus.push(connect(701, "go", "203.0.113.9", 443, 2_000));
+        assert!(rule_temp_exec_external_egress(701, Some(99), &bus).is_none());
     }
 }

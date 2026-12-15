@@ -2,10 +2,11 @@
 //! service, account, systemd unit or launch item being created.
 
 use schema::{
-    FLAG_PERSISTENCE_ACCOUNT_ARTIFACT, FLAG_PERSISTENCE_ARTIFACT, FLAG_PERSISTENCE_BTM_ARTIFACT,
-    FLAG_PERSISTENCE_SYSTEMD_ARTIFACT, FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN,
-    FLAG_PERSISTENCE_TASK_ARTIFACT, FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT, FileOpenEvent,
-    FileRenameEvent, KernelModuleAction, KernelModuleEvent, detection::Severity,
+    BpfEvent, FLAG_PERSISTENCE_ACCOUNT_ARTIFACT, FLAG_PERSISTENCE_ARTIFACT,
+    FLAG_PERSISTENCE_BTM_ARTIFACT, FLAG_PERSISTENCE_SYSTEMD_ARTIFACT,
+    FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN, FLAG_PERSISTENCE_TASK_ARTIFACT,
+    FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT, FileOpenEvent, FileRenameEvent, KernelModuleAction,
+    KernelModuleEvent, detection::Severity,
 };
 
 use crate::{Alert, has_write_intent};
@@ -659,4 +660,89 @@ fn staged_module_path(event: &KernelModuleEvent) -> Option<&str> {
     let path = event.path.as_deref()?;
     let in_module_tree = MODULE_TREES.iter().any(|tree| path.starts_with(tree));
     (!in_module_tree).then_some(path)
+}
+
+/// Linux `<linux/bpf.h>` `BPF_PROG_LOAD` command number (`5`).
+const BPF_PROG_LOAD_CMD: u32 = 5;
+
+/// Legitimate Linux system, container, and security daemons that routinely load eBPF
+/// programs (`cgroup`, `socket`, `xdp`, or tracing filters).
+const BPF_PROG_LOAD_ALLOWED_COMMS: &[&str] = &[
+    "systemd",
+    "systemd-journal",
+    "systemd-udevd",
+    "systemd-logind",
+    "systemd-network",
+    "systemd-resolve",
+    "systemd-executo",
+    "dockerd",
+    "containerd",
+    "runc",
+    "crio",
+    "cilium-agent",
+    "kube-proxy",
+    "firewalld",
+    "falco",
+    "synthaea-agent",
+];
+
+/// T1014 — Rootkit / eBPF Program Load. Detects `bpf(BPF_PROG_LOAD)` (`cmd == 5`) by a
+/// process outside the allowlisted system/container daemons. `BPF_MAP_CREATE` and
+/// `BPF_PROG_ATTACH` are not alerted on alone to avoid noise.
+#[must_use]
+pub fn evaluate_bpf_operation(event: &BpfEvent) -> Vec<Alert> {
+    if event.cmd != BPF_PROG_LOAD_CMD {
+        return Vec::new();
+    }
+    if BPF_PROG_LOAD_ALLOWED_COMMS.contains(&event.meta.comm.as_str()) {
+        return Vec::new();
+    }
+    vec![Alert {
+        technique: "T1014",
+        severity: Severity::High,
+        message: format!(
+            "pid={} comm={}: eBPF program loaded via bpf(BPF_PROG_LOAD) by non-system process",
+            event.meta.pid, event.meta.comm,
+        ),
+    }]
+}
+
+#[cfg(test)]
+mod bpf_tests {
+    use schema::{BpfEvent, EventMeta, User};
+
+    use super::*;
+
+    fn bpf_event(comm: &str, cmd: u32) -> BpfEvent {
+        BpfEvent {
+            meta: EventMeta {
+                pid: 4242,
+                ppid: 1,
+                user: User::Unix { uid: 0, gid: 0 },
+                timestamp_ns: 1_000,
+                comm: comm.to_string(),
+                process_generation: Some(1),
+                parent_process_generation: Some(1),
+                container: None,
+            },
+            cmd,
+        }
+    }
+
+    #[test]
+    fn alerts_on_non_system_bpf_prog_load() {
+        let alerts = evaluate_bpf_operation(&bpf_event("bpfloader", 5));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].technique, "T1014");
+        assert_eq!(alerts[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn ignores_non_load_bpf_commands_and_allowlisted_daemons() {
+        assert!(evaluate_bpf_operation(&bpf_event("bpfloader", 0)).is_empty());
+        assert!(evaluate_bpf_operation(&bpf_event("bpfloader", 8)).is_empty());
+        assert!(evaluate_bpf_operation(&bpf_event("systemd", 5)).is_empty());
+        assert!(evaluate_bpf_operation(&bpf_event("dockerd", 5)).is_empty());
+        assert!(evaluate_bpf_operation(&bpf_event("containerd", 5)).is_empty());
+    }
 }
