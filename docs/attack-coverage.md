@@ -241,6 +241,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1564.001 | 3 | `sigma:rules/sigma/linux/hidden_temp_exec.yml` |
 | T1564.004 | 3 | `rules:crates/rules/src/stateless/defense_evasion.rs` |
 | T1572 | 3 | `sigma:rules/sigma/linux/modern_c2_tunnel_or_socat_exec.yml`, `sigma:rules/sigma/linux/ssh_tunnel_no_shell.yml`, `sigma:rules/sigma/linux/tunnel_tool.yml` |
+| T1574.011 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1588.002 | 3 | `sigma:rules/sigma/linux/offensive_tool_executed.yml` |
 | T1588.005 | 3 | `sigma:rules/sigma/linux/exploit_repo_cloned.yml` |
 | T1609 | 3 | `sigma:rules/sigma/linux/container_exec_shell.yml` |

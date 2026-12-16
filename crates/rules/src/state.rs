@@ -1387,12 +1387,15 @@ impl RuleState {
 
     /// To be called for every `RegistrySetEvent`. Reports a value set where Windows reads a
     /// program to start: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004), IFEO-DEBUGGER
-    /// (T1546.012, T1546.008), the other autostart locations and COM-HIJACK (T1546.015), see
-    /// [`crate::registry_autostart`].
+    /// (T1546.012, T1546.008), the other autostart locations, SERVICE-REGISTRY (T1574.011) and
+    /// COM-HIJACK (T1546.015), see [`crate::registry_autostart`].
     pub fn on_registry_set(&mut self, event: &schema::RegistrySetEvent) -> Vec<Alert> {
         let Some(write) = registry_autostart::autostart_write(event) else {
             return Vec::new();
         };
+        if write.is_windows_servicing(self.writer_image(&event.meta)) {
+            return Vec::new();
+        }
         self.alert_autostart_once(&event.meta, write.deduplication_key(), |image| {
             write.alert(image)
         })
@@ -1417,10 +1420,7 @@ impl RuleState {
         deduplication_key: String,
         alert_for: impl FnOnce(Option<&str>) -> Alert,
     ) -> Vec<Alert> {
-        let writer_image =
-            PidFact::current(&self.pid_image_path, writer.pid, writer.process_generation)
-                .filter(|path| !path.is_empty());
-        let alert = alert_for(writer_image);
+        let alert = alert_for(self.writer_image(writer));
         let counter = self.autostart_writes.get_or_insert_with(
             (writer.pid, writer.process_generation, deduplication_key),
             SlidingCounter::default,
@@ -1431,6 +1431,12 @@ impl RuleState {
             AUTOSTART_ALERT_WINDOW_NS,
             alert,
         )
+    }
+
+    /// The exec-time full image of the process `writer` describes, when known.
+    fn writer_image(&self, writer: &schema::EventMeta) -> Option<&str> {
+        PidFact::current(&self.pid_image_path, writer.pid, writer.process_generation)
+            .filter(|path| !path.is_empty())
     }
 
     /// To be called for every `UnitStopEvent` (the journal's report of a security unit stopping,
