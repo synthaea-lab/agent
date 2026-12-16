@@ -1175,8 +1175,8 @@ mod persistence_lexical_path_tests {
         assert!(check_persistence_write(&write_open(&deep)).is_none());
 
         let deep_build = format!(
-            "/home/user/workspace/project/{}/a/b/c/d/../../../../shared/generated/out.o",
-            "sub/".repeat(50)
+            "/home/user/workspace/project/{}/long_dir_one/long_dir_two/long_dir_three/long_dir_four/../../../../shared/generated/out.o",
+            "sub/".repeat(40)
         );
         assert!(deep_build.len() >= 255);
         assert!(check_persistence_write(&write_open(&deep_build)).is_none());

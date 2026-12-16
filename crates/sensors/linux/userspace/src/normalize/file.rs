@@ -298,11 +298,19 @@ fn proc_alias_link_and_rest(pid: u32, path: &str) -> Option<(String, &str)> {
 /// - Checks `metadata(&link).is_dir()` on the `/proc` link itself (not on the target string in
 ///   the host mount namespace) so container mount namespaces work while regular-file fds are
 ///   never rewritten into a bogus `/path/to/file/subpath`.
-/// - Skips paths that already filled the eBPF path buffer (`>= MAX_PATH_LEN - 1`) so
-///   padded-truncation evasion (`/dev/fd/3/././...` or `/proc/self/cwd/././...`) is not
-///   shortened below the truncation threshold before downstream rules inspect it.
+/// - Only skips resolution at `MAX_PATH_LEN - 1` (255 bytes) when the path carries repetitive
+///   padding (`/./`, `//`, `/..`, `/proc/`), so padded-truncation evasion (`/dev/fd/3/././...`,
+///   `/proc/self/cwd/././...`) is not shortened below 255 bytes, while a legitimate long
+///   filename (`/dev/fd/3/<245×a>`, `/proc/self/cwd/<240×a>`) still resolves to its real
+///   directory (e.g. `/etc/cron.d/<240×a>`).
 fn resolve_proc_alias_path(pid: u32, path: &str) -> Option<String> {
-    if path.len() >= wire::MAX_PATH_LEN - 1 {
+    if path.len() >= wire::MAX_PATH_LEN - 1
+        && path.matches("/./").count()
+            + path.matches("//").count()
+            + path.matches("/..").count()
+            + path.matches("/proc/").count()
+            >= 8
+    {
         return None;
     }
     let (link, rest) = proc_alias_link_and_rest(pid, path)?;
@@ -1258,13 +1266,21 @@ mod tests {
         let reg_handle = std::fs::File::create(&reg_file_path).unwrap();
         let reg_fd_path = format!("/dev/fd/{}/job", reg_handle.as_raw_fd());
         assert_eq!(open_of(pid, AT_FDCWD, reg_fd_path.as_bytes()), reg_fd_path);
-        // A buffer-filling 255-byte alias path must not be shortened below MAX_PATH_LEN - 1,
-        // so downstream padded-truncation detection still sees the full 255-byte length.
+        // A buffer-filling 255-byte padded alias path must not be shortened below
+        // MAX_PATH_LEN - 1, while a 255-byte unpadded long filename behind an alias MUST still
+        // resolve so `/dev/fd/3/<245×a>` or `/proc/self/cwd/<240×a>` reaches its real dir.
         let padded_alias = format!("/proc/self/cwd/{}", "./".repeat(120));
         let truncated_alias = &padded_alias[..wire::MAX_PATH_LEN - 1];
         assert_eq!(
             open_of(pid, AT_FDCWD, truncated_alias.as_bytes()),
             truncated_alias
+        );
+        let long_name = "a".repeat(wire::MAX_PATH_LEN - 1 - "/proc/self/cwd/".len());
+        let long_cwd_alias = format!("/proc/self/cwd/{long_name}");
+        assert_eq!(long_cwd_alias.len(), wire::MAX_PATH_LEN - 1);
+        assert_eq!(
+            open_of(pid, AT_FDCWD, long_cwd_alias.as_bytes()),
+            format!("{}/{long_name}", cwd.display())
         );
         // If the process is gone, the raw alias path is kept unchanged.
         assert_eq!(
