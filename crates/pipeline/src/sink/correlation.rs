@@ -185,6 +185,26 @@ impl DetectionSink {
         true
     }
 
+    /// Restores the active ML correlation scorer's threshold back to its shipped
+    /// `default_threshold` (used when a per-site calibration manifest expires or is
+    /// cleared by an administrator). Returns `true` if the threshold changed.
+    pub fn reset_ml_site_threshold(&self) -> bool {
+        let mut guard = self.ml_scorer.lock_recovering();
+        let Some(scorer) = guard.as_mut() else {
+            return false;
+        };
+        let previous = scorer.threshold();
+        if !scorer.reset_threshold_to_default() {
+            return false;
+        }
+        tracing::warn!(
+            previous_threshold = ?previous,
+            restored_threshold = ?scorer.default_threshold(),
+            "ML correlation scorer threshold reverted to shipped default"
+        );
+        true
+    }
+
     /// Drains up to `max` aggregated per-process minimum benign scores collected since the
     /// last upload, ready for `POST /api/ml/scores`.
     #[must_use]

@@ -59,6 +59,8 @@ pub struct CorrelationScorer {
     /// Conformal threshold: anomaly if score < threshold (issue #46).
     /// `None` for legacy models without calibration.
     threshold: Option<f32>,
+    /// Shipped threshold captured at load time so hot-expiry or admin reset can restore it.
+    default_threshold: Option<f32>,
     llr_config: LlrConfig,
 }
 
@@ -108,6 +110,7 @@ impl CorrelationScorer {
             bounds: parsed.bounds,
             bounds_policy,
             threshold: parsed.threshold,
+            default_threshold: parsed.threshold,
             llr_config: parsed.llr_config,
         })
     }
@@ -125,6 +128,12 @@ impl CorrelationScorer {
         self.threshold
     }
 
+    /// Shipped conformal decision threshold loaded from `model_metadata.json`, if any.
+    #[must_use]
+    pub fn default_threshold(&self) -> Option<f32> {
+        self.default_threshold
+    }
+
     /// Updates the active conformal decision threshold in place (used for verified per-site
     /// threshold hot-reloads). Rejects non-finite values and leaves the threshold unchanged.
     pub fn set_threshold(&mut self, threshold: f32) -> bool {
@@ -132,6 +141,16 @@ impl CorrelationScorer {
             return false;
         }
         self.threshold = Some(threshold);
+        true
+    }
+
+    /// Restores the active conformal decision threshold back to [`Self::default_threshold`].
+    /// Returns `true` if the active threshold changed.
+    pub fn reset_threshold_to_default(&mut self) -> bool {
+        if self.threshold == self.default_threshold {
+            return false;
+        }
+        self.threshold = self.default_threshold;
         true
     }
 
