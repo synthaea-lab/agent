@@ -356,6 +356,29 @@ fn persistence_location_or_dir(path: &str) -> Option<(&'static str, &'static str
     })
 }
 
+/// Linux eBPF `MAX_PATH_LEN - 1`: a path of this length filled the probe's path buffer and
+/// may have been truncated before the target filename.
+const EBPF_TRUNCATED_PATH_LEN: usize = 255;
+
+/// Minimum byte shrinkage from redundant `/./` or `//` segments required to classify a
+/// buffer-filling path as padding-truncation evasion rather than a legitimately deep path.
+const MIN_PADDING_TRUNCATION_SHRINK: usize = 32;
+
+/// Minimum count of `/./` or `//` sequences in a buffer-filling path to classify it as
+/// padding-truncation evasion (T1036).
+const MIN_PADDING_SEQUENCES: usize = 8;
+
+/// Whether `path` filled the eBPF path buffer (`>= 255` bytes) with repetitive `/./` or `//`
+/// padding that hides the real tail of the path from lexical matching.
+fn is_padded_truncated_path(path: &str) -> bool {
+    if path.len() < EBPF_TRUNCATED_PATH_LEN {
+        return false;
+    }
+    let normalized = crate::lexical_path::normalize_lexical_path(path);
+    path.len().saturating_sub(normalized.len()) >= MIN_PADDING_TRUNCATION_SHRINK
+        && path.matches("/./").count() + path.matches("//").count() >= MIN_PADDING_SEQUENCES
+}
+
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
 /// relative one absolute from `/proc` (wire v30). A process that has already exited when the event
 /// is normalized leaves the raw relative path, so the substring filter still tolerates it as long
@@ -365,7 +388,20 @@ fn persistence_location_or_dir(path: &str) -> Option<(&'static str, &'static str
 /// The match before the package-manager lineage gate, which `RuleState` applies.
 #[must_use]
 pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
-    persistence_write_alert(event, persistence_location_or_dir(&event.path)?)
+    if let Some(location) = persistence_location_or_dir(&event.path) {
+        return persistence_write_alert(event, location);
+    }
+    if has_write_intent(event.flags) && is_padded_truncated_path(&event.path) {
+        return Some(Alert {
+            technique: "T1036",
+            severity: Severity::High,
+            message: format!(
+                "pid={} comm={}: write to padded truncated path (possible path-filter/persistence evasion): {}",
+                event.meta.pid, event.meta.comm, event.path,
+            ),
+        });
+    }
+    None
 }
 
 /// A file renamed into a persistence location: `mv` of a file staged on the same
@@ -377,7 +413,19 @@ pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
 /// temporary file, dpkg's `.dpkg-new`): not reported twice.
 #[must_use]
 pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert> {
-    let (technique, matched_pattern) = persistence_location_or_dir(&event.new_path)?;
+    let Some((technique, matched_pattern)) = persistence_location_or_dir(&event.new_path) else {
+        if is_padded_truncated_path(&event.new_path) {
+            return Some(Alert {
+                technique: "T1036",
+                severity: Severity::High,
+                message: format!(
+                    "pid={} comm={}: file renamed to padded truncated path (possible path-filter/persistence evasion): {} -> {}",
+                    event.meta.pid, event.meta.comm, event.old_path, event.new_path,
+                ),
+            });
+        }
+        return None;
+    };
     // Suppress only atomic in-place saves inside the same normalized parent directory
     // (e.g. `/etc/cron.d/.tmp` -> `/etc/cron.d/job`), never cross-directory renames from a
     // staging path that merely contains the same substring (`/tmp/etc/cron.d/x` -> `/etc/cron.d/x`).
@@ -1067,5 +1115,43 @@ mod persistence_lexical_path_tests {
                 "relative path {safe_relative} must not false-positive"
             );
         }
+    }
+
+    #[test]
+    fn catches_padded_truncated_write_and_rename_paths_without_fp_on_deep_paths() {
+        // 255-byte `/./` padding attack (truncated before `/etc/cron.d/x` by eBPF MAX_PATH_LEN).
+        let padded = "/.".repeat(127) + "/";
+        assert_eq!(padded.len(), 255);
+        let alert = check_persistence_write(&write_open(&padded))
+            .expect("padded truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let slash_padded = "/".repeat(255);
+        let alert = check_persistence_write(&write_open(&slash_padded))
+            .expect("slash-padded truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let padded_rename = FileRenameEvent {
+            meta: meta(),
+            old_path: "/tmp/staged".to_string(),
+            new_path: padded.clone(),
+            executable_path: None,
+        };
+        let alert =
+            check_persistence_rename(&padded_rename).expect("padded truncated rename must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        // Read-only open of a padded path does not alert here.
+        let mut ro = write_open(&padded);
+        ro.flags = 0; // O_RDONLY
+        assert!(check_persistence_write(&ro).is_none());
+
+        // Legitimate deep 260-byte path with no `/./` or `//` padding stays silent.
+        let deep = format!(
+            "/home/user/project/node_modules/{}/index.js",
+            "a".repeat(230)
+        );
+        assert!(deep.len() >= 255);
+        assert!(check_persistence_write(&write_open(&deep)).is_none());
     }
 }
