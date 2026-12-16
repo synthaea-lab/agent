@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use transport::{TransportClient, TransportError};
 use updater::{
     SiteCalibrationManifest, UpdaterError, ml_threshold::DEFAULT_ML_THRESHOLD_MAX_AGE_SECS,
@@ -36,6 +36,53 @@ const POLL_ENV: &str = "SYNTHAEA_ML_THRESHOLD_POLL_SECS";
 
 fn threshold_manifest_path(content_root: &Path) -> PathBuf {
     content_root.join("ml").join("site-threshold.json")
+}
+
+fn threshold_watermark_path(content_root: &Path) -> PathBuf {
+    content_root.join("ml").join("site-threshold.watermark")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ThresholdWatermark {
+    model_family: String,
+    model_version: String,
+    calibrated_at: u64,
+}
+
+fn load_watermark(content_root: &Path, model_family: &str, model_version: &str) -> Option<u64> {
+    let bytes = std::fs::read(threshold_watermark_path(content_root)).ok()?;
+    let wm: ThresholdWatermark = serde_json::from_slice(&bytes).ok()?;
+    if wm.model_family != model_family || wm.model_version != model_version {
+        return None;
+    }
+    Some(wm.calibrated_at)
+}
+
+fn persist_watermark(
+    content_root: &Path,
+    model_family: &str,
+    model_version: &str,
+    calibrated_at: u64,
+) {
+    let best = load_watermark(content_root, model_family, model_version)
+        .map_or(calibrated_at, |prev| prev.max(calibrated_at));
+    let dest = threshold_watermark_path(content_root);
+    if let Some(dir) = dest.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!(path = %dir.display(), error = %e, "ml threshold sync: failed to create watermark dir");
+        return;
+    }
+    let wm = ThresholdWatermark {
+        model_family: model_family.to_owned(),
+        model_version: model_version.to_owned(),
+        calibrated_at: best,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&wm)
+        && let Err(e) = updater::fsutil::write_atomically(content_root, &dest, &bytes)
+    {
+        tracing::warn!(path = %dest.display(), error = %e, "ml threshold sync: failed to persist watermark");
+    }
 }
 
 /// Wire payload matching `server/lib/content/ml-site-threshold-publish.ts` (`MlScoreBatchPayload`).
@@ -128,11 +175,20 @@ fn calibrated_at_in_force(
     model_family: &str,
     model_version: &str,
 ) -> Option<u64> {
-    let bytes = std::fs::read(threshold_manifest_path(content_root)).ok()?;
-    let manifest: SiteCalibrationManifest = serde_json::from_slice(&bytes).ok()?;
-    manifest.verify_signature().ok()?;
-    manifest.check_model(model_family, model_version).ok()?;
-    Some(manifest.calibrated_at)
+    let cached = std::fs::read(threshold_manifest_path(content_root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SiteCalibrationManifest>(&bytes).ok())
+        .filter(|m| {
+            m.verify_signature().is_ok() && m.check_model(model_family, model_version).is_ok()
+        })
+        .map(|m| m.calibrated_at);
+    let watermark = load_watermark(content_root, model_family, model_version);
+    match (cached, watermark) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Uploads any pending benign per-process scores drained from `sink`.
@@ -225,6 +281,12 @@ pub(crate) fn poll_threshold_once(
     let bytes = serde_json::to_vec_pretty(&manifest).context("serializing verified manifest")?;
     updater::fsutil::write_atomically(content_root, &dest, &bytes)
         .with_context(|| format!("writing {}", dest.display()))?;
+    persist_watermark(
+        content_root,
+        model_family,
+        model_version,
+        manifest.calibrated_at,
+    );
 
     Ok(ThresholdOutcome::Applied {
         calibrated_at: manifest.calibrated_at,
@@ -252,14 +314,12 @@ pub(crate) enum SyncAction {
 
 fn remove_cached_manifest(content_root: &Path) {
     let path = threshold_manifest_path(content_root);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!(
+    if let Err(e) = updater::fsutil::remove_file_under(content_root, &path) {
+        tracing::warn!(
             path = %path.display(),
             error = %e,
             "ml threshold sync: failed to remove cached site threshold manifest"
-        ),
+        );
     }
 }
 
@@ -289,12 +349,14 @@ pub(crate) fn sync_threshold_step(
             };
         }
         Ok(ThresholdOutcome::NothingPublished) => {
-            remove_cached_manifest(content_root);
-            if active_calibrated_at.take().is_some() {
+            if let Some(cal_at) = active_calibrated_at.take() {
+                persist_watermark(content_root, model_family, model_version, cal_at);
+                remove_cached_manifest(content_root);
                 return SyncAction::ResetToDefault {
                     reason: "server has no active site threshold (404)",
                 };
             }
+            remove_cached_manifest(content_root);
             tracing::debug!("ml threshold sync: nothing published yet");
             return SyncAction::Keep;
         }
@@ -325,6 +387,7 @@ pub(crate) fn sync_threshold_step(
     if let Some(cal_at) = *active_calibrated_at
         && updater::snapshot::is_expired(cal_at, now_secs, DEFAULT_ML_THRESHOLD_MAX_AGE_SECS)
     {
+        persist_watermark(content_root, model_family, model_version, cal_at);
         remove_cached_manifest(content_root);
         *active_calibrated_at = None;
         return SyncAction::ResetToDefault {
@@ -689,5 +752,52 @@ mod tests {
         // Subsequent 404 is a no-op (Keep).
         let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 120, &mut active);
         assert_eq!(act, SyncAction::Keep);
+
+        // Anti-rollback: replaying the same or older manifest after a 404 must be rejected.
+        *source.manifest.borrow_mut() = Some(signed_manifest(NOW, -0.0412));
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 180, &mut active);
+        assert_eq!(act, SyncAction::Keep);
+        assert_eq!(active, None);
+
+        *source.manifest.borrow_mut() = Some(signed_manifest(NOW - 30, -0.0499));
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 180, &mut active);
+        assert_eq!(act, SyncAction::Keep);
+        assert_eq!(active, None);
+
+        // A strictly newer manifest after a 404 still applies cleanly.
+        *source.manifest.borrow_mut() = Some(signed_manifest(NOW + 240, -0.031));
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 240, &mut active);
+        assert!(matches!(
+            act,
+            SyncAction::Apply { calibrated_at, .. } if calibrated_at == NOW + 240
+        ));
+        assert_eq!(active, Some(NOW + 240));
+    }
+
+    #[test]
+    fn hot_expiry_resets_when_server_still_serves_same_expired_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = FakeSource {
+            uploaded: RefCell::new(Vec::new()),
+            manifest: RefCell::new(Some(signed_manifest(NOW, -0.0412))),
+        };
+        let mut active = None;
+
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW, &mut active);
+        assert!(matches!(act, SyncAction::Apply { .. }));
+
+        // Server still serves the same manifest (`UpToDate`), now past 14-day TTL -> resets!
+        let after_expiry = NOW + DEFAULT_ML_THRESHOLD_MAX_AGE_SECS + 1;
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            after_expiry,
+            &mut active,
+        );
+        assert!(matches!(act, SyncAction::ResetToDefault { .. }));
+        assert_eq!(active, None);
+        assert!(!threshold_manifest_path(dir.path()).exists());
     }
 }
