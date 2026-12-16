@@ -431,6 +431,89 @@ fn a_process_named_systemd_stamping_a_timer_still_alerts() {
     );
 }
 
+// ── systemd-timesyncd saving its clock file (default set on Debian 13, 2026-12-16) ──
+//
+// timesyncd sets the mtime of `/var/lib/systemd/timesync/clock` at every sync. Its `comm` is the
+// kernel's 15-byte cut of `systemd-timesyncd`, and it starts before the agent.
+
+const TIMESYNCD: &str = "/usr/lib/systemd/systemd-timesyncd";
+const TIMESYNCD_COMM: &str = "systemd-timesyn";
+const TIMESYNCD_CLOCK: &str = "/var/lib/systemd/timesync/clock";
+
+#[test]
+fn timesyncd_saving_its_clock_file_does_not_alert() {
+    // `/systemd/timesync/clock` where `/var/lib` is a mount of its own; `/lib/systemd/` on a host
+    // without merged /usr.
+    for (image, path) in [
+        (TIMESYNCD, TIMESYNCD_CLOCK),
+        (TIMESYNCD, "/systemd/timesync/clock"),
+        ("/lib/systemd/systemd-timesyncd", TIMESYNCD_CLOCK),
+    ] {
+        assert!(
+            set_time_on_after_exec(TIMESYNCD_COMM, image, path).is_empty(),
+            "{image} on {path}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn timesyncd_started_before_the_agent_is_known_by_the_startup_seed() {
+    let mut state = crate::RuleState::new();
+    state.seed_processes([(4242, TIMESYNCD_COMM.into(), Some(TIMESYNCD.into()), None)]);
+    let mut event = linux_event(TIMESYNCD_COMM);
+    event.path = TIMESYNCD_CLOCK.into();
+    assert!(state.on_file_set_time(&event).is_empty());
+}
+
+#[test]
+fn timesyncd_setting_the_time_of_any_other_file_still_alerts() {
+    for path in [
+        "/var/lib/systemd/timesync/clock.bak",
+        "/var/lib/systemd/timesync/other",
+        "/var/lib/timesync/clock",
+        "/var/lib/systemd/timers/clock",
+        "/etc/passwd",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec(TIMESYNCD_COMM, TIMESYNCD, path).len(),
+            1,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_process_posing_as_timesyncd_still_alerts_on_the_clock_file() {
+    // A copy exec'd from /tmp, the system python3 renamed with PR_SET_NAME, and a basename that
+    // only starts like the real one.
+    for image in [
+        "/tmp/systemd-timesyncd",
+        "/usr/bin/python3",
+        "/usr/lib/systemd/systemd-timesyncd-x",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec(TIMESYNCD_COMM, image, TIMESYNCD_CLOCK).len(),
+            1,
+            "{image}"
+        );
+    }
+}
+
+#[test]
+fn timesyncd_with_no_known_image_fails_closed() {
+    // The settled path: with no exec and no seed, `on_file_set_time` would hold the event back
+    // for an exec that may still be in flight.
+    let mut event = linux_event(TIMESYNCD_COMM);
+    event.path = TIMESYNCD_CLOCK.into();
+    assert_eq!(
+        crate::RuleState::new()
+            .on_file_set_time_settled(&event)
+            .len(),
+        1
+    );
+}
+
 // ── children of a package manager and Debian's initramfs builder (lab, 2026-12-03) ──
 //
 // A dpkg upgrade that rebuilt the initramfs on Debian 12 raised T1070.006 ×838: `tar` extracting
