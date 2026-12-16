@@ -561,3 +561,127 @@ fn the_other_values_of_a_per_user_com_class_stay_quiet() {
         );
     }
 }
+
+const SERVICES: &str = r"HKLM\SYSTEM\CurrentControlSet\Services";
+
+#[test]
+fn a_service_program_or_dll_written_into_its_key_alerts_service_registry_medium() {
+    for (key, value, kind) in [
+        (
+            format!(r"{SERVICES}\Spooler"),
+            "ImagePath",
+            "service image path",
+        ),
+        (
+            r"HKLM\SYSTEM\ControlSet001\Services\wuauserv".to_string(),
+            "FailureCommand",
+            "service failure command",
+        ),
+        (
+            format!(r"{SERVICES}\IKEEXT\Parameters"),
+            "ServiceDll",
+            "service DLL",
+        ),
+        (format!(r"{SERVICES}\IKEEXT"), "ServiceDll", "service DLL"),
+        (
+            r"SYSTEM\CurrentControlSet\Services\Spooler".to_string(),
+            "imagepath",
+            "service image path",
+        ),
+    ] {
+        let alert = single_alert(&key, value);
+        assert_eq!(alert.technique, "T1574.011", r"{key}\{value}");
+        assert_eq!(alert.severity, Severity::Medium, r"{key}\{value}");
+        assert!(alert.message.contains(kind), "{}", alert.message);
+    }
+}
+
+#[test]
+fn a_service_write_whose_key_names_only_the_service_stays_quiet() {
+    // The SCM's own writes, through the `Services` handle it opened at boot.
+    let mut state = state_with_writer();
+    for value in ["ImagePath", "ServiceDll", "FailureCommand"] {
+        assert!(
+            state
+                .on_registry_set(&write_under(unresolved("SynthaeaDemoSvc"), value, 0))
+                .is_empty(),
+            "{value} alerted"
+        );
+    }
+}
+
+#[test]
+fn the_other_values_and_keys_of_a_service_stay_quiet() {
+    let mut state = state_with_writer();
+    for (key, value) in [
+        (format!(r"{SERVICES}\BITS"), "Start"),
+        (format!(r"{SERVICES}\WinDefend\Security"), "Security"),
+        (format!(r"{SERVICES}\Spooler"), "FailureActions"),
+        (format!(r"{SERVICES}\IKEEXT\Parameters"), "ServiceMain"),
+        (format!(r"{SERVICES}\Spooler\Performance"), "ImagePath"),
+        (SERVICES.to_string(), "ImagePath"),
+    ] {
+        assert!(
+            state
+                .on_registry_set(&write_under(resolved(&key), value, 0))
+                .is_empty(),
+            r"{key}\{value} alerted"
+        );
+    }
+}
+
+const SERVICING_STACK_WORKER: &str = r"C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_10.0.26100.8872_none_a4fce299776b787f\TiWorker.exe";
+
+/// The alerts a write of `value_name` under `key` raises when `image` wrote it.
+fn alerts_from_writer(image: &str, key: &str, value_name: &str) -> Vec<Alert> {
+    let mut state = RuleState::new();
+    state.on_exec(&ExecEvent {
+        image_path: image.to_string(),
+        ..exec_event_win(WRITER_PID, 4, "TiWorker.exe", "", 0)
+    });
+    state.on_registry_set(&write_under(resolved(key), value_name, 0))
+}
+
+#[test]
+fn the_servicing_stack_installing_a_service_stays_quiet() {
+    for (key, value) in [
+        (format!(r"{SERVICES}\LPDSVC"), "ImagePath"),
+        (format!(r"{SERVICES}\LPDSVC\Parameters"), "ServiceDll"),
+    ] {
+        assert!(
+            alerts_from_writer(SERVICING_STACK_WORKER, &key, value).is_empty(),
+            r"{key}\{value} alerted"
+        );
+    }
+}
+
+#[test]
+fn the_servicing_stack_writing_another_autostart_location_still_alerts() {
+    let alerts = alerts_from_writer(SERVICING_STACK_WORKER, USER_RUN, "Updater");
+    assert_eq!(alerts.len(), 1);
+}
+
+#[test]
+fn a_servicing_worker_name_outside_the_servicing_stack_directory_still_alerts() {
+    for image in [
+        r"C:\Windows\Temp\TiWorker.exe",
+        r"C:\Windows\WinSxS\TiWorker.exe",
+        r"C:\Windows\WinSxS\amd64_microsoft-windows-payload_31bf3856ad364e35_1.0.0.0_none_0\TiWorker.exe",
+        r"C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_1\sub\TiWorker.exe",
+        r"\\host\c$\Windows\WinSxS\amd64_microsoft-windows-servicingstack_1\TiWorker.exe",
+    ] {
+        let alerts = alerts_from_writer(image, &format!(r"{SERVICES}\Spooler"), "ImagePath");
+        assert_eq!(alerts.len(), 1, "{image} left out");
+    }
+}
+
+#[test]
+fn a_service_write_by_an_unknown_writer_still_alerts() {
+    let mut state = RuleState::new();
+    let alerts = state.on_registry_set(&write_under(
+        resolved(&format!(r"{SERVICES}\Spooler")),
+        "ImagePath",
+        0,
+    ));
+    assert_eq!(alerts.len(), 1);
+}
