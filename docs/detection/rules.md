@@ -271,6 +271,13 @@ where a `%(…)` macro runs a shell command whenever rpm, or dnf through librpm,
 and for pacman's hook directories (`/etc/pacman.d/hooks/`, `/usr/share/libalpm/hooks/`): all
 are T1546.016.
 
+A write-intent open or a rename whose path fills the Linux eBPF 255-byte path buffer
+(`MAX_PATH_LEN - 1`) with repetitive padding segments (`/./`, `//`, `/..`, `/proc/`, at least 8
+sequences and at least 32 bytes of lexical shrinkage) raises **T1036** (`Severity::High`),
+closing padding-truncation evasion (`is_padded_truncated_path` in
+[`persistence.rs`](../../crates/rules/src/stateless/persistence.rs)) without false-positiving on
+legitimate deep paths.
+
 ### Linux account-service false positive
 
 - **`accounts-daemon` reading `/etc/shadow` (T1003.008).** accountsservice reloads its user

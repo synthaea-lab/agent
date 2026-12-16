@@ -498,19 +498,17 @@ pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> 
         _ => return false,
     };
     let is_pacman = basename == "pacman";
-    args.iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
-            long.iter()
-                .any(|option| matches_long_option(arg, option, is_pacman))
-                || (!short.is_empty()
-                    && arg.starts_with('-')
-                    && !arg.starts_with("--")
-                    && arg[1..]
-                        .bytes()
-                        .take_while(u8::is_ascii_alphabetic)
-                        .any(|flag| short.contains(&flag)))
-        })
+    args.iter().any(|arg| {
+        long.iter()
+            .any(|option| matches_long_option(arg, option, is_pacman))
+            || (!short.is_empty()
+                && arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphabetic)
+                    .any(|flag| short.contains(&flag)))
+    })
 }
 
 /// Interpreters that host a first-party package manager run as a script or module: Node.js
@@ -956,6 +954,8 @@ mod package_manager_tests {
             ("/usr/bin/dpkg", &["--pre-invoke", "x", "-i", "a.deb"][..]),
             ("/usr/bin/dpkg", &["--status-logger=x", "-i", "a.deb"][..]),
             ("/usr/bin/rpm", &["--eval", "%(id)"][..]),
+            // `--` as the value of `--qf` does not end option parsing in rpm(8).
+            ("/usr/bin/rpm", &["--qf", "--", "--eval", "%(id)"][..]),
             (
                 "/usr/bin/rpm",
                 &["--predefine", "x %(id)", "-q", "bash"][..],
