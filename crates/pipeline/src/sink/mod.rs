@@ -782,6 +782,15 @@ impl DetectionSink {
         self.tamper_events.load(Ordering::Relaxed)
     }
 
+    /// What the correlator's bounded web-shell pairing state and its UDP flow gate have shed since
+    /// start, for the health beacon (#354). The engine lock is held for two field copies.
+    pub fn correlator_shedding(
+        &self,
+    ) -> (correlator::WebShellShedding, correlator::UdpSendShedding) {
+        let engine = self.correlator.lock_recovering();
+        (engine.web_shell_shedding(), engine.udp_send_shedding())
+    }
+
     /// IOC engine figures for the health beacon: indicators in force, findings raised, matches
     /// the cooldown absorbed (#60).
     pub fn ioc_counts(&self) -> (u64, u64, u64) {

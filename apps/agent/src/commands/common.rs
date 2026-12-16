@@ -387,6 +387,11 @@ pub(crate) fn health_collector(
                 etw_cmdlines_from_creation = beacon.etw_cmdlines_from_creation,
                 etw_cmdlines_lost = beacon.etw_cmdlines_lost,
                 etw_creation_cmdlines_shed = beacon.etw_creation_cmdlines_shed,
+                web_shell_pending_overflow = beacon.web_shell_pending_overflow,
+                web_shell_requests_evicted = beacon.web_shell_requests_evicted,
+                web_shell_late_window_expired = beacon.web_shell_late_window_expired,
+                udp_send_repeats_suppressed = beacon.udp_send_repeats_suppressed,
+                udp_send_flows_evicted = beacon.udp_send_flows_evicted,
                 "health beacon"
             );
             // #24/#134: the dedicated health channel — best-effort, an

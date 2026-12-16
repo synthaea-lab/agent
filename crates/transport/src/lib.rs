@@ -43,6 +43,9 @@
 //! 3. `ack()` deletes segment only after successful upload
 //! 4. On crash before ack, segment is re-delivered on restart
 
+// The heartbeat test spells the whole beacon out in one `json!`, which outgrows the default 128.
+#![cfg_attr(test, recursion_limit = "256")]
+
 mod client;
 mod config;
 mod detection_upload;

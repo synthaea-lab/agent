@@ -224,6 +224,37 @@ fn a_beacon_from_an_agent_without_the_etw_command_line_counters_parses_with_zero
     assert_eq!(etw_cmdlines(&beacon), [0; 3]);
 }
 
+/// What the correlator's bounded state shed (#354), in beacon order.
+fn correlator_shed(beacon: &HealthBeacon) -> [u64; 5] {
+    [
+        beacon.web_shell_pending_overflow,
+        beacon.web_shell_requests_evicted,
+        beacon.web_shell_late_window_expired,
+        beacon.udp_send_repeats_suppressed,
+        beacon.udp_send_flows_evicted,
+    ]
+}
+
+#[test]
+fn a_beacon_from_an_agent_without_the_correlator_counters_parses_with_zeros() {
+    let beacon: HealthBeacon = serde_json::from_str(&beacon_json("")).unwrap();
+    assert_eq!(correlator_shed(&beacon), [0; 5]);
+}
+
+#[test]
+fn the_correlator_counters_round_trip() {
+    let beacon: HealthBeacon = serde_json::from_str(&beacon_json(
+        r#","web_shell_pending_overflow":41,"web_shell_requests_evicted":42,
+        "web_shell_late_window_expired":43,"udp_send_repeats_suppressed":44,
+        "udp_send_flows_evicted":45"#,
+    ))
+    .unwrap();
+    assert_eq!(correlator_shed(&beacon), [41, 42, 43, 44, 45]);
+    let back: HealthBeacon =
+        serde_json::from_str(&serde_json::to_string(&beacon).unwrap()).unwrap();
+    assert_eq!(back, beacon);
+}
+
 #[test]
 fn the_etw_command_line_counters_round_trip() {
     let beacon: HealthBeacon = serde_json::from_str(&beacon_json(

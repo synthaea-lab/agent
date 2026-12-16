@@ -31,7 +31,7 @@ mod udp_flows;
 
 pub use bayes::{BeliefState, BeliefTerms};
 pub use behavior::BehaviorVector;
-pub use engine::{CorrelationEngine, KillShield, MlUpdateError};
+pub use engine::{CorrelationEngine, KillShield, MlUpdateError, WebShellShedding};
 pub use event_window::EventBus;
 pub use rules::CorrelationAlert;
 pub use udp_flows::UdpSendShedding;

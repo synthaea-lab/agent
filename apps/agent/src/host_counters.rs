@@ -161,6 +161,7 @@ impl HostCountersSource for AgentHostCounters {
             .as_ref()
             .map(|read| read())
             .unwrap_or_default();
+        let (web_shell, udp_send) = self.sink.correlator_shedding();
         let (ioc_indicators, ioc_findings, ioc_cooled_down) = self.sink.ioc_counts();
         let (ioc_own_skipped, ioc_sibling_skipped) = self.sink.ioc_own_skips();
         HostCounters {
@@ -195,6 +196,11 @@ impl HostCountersSource for AgentHostCounters {
             etw_cmdlines_from_creation: etw_shed.cmdlines_from_creation,
             etw_cmdlines_lost: etw_shed.cmdlines_lost,
             etw_creation_cmdlines_shed: etw_shed.creation_cmdlines_shed,
+            web_shell_pending_overflow: web_shell.pending_overflow,
+            web_shell_requests_evicted: web_shell.requests_evicted,
+            web_shell_late_window_expired: web_shell.late_window_expired,
+            udp_send_repeats_suppressed: udp_send.repeats_suppressed,
+            udp_send_flows_evicted: udp_send.flows_evicted,
         }
     }
 }
@@ -399,6 +405,22 @@ mod tests {
         sink.emit("T1059", "an ordinary alert");
         let counters = AgentHostCounters::new(sink, WatchdogReport::default()).host_counters();
         assert_eq!(counters.alerts_dropped, 0);
+    }
+
+    #[test]
+    fn a_sink_that_shed_nothing_reports_zero_correlator_counters() {
+        let sink = sink("correlator-shed-zero");
+        let counters = AgentHostCounters::new(sink, WatchdogReport::default()).host_counters();
+        assert_eq!(
+            [
+                counters.web_shell_pending_overflow,
+                counters.web_shell_requests_evicted,
+                counters.web_shell_late_window_expired,
+                counters.udp_send_repeats_suppressed,
+                counters.udp_send_flows_evicted,
+            ],
+            [0; 5]
+        );
     }
 
     /// The ETW shedding counts, in beacon order.

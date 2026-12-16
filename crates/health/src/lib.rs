@@ -102,6 +102,16 @@ pub struct HostCounters {
     pub etw_cmdlines_lost: u64,
     /// Windows creation records the command-line store dropped at its cap.
     pub etw_creation_cmdlines_shed: u64,
+    /// Correlator web-shell candidates alerted generically because the pending queue was full.
+    pub web_shell_pending_overflow: u64,
+    /// Access-log requests the correlator's request ring dropped before a shell used them.
+    pub web_shell_requests_evicted: u64,
+    /// Pending web shells whose late window closed with no access-log line.
+    pub web_shell_late_window_expired: u64,
+    /// UDP sends the correlator's flow gate kept off the bus as repeats of an admitted flow.
+    pub udp_send_repeats_suppressed: u64,
+    /// UDP flows the gate forgot at its cap while still remembered.
+    pub udp_send_flows_evicted: u64,
 }
 
 /// Reads the [`HostCounters`].
@@ -312,6 +322,11 @@ impl HealthCollector {
             etw_cmdlines_from_creation: host.etw_cmdlines_from_creation,
             etw_cmdlines_lost: host.etw_cmdlines_lost,
             etw_creation_cmdlines_shed: host.etw_creation_cmdlines_shed,
+            web_shell_pending_overflow: host.web_shell_pending_overflow,
+            web_shell_requests_evicted: host.web_shell_requests_evicted,
+            web_shell_late_window_expired: host.web_shell_late_window_expired,
+            udp_send_repeats_suppressed: host.udp_send_repeats_suppressed,
+            udp_send_flows_evicted: host.udp_send_flows_evicted,
         }
     }
 }
@@ -422,6 +437,11 @@ mod tests {
             etw_cmdlines_from_creation: 28,
             etw_cmdlines_lost: 29,
             etw_creation_cmdlines_shed: 30,
+            web_shell_pending_overflow: 41,
+            web_shell_requests_evicted: 42,
+            web_shell_late_window_expired: 43,
+            udp_send_repeats_suppressed: 44,
+            udp_send_flows_evicted: 45,
         }));
 
         let (tx, rx) = mpsc::channel();
@@ -532,6 +552,17 @@ mod tests {
             ),
             (28, 29, 30),
             "what became of the command lines the Windows ETW sensor could not read rides the beacon"
+        );
+        assert_eq!(
+            (
+                beacon.web_shell_pending_overflow,
+                beacon.web_shell_requests_evicted,
+                beacon.web_shell_late_window_expired,
+                beacon.udp_send_repeats_suppressed,
+                beacon.udp_send_flows_evicted
+            ),
+            (41, 42, 43, 44, 45),
+            "what the correlator's bounded state sheds rides the beacon (#354)"
         );
     }
 

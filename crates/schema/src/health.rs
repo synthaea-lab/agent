@@ -171,4 +171,25 @@ pub struct HealthBeacon {
     /// platforms and in an older beacon.
     #[serde(default)]
     pub etw_creation_cmdlines_shed: u64,
+    /// Cumulative shells the correlator alerted generically at once because its 256-entry pending
+    /// web-shell queue was full: no access-log line was paired with them (issue #354). Zero in a
+    /// beacon from an older agent.
+    #[serde(default)]
+    pub web_shell_pending_overflow: u64,
+    /// Cumulative access-log requests dropped from the correlator's 512-entry ring before a pending
+    /// shell could use them. Zero in a beacon from an older agent.
+    #[serde(default)]
+    pub web_shell_requests_evicted: u64,
+    /// Cumulative pending shells whose late window closed with no access-log line. Zero in a beacon
+    /// from an older agent.
+    #[serde(default)]
+    pub web_shell_late_window_expired: u64,
+    /// Cumulative `UdpSend` datagrams of a flow already admitted within the re-admission interval,
+    /// kept off the bus by the correlator's UDP flow gate. Zero in a beacon from an older agent.
+    #[serde(default)]
+    pub udp_send_repeats_suppressed: u64,
+    /// Cumulative flows the UDP flow gate forgot at its cap while still remembered as recently
+    /// admitted. Zero in a beacon from an older agent.
+    #[serde(default)]
+    pub udp_send_flows_evicted: u64,
 }
