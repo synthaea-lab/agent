@@ -395,31 +395,76 @@ pub fn image_is_apt_method(image: Option<&str>) -> bool {
         && image.is_some_and(|path| path.to_ascii_lowercase().starts_with(APT_METHODS_DIR))
 }
 
+/// Distribution-owned binary directories that host genuine OS package installers.
+/// Deliberately excludes `/usr/local/`, `/opt/`, and `/usr/share/`: an attacker or admin
+/// binary named `dpkg` or `rpm` placed there must never inherit the persistence-write
+/// exemption.
+const OS_PACKAGE_INSTALLER_DIRS: &[&str] = &["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/"];
+
+/// Distribution OS package installers that legitimately write system persistence locations
+/// (`/etc/cron.d/`, `/etc/systemd/system/`, `/etc/pam.d/`, `/usr/bin/`, …) during normal
+/// package installation or upgrade.
+///
+/// Deliberately excludes:
+/// - APT front ends (`apt`, `apt-get`, `aptitude`) and APT methods (`/usr/lib/apt/methods/*`),
+///   whose children may be APT hooks rather than package maintainer scripts;
+/// - language and third-party package managers (`pip`, `pip2`, `pip3`, `npm`, `snap`, `snapd`),
+///   which execute arbitrary package-author code (`setup.py`, `postinstall`) and do not install
+///   OS cron/PAM/sudoers files.
+const OS_PACKAGE_INSTALLER_NAMES: &[&str] =
+    &["dpkg", "rpm", "dnf", "yum", "zypper", "pacman", "apk"];
+
+/// Whether `image` is a distribution OS package installer living directly inside a
+/// distribution-owned binary directory ([`OS_PACKAGE_INSTALLER_DIRS`], no `..`, no nested
+/// subdirectory). Used by the `rules` crate's persistence-write gate so neither a masqueraded
+/// binary under `/usr/local/bin/` or `/opt/`, nor a language package manager (`pip`, `npm`),
+/// nor an APT front end/method can silence a persistence write.
+#[must_use]
+pub fn image_is_os_package_installer(image: Option<&str>) -> bool {
+    let Some(path) = image.filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    if has_parent_component(&lower) {
+        return false;
+    }
+    OS_PACKAGE_INSTALLER_DIRS.iter().any(|dir| {
+        lower
+            .strip_prefix(dir)
+            .is_some_and(|rest| !rest.contains('/') && OS_PACKAGE_INSTALLER_NAMES.contains(&rest))
+    })
+}
+
 /// dpkg options that make it run a command of the caller's choosing as its own child
 /// (dpkg(1)): before and after its run, and once per status change.
 const DPKG_HOOK_OPTIONS: &[&str] = &["--pre-invoke", "--post-invoke", "--status-logger"];
 
 /// rpm options that run a command or expand macros of the caller's choosing (rpm(8)): a
-/// `%(…)` macro is a shell command, and `--pipe` pipes rpm's output into one.
+/// `%(…)` macro is a shell command, `--rcfile`/`--macros`/`--load` load caller macro files,
+/// and `--pipe` pipes rpm's output into a command.
 const RPM_HOOK_LONG_OPTIONS: &[&str] = &[
     "--eval",
     "--define",
     "--predefine",
     "--macros",
     "--load",
+    "--rcfile",
     "--pipe",
 ];
 /// The short forms of `--eval` and `--define`, alone, grouped (`-vE`, `-qE`) or with their
 /// value attached (`-E%(…)`).
 const RPM_HOOK_SHORT_FLAGS: &[u8] = b"ED";
 
+/// pacman options that load caller-supplied hooks (pacman(8)).
+const PACMAN_HOOK_LONG_OPTIONS: &[&str] = &["--hookdir"];
+
 /// Whether the exec of the package manager `image` with the arguments `args` (after the
-/// program, case kept) is given a command to run on the command line: a dpkg `--pre-invoke`,
-/// `--post-invoke` or `--status-logger`, or an rpm `--eval`, `--define`, `--predefine`,
-/// `--macros`, `--load`, `--pipe`, `-E` or `-D` (including grouped short flags such as `-vE`
-/// or `-qE`). What such a package manager runs is the caller's, not a package's, so the
-/// `rules` crate's persistence gate does not exempt it. Matched on the image basename, like
-/// [`image_is_package_manager`].
+/// program, case kept) is given a command or hook file to run on the command line: a dpkg
+/// `--pre-invoke`, `--post-invoke` or `--status-logger`, an rpm `--eval`, `--define`,
+/// `--predefine`, `--macros`, `--load`, `--rcfile`, `--pipe`, `-E` or `-D` (including grouped
+/// short flags such as `-vE` or `-qE`), or a pacman `--hookdir`. What such a package manager
+/// runs is the caller's, not a package's, so the `rules` crate's persistence gate does not
+/// exempt it. Matched on the image basename, like [`image_is_package_manager`].
 #[must_use]
 pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> bool {
     let Some(path) = image.filter(|path| !path.is_empty()) else {
@@ -429,6 +474,7 @@ pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> 
     let (long, short): (&[&str], &[u8]) = match file_name(&lower) {
         "dpkg" => (DPKG_HOOK_OPTIONS, &[]),
         "rpm" => (RPM_HOOK_LONG_OPTIONS, RPM_HOOK_SHORT_FLAGS),
+        "pacman" => (PACMAN_HOOK_LONG_OPTIONS, &[]),
         _ => return false,
     };
     args.iter()
@@ -866,7 +912,7 @@ mod login_session_tests {
 mod package_manager_tests {
     use super::{
         argv_names_package_manager_hook, image_is_apt_front_end, image_is_apt_method,
-        image_is_package_manager,
+        image_is_os_package_installer, image_is_package_manager,
     };
 
     fn args(words: &[&str]) -> Vec<String> {
@@ -901,7 +947,11 @@ mod package_manager_tests {
             ("/usr/bin/rpm", &["-qE", "%(id)"][..]),
             ("/usr/bin/rpm", &["-vD", "x %(id)", "-q", "bash"][..]),
             ("/usr/bin/rpm", &["-D", "x %(id)", "-q", "bash"][..]),
+            ("/usr/bin/rpm", &["--rcfile", "/tmp/rc", "-q", "bash"][..]),
+            ("/usr/bin/rpm", &["--rcfile=/tmp/rc", "-q", "bash"][..]),
             ("/usr/bin/rpm", &["-qa", "--pipe", "sh"][..]),
+            ("/usr/bin/pacman", &["--hookdir", "/tmp/h", "-U", "a"][..]),
+            ("/usr/bin/pacman", &["--hookdir=/tmp/h", "-U", "a"][..]),
         ] {
             assert!(
                 argv_names_package_manager_hook(Some(image), &args(words)),
@@ -914,6 +964,7 @@ mod package_manager_tests {
             ("/usr/bin/dpkg", &["--post-invokex"][..]),
             ("/usr/bin/rpm", &["-qa"][..]),
             ("/usr/bin/rpm", &["-Uvh", "a.rpm"][..]),
+            ("/usr/bin/pacman", &["-Syu"][..]),
             ("/usr/bin/apt-get", &["--eval"][..]),
             // rpm's -e (erase) is not -E.
             ("/usr/bin/rpm", &["-e", "bash"][..]),
@@ -922,6 +973,44 @@ mod package_manager_tests {
                 !argv_names_package_manager_hook(Some(image), &args(words)),
                 "{words:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_distro_os_package_installer_in_system_bin_qualifies() {
+        for image in [
+            "/usr/bin/dpkg",
+            "/usr/bin/rpm",
+            "/usr/bin/dnf",
+            "/usr/bin/yum",
+            "/usr/bin/zypper",
+            "/usr/bin/pacman",
+            "/sbin/apk",
+            "/bin/rpm",
+        ] {
+            assert!(image_is_os_package_installer(Some(image)), "{image}");
+        }
+        for image in [
+            // Admin/third-party writable system prefixes must not inherit the exemption.
+            "/usr/local/bin/dpkg",
+            "/opt/bin/rpm",
+            "/usr/share/foo/dpkg",
+            "/usr/bin/sub/dpkg",
+            "/usr/bin/../local/bin/dpkg",
+            // APT front ends and methods run hooks or transport, not package scripts.
+            "/usr/bin/apt",
+            "/usr/bin/apt-get",
+            "/usr/bin/aptitude",
+            "/usr/lib/apt/methods/http",
+            // Language and third-party managers run arbitrary package-author code.
+            "/usr/bin/pip",
+            "/usr/bin/pip3",
+            "/usr/bin/npm",
+            "/usr/bin/snap",
+            "/usr/lib/snapd/snapd",
+            "/tmp/dpkg",
+        ] {
+            assert!(!image_is_os_package_installer(Some(image)), "{image}");
         }
     }
 

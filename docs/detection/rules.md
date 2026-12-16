@@ -195,21 +195,27 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
     first: `apt-get → dpkg → <postinst shell> → cp` stays silent;
   - an APT method (`/usr/lib/apt/methods/`, [`policy::image_is_apt_method`](../../crates/policy/src/lib.rs)):
     it fetches and verifies, and nothing it runs is package code;
-  - a dpkg or rpm given a command on its command line (dpkg `--pre-invoke`, `--post-invoke`,
-    `--status-logger`; rpm `--eval`, `--define`, `--predefine`, `--macros`, `--load`, `--pipe`,
-    `-E`, `-D`, including grouped short flags such as `-vE` or `-qE`:
+  - a dpkg, rpm or pacman given a command or hook file on its command line (dpkg
+    `--pre-invoke`, `--post-invoke`, `--status-logger`; rpm `--eval`, `--define`,
+    `--predefine`, `--macros`, `--load`, `--rcfile`, `--pipe`, `-E`, `-D`, including grouped
+    short flags such as `-vE` or `-qE`; pacman `--hookdir`:
     [`policy::argv_names_package_manager_hook`](../../crates/policy/src/lib.rs)), recorded at its
-    exec. A hook that reaches dpkg or rpm this way, from an APT hook or a shell, is the
+    exec. A hook that reaches dpkg, rpm or pacman this way, from an APT hook or a shell, is the
     caller's. Note that container or `mock`-style `rpm -ivh --define …` installs also trigger
     this check and are no longer exempt when writing package files to persistence paths.
+  - Only genuine distribution OS package installers (`dpkg`, `rpm`, `dnf`, `yum`, `zypper`,
+    `pacman`, `apk`) living directly under `/usr/bin/`, `/usr/sbin/`, `/bin/` or `/sbin/`
+    ([`policy::image_is_os_package_installer`](../../crates/policy/src/lib.rs)) qualify for
+    the persistence-write exemption: binaries placed under `/usr/local/`, `/opt/` or
+    `/usr/share/`, as well as language/third-party managers (`pip*`, `npm`, `snap*`), are not
+    exempt.
 
   The declarations of those hooks are watched as well, see
   [Linux persistence locations](#linux-persistence-locations): APT's configuration, dpkg's
   `dpkg.cfg(.d)` / `~/.dpkg.cfg` and rpm's macro files. rpm-based managers (dnf, yum, zypper)
   run scriptlets in their own process tree, with no dpkg-like boundary to tell a scriptlet from
   a plugin's command, so they keep the exemption; their plugin hooks (`/etc/dnf/plugins/`,
-  `dnf --setopt=pluginpath=…`, the `post-transaction-actions` plugin), as well as command-line
-  hook flags on other managers (`pacman --hookdir`, `npm exec -c`), are neither watched nor
+  `dnf --setopt=pluginpath=…`, the `post-transaction-actions` plugin) are neither watched nor
   separated, which is open. Under apt-get, `dpkg-preconfigure`'s package configuration scripts
   are no longer exempt either; no real one is known to write a persistence location. The
   `apt-hook-persistence` scenario runs the APT hook shape; `benign-apt-install` is the package
@@ -239,14 +245,15 @@ and a write there is not reported. Such a pattern still extends past its end, on
 A host process writing into a container's root filesystem through its overlay directory is no
 longer reported by this rule (audit, 2026-12-15); through `/proc/<pid>/root/` it still is. A rename is
 taken for an in-place save, and not reported, only when both sides have the same normalized
-directory and neither went through a `/proc/<pid>/root` link: moving a file staged in a chroot,
-`/proc/<pid>/root/etc/cron.d/x` → `/etc/cron.d/x`, is reported. Renaming a staged directory
-directly over a watched directory (`/tmp/staged` → `/etc/cron.d`) is matched by also testing
-`new_path + "/"`. The
-cron family (T1053.003) is
+directory and neither went through a `/proc/<pid>/root` link or a `..` segment: moving a file
+staged in a chroot (`/proc/<pid>/root/etc/cron.d/x` → `/etc/cron.d/x`) or traversing a
+symlink with `..` (`/etc/cron.d/link/../evil` → `/etc/cron.d/job`) is reported. Write-intent
+opens (such as `O_TMPFILE`) or renames targeting a watched directory directly without a
+trailing slash (`/etc/cron.d`, `/etc/systemd/system`) are matched by also testing `path + "/"`.
+The cron family (T1053.003) is
 every place a cron daemon reads a job from: `/etc/cron.d/`, `/etc/crontab`, the run-parts
-directories `/etc/cron.{hourly,daily,weekly,monthly}/`, the user crontabs under
-`/var/spool/cron/`, and `/etc/anacrontab`, anacron's table, which RHEL's cronie-anacron (from
+directories `/etc/cron.{hourly,daily,weekly,monthly,yearly}/`, the user crontabs under
+`/var/spool/cron/`, fcron's `/etc/fcrontab` and `/var/spool/fcron/`, and `/etc/anacrontab`, anacron's table, which RHEL's cronie-anacron (from
 `/etc/cron.hourly/0anacron`) and Debian's anacron package (from `/etc/cron.d/anacron` and
 `anacron.timer`) run as root (audit, 2026-12-15: no entry until then). `/var/spool/anacron/`
 holds timestamps, not jobs, and is not watched. APT's configuration, `/etc/apt/apt.conf` and, by

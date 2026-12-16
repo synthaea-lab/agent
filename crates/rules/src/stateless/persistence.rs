@@ -57,7 +57,11 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (CRON, "/etc/cron.daily/"),
     (CRON, "/etc/cron.weekly/"),
     (CRON, "/etc/cron.monthly/"),
+    (CRON, "/etc/cron.yearly/"),
     (CRON, "/var/spool/cron/"),
+    // fcron tables (alternative cron daemon).
+    (CRON, "/etc/fcrontab"),
+    (CRON, "/var/spool/fcron/"),
     // anacron's table: each line names a command and a period in days, run as root. RHEL's
     // cronie-anacron starts anacron from `/etc/cron.hourly/0anacron`; Debian's anacron package
     // from `/etc/cron.d/anacron` and `anacron.timer`. A job added there needs no write under
@@ -334,6 +338,17 @@ fn persistence_write_alert(
     })
 }
 
+/// Matches `path`, or `path + "/"` when `path` has no trailing slash so write-intent opens
+/// (such as `O_TMPFILE`) or renames targeting a watched directory itself (`/etc/cron.d`,
+/// `/etc/systemd/system`) are caught even though directory patterns end with `/`.
+fn persistence_location_or_dir(path: &str) -> Option<(&'static str, &'static str)> {
+    persistence_location(path).or_else(|| {
+        (!path.ends_with('/'))
+            .then(|| persistence_location(&format!("{path}/")))
+            .flatten()
+    })
+}
+
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
 /// relative one absolute from `/proc` (wire v30). A process that has already exited when the event
 /// is normalized leaves the raw relative path, so the substring filter still tolerates it as long
@@ -343,7 +358,7 @@ fn persistence_write_alert(
 /// The match before the package-manager lineage gate, which `RuleState` applies.
 #[must_use]
 pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
-    persistence_write_alert(event, persistence_location(&event.path)?)
+    persistence_write_alert(event, persistence_location_or_dir(&event.path)?)
 }
 
 /// A file renamed into a persistence location: `mv` of a file staged on the same
@@ -355,22 +370,19 @@ pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
 /// temporary file, dpkg's `.dpkg-new`): not reported twice.
 #[must_use]
 pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert> {
-    // Also check `new_path + "/"` so renaming a staged directory over a watched directory
-    // itself (e.g. `/tmp/staged` -> `/etc/cron.d` or `/etc/systemd/system`) is caught even
-    // though directory patterns end with `/`.
-    let (technique, matched_pattern) = persistence_location(&event.new_path).or_else(|| {
-        (!event.new_path.ends_with('/'))
-            .then(|| persistence_location(&format!("{}/", event.new_path)))
-            .flatten()
-    })?;
+    let (technique, matched_pattern) = persistence_location_or_dir(&event.new_path)?;
     // Suppress only atomic in-place saves inside the same normalized parent directory
     // (e.g. `/etc/cron.d/.tmp` -> `/etc/cron.d/job`), never cross-directory renames from a
     // staging path that merely contains the same substring (`/tmp/etc/cron.d/x` -> `/etc/cron.d/x`).
-    // A side reached through `/proc/<pid>/root` is never an in-place save, even when its
-    // normalized parent is the same: `/proc/<chrooted pid>/root/etc/cron.d/x` → `/etc/cron.d/x`
-    // moves a file staged in a chroot.
+    // A side reached through `/proc/<pid>/root` or containing `..` is never an in-place save,
+    // even when its normalized parent is the same: `/proc/<chrooted pid>/root/etc/cron.d/x` or
+    // `/etc/cron.d/link/../evil` (where `link` is a symlink) can move a file from outside the
+    // watched directory.
+    let has_dotdot = |p: &str| p.split('/').any(|s| s == "..");
     let through_alias = crate::lexical_path::crosses_proc_root_alias(&event.old_path)
-        || crate::lexical_path::crosses_proc_root_alias(&event.new_path);
+        || crate::lexical_path::crosses_proc_root_alias(&event.new_path)
+        || has_dotdot(&event.old_path)
+        || has_dotdot(&event.new_path);
     let same_parent = !through_alias
         && crate::lexical_path::normalized_parent(&event.old_path)
             .zip(crate::lexical_path::normalized_parent(&event.new_path))
@@ -916,6 +928,12 @@ mod persistence_lexical_path_tests {
             ("foo/../../etc/cron.d/evil", "T1053.003"),
             ("./.profile", "T1546.004"),
             ("../../../etc/anacrontab", "T1053.003"),
+            ("/etc/cron.yearly/evil", "T1053.003"),
+            ("/etc/fcrontab", "T1053.003"),
+            ("/var/spool/fcron/root", "T1053.003"),
+            // Write-intent open (e.g. O_TMPFILE) directly on a watched directory without `/`.
+            ("/etc/cron.d", "T1053.003"),
+            ("/var/spool/cron", "T1053.003"),
             // macOS reports /etc and /var under /private, possibly on the Data volume.
             (
                 "/private/etc/periodic/daily/999.evil",
@@ -986,6 +1004,9 @@ mod persistence_lexical_path_tests {
             ("/etc/cron.d/.x", "/proc/self/root/etc/cron.d/x"),
             ("/tmp/staged", "/etc/cron.d"),
             ("/tmp/staged", "/etc/systemd/system"),
+            // A `..` segment in either side is never suppressed as an in-place save: `link`
+            // could be a symlink into `/tmp`.
+            ("/etc/cron.d/link/../evil", "/etc/cron.d/job"),
         ] {
             let rename = FileRenameEvent {
                 meta: meta(),

@@ -1007,37 +1007,32 @@ impl RuleState {
 
     /// Whether a persistence write is a package install's, for
     /// [`Self::check_persistence_write`]: the nearest package manager on the writer's lineage
-    /// ([`Self::nearest_package_manager`], the writer itself included) is one that installs
-    /// packages and runs only their code.
+    /// ([`Self::nearest_package_manager`], the writer itself included) is a genuine distribution
+    /// OS package installer ([`policy::image_is_os_package_installer`]: `dpkg`, `rpm`, `dnf`,
+    /// `yum`, `zypper`, `pacman` or `apk` directly under `/usr/bin/`, `/usr/sbin/`, `/bin/` or
+    /// `/sbin/`) that was not given a hook/command flag on its command line
+    /// ([`policy::argv_names_package_manager_hook`]).
     ///
-    /// Three kinds of package manager do not qualify, at any depth:
-    /// - an APT front end (`apt`, `apt-get`, `aptitude`: [`policy::image_is_apt_front_end`]).
-    ///   It runs the commands APT's configuration names (`DPkg::Pre-Invoke`,
-    ///   `APT::Update::Pre-Invoke`, from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or `-o`) as its
-    ///   own children, and its own configuration-directed writes are the caller's too. A
-    ///   package's files and maintainer scripts come from dpkg, which the front end runs, so
-    ///   their walk meets dpkg first (`apt-get → dpkg → <postinst shell> → cp`);
-    /// - an APT method ([`policy::image_is_apt_method`]): it fetches and verifies, and nothing
-    ///   it runs is package code;
-    /// - a dpkg or rpm given a command on its command line (`--post-invoke`, `--eval`, …:
-    ///   [`policy::argv_names_package_manager_hook`]), recorded at its exec. A hook declared in
-    ///   `dpkg.cfg.d/` or an rpm macro file is not on the command line: the write that declares
-    ///   it is a persistence location of its own.
-    ///
-    /// rpm-based managers run scriptlets in their own process tree, with no dpkg-like boundary,
-    /// so dnf, yum and zypper otherwise keep the exemption; their plugin hooks are not separated
-    /// here.
+    /// This excludes:
+    /// - any masqueraded binary under `/usr/local/bin/`, `/opt/` or `/usr/share/`;
+    /// - APT front ends (`apt`, `apt-get`, `aptitude`) and APT methods (`/usr/lib/apt/methods/*`),
+    ///   while keeping `apt-get → dpkg → <postinst shell> → cp` exempt because the walk meets
+    ///   `/usr/bin/dpkg` first;
+    /// - language/third-party package managers (`pip`, `pip2`, `pip3`, `npm`, `snap`, `snapd`),
+    ///   which run arbitrary package-author code (`setup.py`, `postinstall`);
+    /// - `dpkg`, `rpm` or `pacman` invoked with hook/command flags (`--post-invoke`, `--eval`,
+    ///   `--rcfile`, `--hookdir`, …), recorded at exec.
     fn persistence_write_from_package_install(&self, lineage: crate::recon::Lineage) -> bool {
         let Some(((pid, generation), image)) = self.nearest_package_manager(lineage) else {
             return false;
         };
-        let runs_callers_commands = policy::image_is_apt_front_end(Some(image))
-            || policy::image_is_apt_method(Some(image))
-            || self
-                .hooked_package_managers
-                .peek(&pid)
-                .is_some_and(|&recorded| same_incarnation(recorded, generation));
-        !runs_callers_commands
+        if !policy::image_is_os_package_installer(Some(image)) {
+            return false;
+        }
+        !self
+            .hooked_package_managers
+            .peek(&pid)
+            .is_some_and(|&recorded| same_incarnation(recorded, generation))
     }
 
     /// T1134.004 — Parent PID Spoofing, gated on the true creator's image so a

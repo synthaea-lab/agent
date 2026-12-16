@@ -1220,6 +1220,12 @@ fn a_hook_run_through_dpkg_or_rpm_given_a_command_alerts() {
             "rpm",
             "rpm --predefine x %(cp /root/job /etc/cron.d/job)",
         ),
+        ("/usr/bin/rpm", "rpm", "rpm --rcfile /tmp/rc -q bash"),
+        (
+            "/usr/bin/pacman",
+            "pacman",
+            "pacman --hookdir /tmp/h -U pkg.tar.zst",
+        ),
     ] {
         let mut state = RuleState::new();
         state.on_exec(&exec_with_image(
@@ -1317,19 +1323,24 @@ fn a_hook_declared_for_dpkg_or_rpm_is_t1546_016() {
 
 #[test]
 fn a_spoofed_dpkg_does_not_silence_a_persistence_write() {
-    // A copy of dpkg under /tmp, with dpkg's comm: the walk keys on the image at a trusted
-    // system path, so the write is reported.
-    let mut state = RuleState::new();
-    state.on_exec(&exec_with_image(
-        100,
-        1,
-        "dpkg",
-        "/tmp/dpkg",
-        "dpkg --configure x",
-    ));
-    state.on_exec(&exec_with_image(101, 100, "sh", "/bin/sh", "sh -c x"));
-    let alerts = state.on_file_open(&write_by(101, "/etc/apt/apt.conf.d/99x"));
-    assert!(raised(&alerts, "T1546.016"), "{alerts:?}");
+    // A copy of dpkg under /tmp, /usr/local/bin, /opt or /usr/share, or a language/third-party
+    // manager (pip3, npm, snap): none is a distribution OS package installer under /usr/bin,
+    // /usr/sbin, /bin or /sbin, so the write is reported.
+    for (comm, image) in [
+        ("dpkg", "/tmp/dpkg"),
+        ("dpkg", "/usr/local/bin/dpkg"),
+        ("rpm", "/opt/bin/rpm"),
+        ("dpkg", "/usr/share/pkg/dpkg"),
+        ("pip3", "/usr/bin/pip3"),
+        ("npm", "/usr/bin/npm"),
+        ("snap", "/usr/bin/snap"),
+    ] {
+        let mut state = RuleState::new();
+        state.on_exec(&exec_with_image(100, 1, comm, image, comm));
+        state.on_exec(&exec_with_image(101, 100, "sh", "/bin/sh", "sh -c x"));
+        let alerts = state.on_file_open(&write_by(101, "/etc/cron.d/job"));
+        assert!(raised(&alerts, "T1053.003"), "{image}: {alerts:?}");
+    }
 }
 
 #[test]
