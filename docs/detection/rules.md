@@ -198,7 +198,8 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   - a dpkg, rpm or pacman given a command or hook file on its command line (dpkg
     `--pre-invoke`, `--post-invoke`, `--status-logger`; rpm `--eval`, `--define`,
     `--predefine`, `--macros`, `--load`, `--rcfile`, `--pipe`, `-E`, `-D`, including grouped
-    short flags such as `-vE` or `-qE`; pacman `--hookdir`:
+    short flags such as `-vE` or `-qE`; pacman `--hookdir` including `getopt_long` prefixes
+    `--hook`..`--hookdir`, and `--config`:
     [`policy::argv_names_package_manager_hook`](../../crates/policy/src/lib.rs)), recorded at its
     exec. A hook that reaches dpkg, rpm or pacman this way, from an APT hook or a shell, is the
     caller's. Note that container or `mock`-style `rpm -ivh --define …` installs also trigger
@@ -264,9 +265,11 @@ with `-o` or in a file `APT_CONFIG` names writes nothing there; its own writes a
 above no longer exempts. An administrator's own file there (a proxy setting) is reported, like an
 edit of `/etc/sudoers`. The same holds for dpkg's own configuration, `/etc/dpkg/dpkg.cfg`,
 `dpkg.cfg.d/` and `~/.dpkg.cfg`, where a `post-invoke` line runs a command as dpkg's child at
-every run, and for rpm's macro files, `/etc/rpm/macros*`, `/usr/lib/rpm/macros.d/`,
-`~/.rpmmacros` and `~/.config/rpm/macros`, where a `%(…)` macro runs a shell
-command whenever rpm, or dnf through librpm, expands it: both are T1546.016.
+every run, for rpm's macro and rc files (`/etc/rpm/macros*`, `/usr/lib/rpm/macros.d/`,
+`~/.rpmmacros`, `~/.config/rpm/macros`, `/etc/rpmrc`, `/usr/lib/rpm/rpmrc`, `~/.rpmrc`),
+where a `%(…)` macro runs a shell command whenever rpm, or dnf through librpm, expands it,
+and for pacman's hook directories (`/etc/pacman.d/hooks/`, `/usr/share/libalpm/hooks/`): all
+are T1546.016.
 
 ### Linux account-service false positive
 

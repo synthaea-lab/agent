@@ -1226,6 +1226,16 @@ fn a_hook_run_through_dpkg_or_rpm_given_a_command_alerts() {
             "pacman",
             "pacman --hookdir /tmp/h -U pkg.tar.zst",
         ),
+        (
+            "/usr/bin/pacman",
+            "pacman",
+            "pacman --hook=/tmp/h -U pkg.tar.zst",
+        ),
+        (
+            "/usr/bin/pacman",
+            "pacman",
+            "pacman --config /tmp/pacman.conf -S bash",
+        ),
     ] {
         let mut state = RuleState::new();
         state.on_exec(&exec_with_image(
@@ -1314,6 +1324,11 @@ fn a_hook_declared_for_dpkg_or_rpm_is_t1546_016() {
         "/usr/lib/rpm/macros.d/macros.evil",
         "/root/.rpmmacros",
         "/root/.config/rpm/macros",
+        "/etc/rpmrc",
+        "/usr/lib/rpm/rpmrc",
+        "/root/.rpmrc",
+        "/etc/pacman.d/hooks/99-evil.hook",
+        "/usr/share/libalpm/hooks/99-evil.hook",
     ] {
         let alerts = all_file_open_alerts(&write_by(4242, path));
         assert_eq!(alerts.len(), 1, "{path}: {alerts:?}");

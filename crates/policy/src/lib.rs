@@ -455,41 +455,61 @@ const RPM_HOOK_LONG_OPTIONS: &[&str] = &[
 /// value attached (`-E%(…)`).
 const RPM_HOOK_SHORT_FLAGS: &[u8] = b"ED";
 
-/// pacman options that load caller-supplied hooks (pacman(8)).
-const PACMAN_HOOK_LONG_OPTIONS: &[&str] = &["--hookdir"];
+/// pacman options that load caller-supplied hooks or configuration (pacman(8)).
+/// `--hookdir` has no other `--hook*` sibling in pacman, so `getopt_long` accepts any unique
+/// prefix (`--hook`, `--hookd`, `--hookdi`, `--hookdir`).
+const PACMAN_HOOK_LONG_OPTIONS: &[&str] = &["--config", "--hookdir"];
+const PACMAN_HOOKDIR_OPTION: &str = "--hookdir";
+const PACMAN_HOOKDIR_MIN_PREFIX: &str = "--hook";
+
+/// Whether `arg` matches `option` (exact or `option=...`), or for pacman's `--hookdir`, a
+/// unique `getopt_long` prefix (`--hook`, `--hookd`, `--hookdi`, `--hookdir`, with or without
+/// `=...`).
+fn matches_long_option(arg: &str, option: &str, allow_pacman_hookdir_abbrev: bool) -> bool {
+    let name = arg.split('=').next().unwrap_or(arg);
+    if name == option {
+        return true;
+    }
+    allow_pacman_hookdir_abbrev
+        && option == PACMAN_HOOKDIR_OPTION
+        && name.starts_with(PACMAN_HOOKDIR_MIN_PREFIX)
+        && PACMAN_HOOKDIR_OPTION.starts_with(name)
+}
 
 /// Whether the exec of the package manager `image` with the arguments `args` (after the
 /// program, case kept) is given a command or hook file to run on the command line: a dpkg
 /// `--pre-invoke`, `--post-invoke` or `--status-logger`, an rpm `--eval`, `--define`,
 /// `--predefine`, `--macros`, `--load`, `--rcfile`, `--pipe`, `-E` or `-D` (including grouped
-/// short flags such as `-vE` or `-qE`), or a pacman `--hookdir`. What such a package manager
-/// runs is the caller's, not a package's, so the `rules` crate's persistence gate does not
-/// exempt it. Matched on the image basename, like [`image_is_package_manager`].
+/// short flags such as `-vE` or `-qE`), or a pacman `--hookdir` (including `getopt_long`
+/// prefixes `--hook`..`--hookdir`) or `--config`. What such a package manager runs is the
+/// caller's, not a package's, so the `rules` crate's persistence gate does not exempt it.
+/// Matched on the image basename, like [`image_is_package_manager`].
 #[must_use]
 pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> bool {
     let Some(path) = image.filter(|path| !path.is_empty()) else {
         return false;
     };
     let lower = path.to_ascii_lowercase();
-    let (long, short): (&[&str], &[u8]) = match file_name(&lower) {
+    let basename = file_name(&lower);
+    let (long, short): (&[&str], &[u8]) = match basename {
         "dpkg" => (DPKG_HOOK_OPTIONS, &[]),
         "rpm" => (RPM_HOOK_LONG_OPTIONS, RPM_HOOK_SHORT_FLAGS),
         "pacman" => (PACMAN_HOOK_LONG_OPTIONS, &[]),
         _ => return false,
     };
+    let is_pacman = basename == "pacman";
     args.iter()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| {
-            long.iter().any(|option| {
-                arg.strip_prefix(option)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
-            }) || (!short.is_empty()
-                && arg.starts_with('-')
-                && !arg.starts_with("--")
-                && arg[1..]
-                    .bytes()
-                    .take_while(u8::is_ascii_alphabetic)
-                    .any(|flag| short.contains(&flag)))
+            long.iter()
+                .any(|option| matches_long_option(arg, option, is_pacman))
+                || (!short.is_empty()
+                    && arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..]
+                        .bytes()
+                        .take_while(u8::is_ascii_alphabetic)
+                        .any(|flag| short.contains(&flag)))
         })
 }
 
@@ -952,6 +972,13 @@ mod package_manager_tests {
             ("/usr/bin/rpm", &["-qa", "--pipe", "sh"][..]),
             ("/usr/bin/pacman", &["--hookdir", "/tmp/h", "-U", "a"][..]),
             ("/usr/bin/pacman", &["--hookdir=/tmp/h", "-U", "a"][..]),
+            ("/usr/bin/pacman", &["--hook=/tmp/h", "-U", "a"][..]),
+            ("/usr/bin/pacman", &["--hookd", "/tmp/h", "-U", "a"][..]),
+            (
+                "/usr/bin/pacman",
+                &["--config", "/tmp/p.conf", "-S", "a"][..],
+            ),
+            ("/usr/bin/pacman", &["--config=/tmp/p.conf", "-S", "a"][..]),
         ] {
             assert!(
                 argv_names_package_manager_hook(Some(image), &args(words)),
@@ -965,6 +992,8 @@ mod package_manager_tests {
             ("/usr/bin/rpm", &["-qa"][..]),
             ("/usr/bin/rpm", &["-Uvh", "a.rpm"][..]),
             ("/usr/bin/pacman", &["-Syu"][..]),
+            ("/usr/bin/pacman", &["--confirm", "-S", "a"][..]),
+            ("/usr/bin/pacman", &["--hookdirx=/tmp/h"][..]),
             ("/usr/bin/apt-get", &["--eval"][..]),
             // rpm's -e (erase) is not -E.
             ("/usr/bin/rpm", &["-e", "bash"][..]),

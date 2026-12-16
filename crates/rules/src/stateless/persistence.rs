@@ -136,13 +136,20 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     // every run, under the exemption `RuleState` gives dpkg's tree.
     (INSTALLER_PACKAGES, "/etc/dpkg/dpkg.cfg"),
     (INSTALLER_PACKAGES, "/.dpkg.cfg"),
-    // rpm's macro files: `/etc/rpm/macros*`, distribution `/usr/lib/rpm/macros.d/`, and any
-    // user's `~/.rpmmacros` or `~/.config/rpm/macros`. A macro holding `%(…)` runs a shell
-    // command whenever rpm, or dnf through librpm, expands it.
+    // rpm's macro and rc files: `/etc/rpm/macros*`, distribution `/usr/lib/rpm/macros.d/`,
+    // `/etc/rpmrc`, `/usr/lib/rpm/rpmrc`, and any user's `~/.rpmmacros`, `~/.rpmrc` or
+    // `~/.config/rpm/macros`. A macro holding `%(…)` (or an rpmrc `macrofiles:` pointing to
+    // one) runs a shell command whenever rpm, or dnf through librpm, expands it.
     (INSTALLER_PACKAGES, "/etc/rpm/macros"),
     (INSTALLER_PACKAGES, "/rpm/macros.d/"),
     (INSTALLER_PACKAGES, "/.rpmmacros"),
     (INSTALLER_PACKAGES, "/.config/rpm/macros"),
+    (INSTALLER_PACKAGES, "/etc/rpmrc"),
+    (INSTALLER_PACKAGES, "/rpm/rpmrc"),
+    (INSTALLER_PACKAGES, "/.rpmrc"),
+    // pacman's alpm hook directories: `/etc/pacman.d/hooks/` and `/usr/share/libalpm/hooks/`.
+    (INSTALLER_PACKAGES, "/etc/pacman.d/hooks/"),
+    (INSTALLER_PACKAGES, "/libalpm/hooks/"),
 ];
 
 const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
