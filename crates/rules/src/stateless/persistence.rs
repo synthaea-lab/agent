@@ -127,14 +127,18 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     // edit of `/etc/sudoers`. A hook given on the command line (`-o`) or in a file `APT_CONFIG`
     // names writes nothing here: its writes are what `RuleState` reports.
     (INSTALLER_PACKAGES, "/etc/apt/apt.conf"),
-    // dpkg's own configuration, `dpkg.cfg` and every file of `dpkg.cfg.d/`: a
+    // dpkg's own configuration, `dpkg.cfg`, `dpkg.cfg.d/` and `~/.dpkg.cfg`: a
     // `pre-invoke`/`post-invoke`/`status-logger` line there runs a command as dpkg's child at
     // every run, under the exemption `RuleState` gives dpkg's tree.
     (INSTALLER_PACKAGES, "/etc/dpkg/dpkg.cfg"),
-    // rpm's macro files, `/etc/rpm/macros` and `macros.*`, and root's `~/.rpmmacros`: a macro
-    // holding `%(…)` runs a shell command whenever rpm, or dnf through librpm, expands it.
+    (INSTALLER_PACKAGES, "/.dpkg.cfg"),
+    // rpm's macro files: `/etc/rpm/macros*`, distribution `/usr/lib/rpm/macros.d/`, and any
+    // user's `~/.rpmmacros` or `~/.config/rpm/macros`. A macro holding `%(…)` runs a shell
+    // command whenever rpm, or dnf through librpm, expands it.
     (INSTALLER_PACKAGES, "/etc/rpm/macros"),
+    (INSTALLER_PACKAGES, "/rpm/macros.d/"),
     (INSTALLER_PACKAGES, "/.rpmmacros"),
+    (INSTALLER_PACKAGES, "/.config/rpm/macros"),
 ];
 
 const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
@@ -205,13 +209,21 @@ const SYSTEM_BINARY_DIRECTORIES: &[(&[&str], &str)] = &[
 
 /// The system binary directory `path` names a file of, read lexically
 /// ([`crate::lexical_path::absolute_segments`]) so that `/usr/bin/./sshd`, `/usr//bin/sshd` or
-/// `/proc/self/root/usr/bin/sshd` is that file too. A relative path is not judged.
-fn system_binary_location(path: &str) -> Option<(&'static str, &'static str)> {
+/// `/proc/self/root/usr/bin/sshd` is that file too. Below an unresolved `cwd` or descriptor
+/// link (`unresolved`), the directory suffix is matched, as [`holds_location`] does for rooted
+/// patterns. A relative path is not judged.
+fn system_binary_location(path: &str, unresolved: bool) -> Option<(&'static str, &'static str)> {
     let segments = crate::lexical_path::absolute_segments(path)?;
     let (_, directory) = segments.split_last()?;
     SYSTEM_BINARY_DIRECTORIES
         .iter()
-        .find(|(segments, _)| *segments == directory)
+        .find(|(target, _)| {
+            if unresolved {
+                directory.ends_with(target)
+            } else {
+                *target == directory
+            }
+        })
         .map(|(_, shown)| (COMPROMISE_HOST_SOFTWARE_BINARY, *shown))
 }
 
@@ -222,19 +234,21 @@ fn system_binary_location(path: &str) -> Option<(&'static str, &'static str)> {
 /// `/etc/./crontab`, or `/proc/self/root/etc/cron.d/evil` cannot bypass the pattern match,
 /// and non-persistence traversals such as `/etc/cron.d/../hosts` do not false-positive.
 fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
-    let normalized = crate::lexical_path::normalize_lexical_path(path);
     // A relative path reaches the rules only when the working directory was not resolved. It
-    // is rooted when it climbs above its own start (`../../etc/cron.d/x`, `./../x`,
-    // `a/../../x`: the kernel walks toward `/`) or names a `.profile` (`./.profile`), never
-    // otherwise: `bin/foo` or `etc/cron.d/sample` in a build tree stays relative.
-    let candidate = if normalized.starts_with('/') {
-        normalized.clone()
-    } else if crate::lexical_path::climbs_above_start(path) || normalized == ".profile" {
+    // is rooted before normalization when it climbs above its own start (`../../etc/cron.d/x`,
+    // `./../x`, `a/../../x`, `../../proc/self/root/etc/cron.d/x`: the kernel walks toward `/`)
+    // so `/proc/<pid>/root` and `cwd`/`fd` aliases after the climb are handled too; otherwise
+    // `bin/foo` or `etc/cron.d/sample` in a build tree stays relative.
+    let rooted_raw = (!path.starts_with('/') && crate::lexical_path::climbs_above_start(path))
+        .then(|| format!("/{path}"));
+    let effective_raw = rooted_raw.as_deref().unwrap_or(path);
+    let normalized = crate::lexical_path::normalize_lexical_path(effective_raw);
+    let candidate = if normalized == ".profile" {
         format!("/{normalized}")
     } else {
-        normalized.clone()
+        normalized
     };
-    let unresolved = crate::lexical_path::through_unresolved_alias(&candidate);
+    let unresolved = crate::lexical_path::through_unresolved_alias(effective_raw);
     // Before the list: the at spool is under the cron spool, which the cron entry matches.
     if let Some(at_job) = at_job_location(&candidate, unresolved) {
         return at_job;
@@ -250,9 +264,9 @@ fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
                 (technique, pattern)
             }
         })
-        // Pass the original `normalized` (NOT the synthetically rooted `candidate`) so
+        // Pass the original `path` (NOT the synthetically rooted `candidate`) so
         // `system_binary_location` preserves its contract of never judging relative paths.
-        .or_else(|| system_binary_location(&normalized))
+        .or_else(|| system_binary_location(path, unresolved))
 }
 
 /// Whether the normalized `path` is in the persistence location `pattern`. A pattern under
@@ -341,7 +355,14 @@ pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
 /// temporary file, dpkg's `.dpkg-new`): not reported twice.
 #[must_use]
 pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert> {
-    let (technique, matched_pattern) = persistence_location(&event.new_path)?;
+    // Also check `new_path + "/"` so renaming a staged directory over a watched directory
+    // itself (e.g. `/tmp/staged` -> `/etc/cron.d` or `/etc/systemd/system`) is caught even
+    // though directory patterns end with `/`.
+    let (technique, matched_pattern) = persistence_location(&event.new_path).or_else(|| {
+        (!event.new_path.ends_with('/'))
+            .then(|| persistence_location(&format!("{}/", event.new_path)))
+            .flatten()
+    })?;
     // Suppress only atomic in-place saves inside the same normalized parent directory
     // (e.g. `/etc/cron.d/.tmp` -> `/etc/cron.d/job`), never cross-directory renames from a
     // staging path that merely contains the same substring (`/tmp/etc/cron.d/x` -> `/etc/cron.d/x`).
@@ -910,13 +931,21 @@ mod persistence_lexical_path_tests {
             ("/proc/1/root/../var/spool/cron/crontabs/root", "T1053.003"),
             ("/proc/self/root/../var/spool/at/a0001", "T1053.002"),
             // Below a working-directory or descriptor link the base is unknown: the pattern is
-            // searched anywhere, as before anchoring.
+            // searched anywhere, as before anchoring (including after a `..` and for T1554).
             ("/proc/1/cwd/etc/cron.d/evil", "T1053.003"),
             ("/proc/self/cwd/etc/sudoers.d/evil", "T1548.003"),
             ("/proc/42/task/43/cwd/etc/crontab", "T1053.003"),
             ("/dev/fd/3/etc/cron.d/evil", "T1053.003"),
             ("/proc/self/fd/3/etc/ld.so.preload", "T1574.006"),
             ("/proc/1/cwd/var/spool/at/a0001", "T1053.002"),
+            ("/proc/self/cwd/../etc/cron.d/evil", "T1053.003"),
+            ("/proc/self/fd/3/../../etc/sudoers.d/evil", "T1548.003"),
+            ("/dev/fd/3/../etc/cron.d/evil", "T1053.003"),
+            ("/proc/1/cwd/usr/bin/sshd", "T1554"),
+            ("/proc/self/cwd/../usr/bin/sshd", "T1554"),
+            // Relative path climbing above start and then crossing a `/proc/<pid>/root` link.
+            ("../../proc/self/root/etc/cron.d/evil", "T1053.003"),
+            ("../proc/1/root/etc/sudoers.d/evil", "T1548.003"),
         ];
         for (path, expected) in cases {
             let alert = check_persistence_write(&write_open(path))
@@ -948,11 +977,15 @@ mod persistence_lexical_path_tests {
             "cross-directory rename from /tmp/etc/cron.d/evil must not be suppressed"
         );
 
-        // Renames through a descriptor link, and from a chroot through its /proc root link.
+        // Renames through a descriptor link, from a chroot through its /proc root link, or
+        // replacing an entire watched directory in place.
         for (old_path, new_path) in [
             ("/tmp/x", "/proc/1/cwd/etc/cron.d/x"),
+            ("/tmp/x", "/proc/self/cwd/../etc/cron.d/x"),
             ("/proc/4242/root/etc/cron.d/x", "/etc/cron.d/x"),
             ("/etc/cron.d/.x", "/proc/self/root/etc/cron.d/x"),
+            ("/tmp/staged", "/etc/cron.d"),
+            ("/tmp/staged", "/etc/systemd/system"),
         ] {
             let rename = FileRenameEvent {
                 meta: meta(),

@@ -1117,10 +1117,6 @@ impl RuleState {
             event.meta.pid,
             PidFact::new(generation, event.image_path.clone()),
         );
-        // Recorded at exec, where the image and argv are both in hand and neither is yet
-        // the running process's to rewrite; read later by the scan rules when a connect
-        // arrives. A re-exec into a non-manager removes the pid, so only the incarnation
-        // that is the package manager is shielded.
         if policy::image_is_package_manager(Some(event.image_path.as_str()))
             && policy::argv_names_package_manager_hook(
                 Some(event.image_path.as_str()),
@@ -1132,6 +1128,10 @@ impl RuleState {
         } else {
             self.hooked_package_managers.remove(&event.meta.pid);
         }
+        // Recorded at exec, where the image and argv are both in hand and neither is yet
+        // the running process's to rewrite; read later by the scan rules when a connect
+        // arrives. A re-exec into a non-manager removes the pid, so only the incarnation
+        // that is the package manager is shielded.
         if policy::exec_is_package_manager(Some(event.resolved_image_path()), &event.argv) {
             self.package_managers.insert(event.meta.pid, generation);
         } else {

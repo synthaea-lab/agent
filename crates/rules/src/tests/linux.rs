@@ -1210,6 +1210,16 @@ fn a_hook_run_through_dpkg_or_rpm_given_a_command_alerts() {
             "rpm",
             "rpm --eval %(cp /root/job /etc/cron.d/job)",
         ),
+        (
+            "/usr/bin/rpm",
+            "rpm",
+            "rpm -vE %(cp /root/job /etc/cron.d/job)",
+        ),
+        (
+            "/usr/bin/rpm",
+            "rpm",
+            "rpm --predefine x %(cp /root/job /etc/cron.d/job)",
+        ),
     ] {
         let mut state = RuleState::new();
         state.on_exec(&exec_with_image(
@@ -1219,11 +1229,25 @@ fn a_hook_run_through_dpkg_or_rpm_given_a_command_alerts() {
             "/usr/bin/apt-get",
             "apt-get update",
         ));
-        state.on_exec(&exec_with_image(101, 100, comm, image, cmdline));
-        state.on_exec(&exec_with_image(102, 101, "sh", "/bin/sh", "sh -c cp"));
-        let alerts = state.on_file_open(&write_by(102, "/etc/cron.d/job"));
+        state.on_exec(&exec_with_image(101, 100, "sh", "/bin/sh", "sh -c hook"));
+        state.on_exec(&exec_with_image(102, 101, comm, image, cmdline));
+        state.on_exec(&exec_with_image(103, 102, "sh", "/bin/sh", "sh -c cp"));
+        let alerts = state.on_file_open(&write_by(103, "/etc/cron.d/job"));
         assert!(raised(&alerts, "T1053.003"), "{cmdline}: {alerts:?}");
     }
+
+    // Exercise the non-empty `argv` path through `args_cased` (not just the `cmdline` fallback).
+    let mut state = RuleState::new();
+    let mut rpm_exec = exec_with_image(200, 1, "rpm", "/usr/bin/rpm", "");
+    rpm_exec.argv = vec![
+        "/usr/bin/rpm".to_string(),
+        "-qE".to_string(),
+        "%(cp /root/job /etc/cron.d/job)".to_string(),
+    ];
+    state.on_exec(&rpm_exec);
+    state.on_exec(&exec_with_image(201, 200, "sh", "/bin/sh", "sh -c cp"));
+    let alerts = state.on_file_open(&write_by(201, "/etc/cron.d/job"));
+    assert!(raised(&alerts, "T1053.003"), "rpm argv -qE: {alerts:?}");
 }
 
 #[test]
@@ -1278,9 +1302,12 @@ fn a_hook_declared_for_dpkg_or_rpm_is_t1546_016() {
     for path in [
         "/etc/dpkg/dpkg.cfg",
         "/etc/dpkg/dpkg.cfg.d/99evil",
+        "/root/.dpkg.cfg",
         "/etc/rpm/macros",
         "/etc/rpm/macros.evil",
+        "/usr/lib/rpm/macros.d/macros.evil",
         "/root/.rpmmacros",
+        "/root/.config/rpm/macros",
     ] {
         let alerts = all_file_open_alerts(&write_by(4242, path));
         assert_eq!(alerts.len(), 1, "{path}: {alerts:?}");

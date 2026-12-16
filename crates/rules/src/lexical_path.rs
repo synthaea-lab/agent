@@ -48,38 +48,55 @@ fn is_proc_pid_token(segment: &str) -> bool {
 /// met, before any later `..` is read: `/proc/self/root/../etc/x` is `/etc/x`, not
 /// `/proc/self/etc/x`.
 pub(crate) fn absolute_segments(path: &str) -> Option<Vec<&str>> {
-    walk_absolute(path).map(|(segments, _)| segments)
+    walk_absolute(path).map(|walk| walk.segments)
 }
 
 /// Whether the absolute `path` reaches a file through a `/proc/<pid>/root` link (any of the
 /// forms [`absolute_segments`] removes). Such a path is never what a program saving a file in
 /// place writes.
 pub(crate) fn crosses_proc_root_alias(path: &str) -> bool {
-    walk_absolute(path).is_some_and(|(_, crossed)| crossed)
+    walk_absolute(path).is_some_and(|walk| walk.crossed_proc_root)
 }
 
-fn walk_absolute(path: &str) -> Option<(Vec<&str>, bool)> {
+struct AbsoluteWalk<'a> {
+    segments: Vec<&'a str>,
+    crossed_proc_root: bool,
+    through_unresolved_alias: bool,
+}
+
+fn walk_absolute(path: &str) -> Option<AbsoluteWalk<'_>> {
     if !path.starts_with('/') {
         return None;
     }
     let mut segments: Vec<&str> = Vec::new();
-    let mut crossed = false;
+    let mut crossed_proc_root = false;
+    let mut through_unresolved_alias = false;
     for segment in path.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
+                if is_unresolved_alias_link(&segments) {
+                    through_unresolved_alias = true;
+                }
                 segments.pop();
             }
             other => {
+                if is_unresolved_alias_link(&segments) {
+                    through_unresolved_alias = true;
+                }
                 segments.push(other);
                 if is_proc_root_link(&segments) {
                     segments.clear();
-                    crossed = true;
+                    crossed_proc_root = true;
                 }
             }
         }
     }
-    Some((segments, crossed))
+    Some(AbsoluteWalk {
+        segments,
+        crossed_proc_root,
+        through_unresolved_alias,
+    })
 }
 
 /// `proc/<pid>/root` or `proc/<pid>/task/<tid>/root`, the whole of `segments`.
@@ -91,24 +108,33 @@ fn is_proc_root_link(segments: &[&str]) -> bool {
     }
 }
 
+/// A link whose target the rules cannot know: `/proc/<pid>/cwd`, `/proc/<pid>/fd/<n>`,
+/// `/proc/<pid>/task/<tid>/{cwd,fd/<n>}`, `/dev/fd/<n>`, or `/dev/std{in,out,err}`.
+fn is_unresolved_alias_link(segments: &[&str]) -> bool {
+    match segments {
+        ["proc", pid, "cwd"] => is_proc_pid_token(pid),
+        ["proc", pid, "fd", fd] => is_proc_pid_token(pid) && is_number(fd),
+        ["proc", pid, "task", tid, "cwd"] => is_proc_pid_token(pid) && is_number(tid),
+        ["proc", pid, "task", tid, "fd", fd] => {
+            is_proc_pid_token(pid) && is_number(tid) && is_number(fd)
+        }
+        ["dev", "fd", fd] => is_number(fd),
+        ["dev", "stdin" | "stdout" | "stderr"] => true,
+        _ => false,
+    }
+}
+
 fn is_number(segment: &str) -> bool {
     !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Whether the normalized absolute `path` continues below a link whose target the rules cannot
-/// know: a process's working directory (`/proc/<pid>/cwd/`), one of its descriptors
-/// (`/proc/<pid>/fd/<n>/`, `/dev/fd/<n>/`, `/dev/stdin/`, …). The rest of the path is then
-/// relative to an unknown directory, which `/proc/1/cwd` makes `/`.
+/// Whether the raw absolute `path` continues below a link whose target the rules cannot know:
+/// a process's working directory (`/proc/<pid>/cwd/`), or one of its descriptors
+/// (`/proc/<pid>/fd/<n>/`, `/dev/fd/<n>/`, `/dev/stdin/`, …). Detected during the walk before
+/// any later `..` pops the link segment, so `/proc/self/cwd/../etc/cron.d/x` is still marked
+/// unresolved.
 pub(crate) fn through_unresolved_alias(path: &str) -> bool {
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    match segments.as_slice() {
-        ["proc", pid, "cwd", _, ..] | ["proc", pid, "fd", _, _, ..] => is_proc_pid_token(pid),
-        ["proc", pid, "task", tid, "cwd", _, ..] | ["proc", pid, "task", tid, "fd", _, _, ..] => {
-            is_proc_pid_token(pid) && is_number(tid)
-        }
-        ["dev", "fd", _, _, ..] | ["dev", "stdin" | "stdout" | "stderr", _, ..] => true,
-        _ => false,
-    }
+    walk_absolute(path).is_some_and(|walk| walk.through_unresolved_alias)
 }
 
 /// Lexically normalizes a POSIX `/`-separated path: collapses empty and `.` segments,
@@ -177,6 +203,10 @@ mod tests {
             "/proc/1/task/2/fd/3/x",
             "/dev/fd/3/x",
             "/dev/stdin/x",
+            // A `..` right after the alias traverses relative to its unknown target.
+            "/proc/self/cwd/../etc/cron.d/x",
+            "/proc/self/fd/3/../../etc/sudoers.d/x",
+            "/dev/fd/3/../etc/cron.d/x",
         ] {
             assert!(super::through_unresolved_alias(path), "{path}");
         }
@@ -185,6 +215,7 @@ mod tests {
             "/proc/1/cwd",
             "/proc/self/fd/3",
             "/dev/fd/63",
+            "/dev/fd/notanumber/x",
             "/etc/cron.d/x",
             "/proc/1/status",
         ] {

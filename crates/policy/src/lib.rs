@@ -401,16 +401,24 @@ const DPKG_HOOK_OPTIONS: &[&str] = &["--pre-invoke", "--post-invoke", "--status-
 
 /// rpm options that run a command or expand macros of the caller's choosing (rpm(8)): a
 /// `%(…)` macro is a shell command, and `--pipe` pipes rpm's output into one.
-const RPM_HOOK_LONG_OPTIONS: &[&str] = &["--eval", "--define", "--macros", "--load", "--pipe"];
-/// The short forms of `--eval` and `--define`, alone or with their value attached.
-const RPM_HOOK_SHORT_OPTIONS: &[&str] = &["-E", "-D"];
+const RPM_HOOK_LONG_OPTIONS: &[&str] = &[
+    "--eval",
+    "--define",
+    "--predefine",
+    "--macros",
+    "--load",
+    "--pipe",
+];
+/// The short forms of `--eval` and `--define`, alone, grouped (`-vE`, `-qE`) or with their
+/// value attached (`-E%(…)`).
+const RPM_HOOK_SHORT_FLAGS: &[u8] = b"ED";
 
 /// Whether the exec of the package manager `image` with the arguments `args` (after the
-/// program, case kept) is given a
-/// command to run on the command line: a dpkg `--pre-invoke`, `--post-invoke` or
-/// `--status-logger`, or an rpm `--eval`, `--define`, `--macros`, `--load`, `--pipe`, `-E` or
-/// `-D`. What such a package manager runs is the caller's, not a package's, so the `rules`
-/// crate's persistence gate does not exempt it. Matched on the image basename, like
+/// program, case kept) is given a command to run on the command line: a dpkg `--pre-invoke`,
+/// `--post-invoke` or `--status-logger`, or an rpm `--eval`, `--define`, `--predefine`,
+/// `--macros`, `--load`, `--pipe`, `-E` or `-D` (including grouped short flags such as `-vE`
+/// or `-qE`). What such a package manager runs is the caller's, not a package's, so the
+/// `rules` crate's persistence gate does not exempt it. Matched on the image basename, like
 /// [`image_is_package_manager`].
 #[must_use]
 pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> bool {
@@ -418,17 +426,25 @@ pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> 
         return false;
     };
     let lower = path.to_ascii_lowercase();
-    let (long, short): (&[&str], &[&str]) = match file_name(&lower) {
+    let (long, short): (&[&str], &[u8]) = match file_name(&lower) {
         "dpkg" => (DPKG_HOOK_OPTIONS, &[]),
-        "rpm" => (RPM_HOOK_LONG_OPTIONS, RPM_HOOK_SHORT_OPTIONS),
+        "rpm" => (RPM_HOOK_LONG_OPTIONS, RPM_HOOK_SHORT_FLAGS),
         _ => return false,
     };
-    args.iter().any(|arg| {
-        long.iter().any(|option| {
-            arg.strip_prefix(option)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
-        }) || short.iter().any(|option| arg.starts_with(option))
-    })
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            long.iter().any(|option| {
+                arg.strip_prefix(option)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            }) || (!short.is_empty()
+                && arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphabetic)
+                    .any(|flag| short.contains(&flag)))
+        })
 }
 
 /// Interpreters that host a first-party package manager run as a script or module: Node.js
@@ -874,8 +890,16 @@ mod package_manager_tests {
             ("/usr/bin/dpkg", &["--pre-invoke", "x", "-i", "a.deb"][..]),
             ("/usr/bin/dpkg", &["--status-logger=x", "-i", "a.deb"][..]),
             ("/usr/bin/rpm", &["--eval", "%(id)"][..]),
+            (
+                "/usr/bin/rpm",
+                &["--predefine", "x %(id)", "-q", "bash"][..],
+            ),
+            ("/usr/bin/rpm", &["--predefine=x %(id)", "-q", "bash"][..]),
             ("/usr/bin/rpm", &["-E", "%(id)"][..]),
             ("/usr/bin/rpm", &["-E%(id)"][..]),
+            ("/usr/bin/rpm", &["-vE", "%(id)"][..]),
+            ("/usr/bin/rpm", &["-qE", "%(id)"][..]),
+            ("/usr/bin/rpm", &["-vD", "x %(id)", "-q", "bash"][..]),
             ("/usr/bin/rpm", &["-D", "x %(id)", "-q", "bash"][..]),
             ("/usr/bin/rpm", &["-qa", "--pipe", "sh"][..]),
         ] {

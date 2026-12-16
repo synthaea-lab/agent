@@ -196,20 +196,24 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   - an APT method (`/usr/lib/apt/methods/`, [`policy::image_is_apt_method`](../../crates/policy/src/lib.rs)):
     it fetches and verifies, and nothing it runs is package code;
   - a dpkg or rpm given a command on its command line (dpkg `--pre-invoke`, `--post-invoke`,
-    `--status-logger`; rpm `--eval`, `--define`, `--macros`, `--load`, `--pipe`, `-E`, `-D`:
+    `--status-logger`; rpm `--eval`, `--define`, `--predefine`, `--macros`, `--load`, `--pipe`,
+    `-E`, `-D`, including grouped short flags such as `-vE` or `-qE`:
     [`policy::argv_names_package_manager_hook`](../../crates/policy/src/lib.rs)), recorded at its
     exec. A hook that reaches dpkg or rpm this way, from an APT hook or a shell, is the
-    caller's.
+    caller's. Note that container or `mock`-style `rpm -ivh --define …` installs also trigger
+    this check and are no longer exempt when writing package files to persistence paths.
 
   The declarations of those hooks are watched as well, see
   [Linux persistence locations](#linux-persistence-locations): APT's configuration, dpkg's
-  `dpkg.cfg(.d)` and rpm's macro files. rpm-based managers (dnf, yum, zypper) run scriptlets in
-  their own process tree, with no dpkg-like boundary to tell a scriptlet from a plugin's
-  command, so they keep the exemption; their plugin hooks (`/etc/dnf/plugins/`, the
-  `post-transaction-actions` plugin) are neither watched nor separated, which is open. Under
-  apt-get, `dpkg-preconfigure`'s package configuration scripts are no longer exempt either; no
-  real one is known to write a persistence location. The `apt-hook-persistence` scenario runs
-  the APT hook shape; `benign-apt-install` is the package shape that must stay silent.
+  `dpkg.cfg(.d)` / `~/.dpkg.cfg` and rpm's macro files. rpm-based managers (dnf, yum, zypper)
+  run scriptlets in their own process tree, with no dpkg-like boundary to tell a scriptlet from
+  a plugin's command, so they keep the exemption; their plugin hooks (`/etc/dnf/plugins/`,
+  `dnf --setopt=pluginpath=…`, the `post-transaction-actions` plugin), as well as command-line
+  hook flags on other managers (`pacman --hookdir`, `npm exec -c`), are neither watched nor
+  separated, which is open. Under apt-get, `dpkg-preconfigure`'s package configuration scripts
+  are no longer exempt either; no real one is known to write a persistence location. The
+  `apt-hook-persistence` scenario runs the APT hook shape; `benign-apt-install` is the package
+  shape that must stay silent.
 
 ### Linux persistence locations
 
@@ -236,7 +240,9 @@ A host process writing into a container's root filesystem through its overlay di
 longer reported by this rule (audit, 2026-12-15); through `/proc/<pid>/root/` it still is. A rename is
 taken for an in-place save, and not reported, only when both sides have the same normalized
 directory and neither went through a `/proc/<pid>/root` link: moving a file staged in a chroot,
-`/proc/<pid>/root/etc/cron.d/x` → `/etc/cron.d/x`, is reported. The
+`/proc/<pid>/root/etc/cron.d/x` → `/etc/cron.d/x`, is reported. Renaming a staged directory
+directly over a watched directory (`/tmp/staged` → `/etc/cron.d`) is matched by also testing
+`new_path + "/"`. The
 cron family (T1053.003) is
 every place a cron daemon reads a job from: `/etc/cron.d/`, `/etc/crontab`, the run-parts
 directories `/etc/cron.{hourly,daily,weekly,monthly}/`, the user crontabs under
@@ -249,9 +255,10 @@ where Elastic's Linux persistence primer files APT hooks): a hook declared there
 every `apt`/`apt-get` run, including the unattended ones `apt-daily.timer` starts. A hook given
 with `-o` or in a file `APT_CONFIG` names writes nothing there; its own writes are what the gate
 above no longer exempts. An administrator's own file there (a proxy setting) is reported, like an
-edit of `/etc/sudoers`. The same holds for dpkg's own configuration, `/etc/dpkg/dpkg.cfg` and
-`dpkg.cfg.d/`, where a `post-invoke` line runs a command as dpkg's child at every run, and for
-rpm's macro files, `/etc/rpm/macros*` and `~/.rpmmacros`, where a `%(…)` macro runs a shell
+edit of `/etc/sudoers`. The same holds for dpkg's own configuration, `/etc/dpkg/dpkg.cfg`,
+`dpkg.cfg.d/` and `~/.dpkg.cfg`, where a `post-invoke` line runs a command as dpkg's child at
+every run, and for rpm's macro files, `/etc/rpm/macros*`, `/usr/lib/rpm/macros.d/`,
+`~/.rpmmacros` and `~/.config/rpm/macros`, where a `%(…)` macro runs a shell
 command whenever rpm, or dnf through librpm, expands it: both are T1546.016.
 
 ### Linux account-service false positive
