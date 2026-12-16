@@ -360,23 +360,20 @@ fn persistence_location_or_dir(path: &str) -> Option<(&'static str, &'static str
 /// may have been truncated before the target filename.
 const EBPF_TRUNCATED_PATH_LEN: usize = 255;
 
-/// Minimum byte shrinkage from redundant `/./` or `//` segments required to classify a
-/// buffer-filling path as padding-truncation evasion rather than a legitimately deep path.
+/// Minimum byte shrinkage from redundant segments (`/./`, `//`, `..`, nested `/proc/self/root`)
+/// required to classify a buffer-filling path as padding-truncation evasion rather than a
+/// legitimately deep path.
 const MIN_PADDING_TRUNCATION_SHRINK: usize = 32;
 
-/// Minimum count of `/./` or `//` sequences in a buffer-filling path to classify it as
-/// padding-truncation evasion (T1036).
-const MIN_PADDING_SEQUENCES: usize = 8;
-
-/// Whether `path` filled the eBPF path buffer (`>= 255` bytes) with repetitive `/./` or `//`
-/// padding that hides the real tail of the path from lexical matching.
+/// Whether `path` filled the eBPF path buffer (`>= 255` bytes) with redundant segments
+/// (`/./`, `//`, `/tmp/../tmp/…`, nested `/proc/self/root/…`) that shrink away under lexical
+/// normalization and hide the real tail of the path.
 fn is_padded_truncated_path(path: &str) -> bool {
     if path.len() < EBPF_TRUNCATED_PATH_LEN {
         return false;
     }
     let normalized = crate::lexical_path::normalize_lexical_path(path);
     path.len().saturating_sub(normalized.len()) >= MIN_PADDING_TRUNCATION_SHRINK
-        && path.matches("/./").count() + path.matches("//").count() >= MIN_PADDING_SEQUENCES
 }
 
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
@@ -1129,6 +1126,18 @@ mod persistence_lexical_path_tests {
         let slash_padded = "/".repeat(255);
         let alert = check_persistence_write(&write_open(&slash_padded))
             .expect("slash-padded truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let dotdot_padded = "/tmp/..".repeat(37);
+        assert!(dotdot_padded.len() >= 255);
+        let alert = check_persistence_write(&write_open(&dotdot_padded))
+            .expect("dotdot-padded truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let proc_root_padded = "/proc/self/root".repeat(17);
+        assert_eq!(proc_root_padded.len(), 255);
+        let alert = check_persistence_write(&write_open(&proc_root_padded))
+            .expect("nested /proc/self/root truncated write must alert");
         assert_eq!(alert.technique, "T1036");
 
         let padded_rename = FileRenameEvent {
