@@ -228,8 +228,8 @@ fn is_ascii_digits(s: &str) -> bool {
 ///
 /// Other numeric pids (`/proc/1/cwd/...`) are deliberately left untouched because in a
 /// container pid namespace a numeric pid does not name the same host process; downstream rules
-/// still handle those via `through_unresolved_alias`. Bare links with no trailing subpath
-/// (e.g. `/dev/fd/63`, `/proc/self/cwd`) return `None`.
+/// still match those when the watched pattern appears in the trailing subpath. Bare links with
+/// no trailing subpath (e.g. `/dev/fd/63`, `/proc/self/cwd`) return `None`.
 fn proc_alias_link_and_rest(pid: u32, path: &str) -> Option<(String, &str)> {
     let (first, after_first) = next_segment(path)?;
     match first {
@@ -294,15 +294,22 @@ fn proc_alias_link_and_rest(pid: u32, path: &str) -> Option<(String, &str)> {
 
 /// Resolves a path continuing below a procfs `cwd` or descriptor link (`/proc/self/cwd/job`,
 /// `/dev/fd/3/cron.d/x`, …) by reading the link target from `/proc` and joining the remainder.
-/// Requires the target to be an existing directory (so a regular-file fd is never rewritten
-/// into a bogus `/path/to/file/subpath`). Falls back to `None` if `/proc` cannot answer,
-/// leaving the raw path for downstream rules.
+///
+/// - Checks `metadata(&link).is_dir()` on the `/proc` link itself (not on the target string in
+///   the host mount namespace) so container mount namespaces work while regular-file fds are
+///   never rewritten into a bogus `/path/to/file/subpath`.
+/// - Skips paths that already filled the eBPF path buffer (`>= MAX_PATH_LEN - 1`) so
+///   padded-truncation evasion (`/dev/fd/3/././...` or `/proc/self/cwd/././...`) is not
+///   shortened below the truncation threshold before downstream rules inspect it.
 fn resolve_proc_alias_path(pid: u32, path: &str) -> Option<String> {
-    let (link, rest) = proc_alias_link_and_rest(pid, path)?;
-    let base = std::fs::read_link(link).ok()?;
-    if !std::fs::metadata(&base).is_ok_and(|m| m.is_dir()) {
+    if path.len() >= wire::MAX_PATH_LEN - 1 {
         return None;
     }
+    let (link, rest) = proc_alias_link_and_rest(pid, path)?;
+    if !std::fs::metadata(&link).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let base = std::fs::read_link(&link).ok()?;
     join_resolved(&base, rest)
 }
 
@@ -1251,6 +1258,14 @@ mod tests {
         let reg_handle = std::fs::File::create(&reg_file_path).unwrap();
         let reg_fd_path = format!("/dev/fd/{}/job", reg_handle.as_raw_fd());
         assert_eq!(open_of(pid, AT_FDCWD, reg_fd_path.as_bytes()), reg_fd_path);
+        // A buffer-filling 255-byte alias path must not be shortened below MAX_PATH_LEN - 1,
+        // so downstream padded-truncation detection still sees the full 255-byte length.
+        let padded_alias = format!("/proc/self/cwd/{}", "./".repeat(120));
+        let truncated_alias = &padded_alias[..wire::MAX_PATH_LEN - 1];
+        assert_eq!(
+            open_of(pid, AT_FDCWD, truncated_alias.as_bytes()),
+            truncated_alias
+        );
         // If the process is gone, the raw alias path is kept unchanged.
         assert_eq!(
             open_of(u32::MAX, AT_FDCWD, b"/proc/self/cwd/job"),

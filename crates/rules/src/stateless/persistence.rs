@@ -365,6 +365,11 @@ const EBPF_TRUNCATED_PATH_LEN: usize = 255;
 /// legitimately deep path.
 const MIN_PADDING_TRUNCATION_SHRINK: usize = 32;
 
+/// Minimum count of redundant padding sequences (`/./`, `//`, `/..`, `/proc/`) in a
+/// buffer-filling path to classify it as padding-truncation evasion without false-positiving
+/// on legitimate deep build paths that contain a few `..` segments.
+const MIN_PADDING_SEQUENCES: usize = 8;
+
 /// Whether `path` filled the eBPF path buffer (`>= 255` bytes) with redundant segments
 /// (`/./`, `//`, `/tmp/../tmp/…`, nested `/proc/self/root/…`) that shrink away under lexical
 /// normalization and hide the real tail of the path.
@@ -373,7 +378,12 @@ fn is_padded_truncated_path(path: &str) -> bool {
         return false;
     }
     let normalized = crate::lexical_path::normalize_lexical_path(path);
+    let redundant_sequences = path.matches("/./").count()
+        + path.matches("//").count()
+        + path.matches("/..").count()
+        + path.matches("/proc/").count();
     path.len().saturating_sub(normalized.len()) >= MIN_PADDING_TRUNCATION_SHRINK
+        && redundant_sequences >= MIN_PADDING_SEQUENCES
 }
 
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
@@ -1155,12 +1165,20 @@ mod persistence_lexical_path_tests {
         ro.flags = 0; // O_RDONLY
         assert!(check_persistence_write(&ro).is_none());
 
-        // Legitimate deep 260-byte path with no `/./` or `//` padding stays silent.
+        // Legitimate deep 260-byte path with no `/./` or `//` padding stays silent, even with
+        // a few `..` segments from a build system.
         let deep = format!(
             "/home/user/project/node_modules/{}/index.js",
             "a".repeat(230)
         );
         assert!(deep.len() >= 255);
         assert!(check_persistence_write(&write_open(&deep)).is_none());
+
+        let deep_build = format!(
+            "/home/user/workspace/project/{}/a/b/c/d/../../../../shared/generated/out.o",
+            "sub/".repeat(50)
+        );
+        assert!(deep_build.len() >= 255);
+        assert!(check_persistence_write(&write_open(&deep_build)).is_none());
     }
 }
