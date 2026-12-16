@@ -343,6 +343,25 @@ The server publishes it as a Bloom filter snapshot, and the agent loads it from
 K, the minimum coverage, the maximum age and the filter's false-positive rate are all
 provisional.
 
+## Per-site threshold calibration
+
+When a `snapshot` Ed25519 key is embedded and a T2 correlation scorer is loaded,
+[`ml_threshold_sync`](../../crates/pipeline/src/ml_threshold_sync.rs) runs a periodic sync loop
+(every 6 hours by default, overridable via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`):
+
+- **Score upload:** drains bounded batches of benign per-process minimum scores from
+  [`DetectionSink`](../../crates/pipeline/src/sink/correlation.rs) to `POST /api/ml/scores`.
+- **Signed threshold hot-reload:** polls `GET /api/ml/threshold`, verifies the Ed25519
+  [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs), model match, safety bounds
+  (`[-0.5, 0.25]`), monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json`
+  atomically alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the
+  scorer's conformal threshold in place without restarting the agent.
+- **Hot-expiry & admin reset:** if an active site threshold exceeds its 14-day TTL (even while
+  offline) or the control plane responds with HTTP 404 (e.g. after an admin reset), the sync loop
+  removes `site-threshold.json` (while preserving `site-threshold.watermark` against rollback) and
+  reverts the live scorer to its shipped `default_threshold` via
+  [`CorrelationScorer::reset_threshold_to_default`](../../crates/ml/src/scorer/correlation.rs).
+
 ## Build
 
 There is no ONNX runtime to build, download or link: the default and the packaged builds

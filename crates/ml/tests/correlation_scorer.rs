@@ -195,6 +195,27 @@ fn the_additive_model_loads_only_with_eight_features() {
     ));
 }
 
+#[test]
+fn set_and_reset_threshold_restores_shipped_default() {
+    let model = std::fs::read(fixture_path("additive_gbm_tiny.onnx")).unwrap();
+    let metadata = br#"{"threshold": -0.05}"#;
+    let mut s = CorrelationScorer::from_onnx_bytes_with_metadata(&model, Some(metadata)).unwrap();
+    assert_eq!(s.default_threshold(), Some(-0.05));
+    assert_eq!(s.threshold(), Some(-0.05));
+    assert!(!s.reset_threshold_to_default());
+
+    assert!(!s.set_threshold(f32::NAN));
+    assert_eq!(s.threshold(), Some(-0.05));
+
+    assert!(s.set_threshold(-0.02));
+    assert_eq!(s.threshold(), Some(-0.02));
+    assert_eq!(s.default_threshold(), Some(-0.05));
+
+    assert!(s.reset_threshold_to_default());
+    assert_eq!(s.threshold(), Some(-0.05));
+    assert!(!s.reset_threshold_to_default());
+}
+
 /// The fixture with its input `X` declared `width` columns wide. The graph declares `X` as
 /// `[N, 8]`: the second dimension is `dim { dim_value: 8 }`, bytes `0a 02 08 08`, which occurs
 /// once in the file, and the width is its last byte.

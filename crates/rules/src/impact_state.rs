@@ -109,6 +109,23 @@ fn is_systemd_units_load_stamp(event: &schema::FileSetTimeEvent) -> bool {
         && segments.next() == Some("systemd")
 }
 
+/// The binary of systemd's SNTP client. Its `comm` is that name cut to the kernel's 15 bytes
+/// (`systemd-timesyn`), so the image is matched on its full basename, not through `comm`.
+const TIMESYNCD_BINARY: &str = "systemd-timesyncd";
+
+/// The directories, below `/var/lib`, where `systemd-timesyncd` keeps its `clock` file.
+const TIMESYNCD_CLOCK_PARENTS: [&str; 2] = ["systemd", "timesync"];
+
+/// Whether `path` names `systemd-timesyncd`'s clock file, read on its last three segments for the
+/// separate-`/var`-mount reason [`is_timer_stamp_path`] gives. Safe only with the image check of
+/// [`ImpactState::runs_trusted_timesyncd`]: neither drop that check nor reuse this matcher alone.
+fn is_timesyncd_clock_path(path: &str) -> bool {
+    let mut segments = path.rsplit('/');
+    let name = segments.next().unwrap_or_default();
+    let parents: Vec<&str> = segments.take(TIMESYNCD_CLOCK_PARENTS.len()).collect();
+    name == "clock" && parents.iter().rev().eq(TIMESYNCD_CLOCK_PARENTS.iter())
+}
+
 /// Whether a time change by `crontab` is on its scratch file, `crontab.<random>` directly under a
 /// `tmp` directory (`/tmp`). Read on the last two segments: the hook rebuilds the path from dentries, so where `/tmp`
 /// is a mount of its own (a tmpfs on Fedora) the path is `/crontab.<random>`. The caller also
@@ -556,10 +573,23 @@ impl ImpactState {
         })
     }
 
+    /// True when this pid's exec-time image is known, sits at a trusted system path and is
+    /// `systemd-timesyncd`. [`Self::runs_trusted_binary_named`] cannot be used: it compares the
+    /// image's basename with `comm`, which the kernel cut to `systemd-timesyn`. timesyncd starts
+    /// before the agent; its image comes from the startup process seed (`seed_processes`). Unknown
+    /// is not trusted (fails closed), as there.
+    fn runs_trusted_timesyncd(meta: &schema::EventMeta, images: &BoundedMap<u32, PidFact>) -> bool {
+        PidFact::current(images, meta.pid, meta.process_generation).is_some_and(|p| {
+            !p.is_empty()
+                && policy::name_exclusion_applies(Some(p))
+                && p.rsplit('/').next() == Some(TIMESYNCD_BINARY)
+        })
+    }
+
     /// The Linux per-process dedup of [`crate::RuleState::on_file_set_time`] over the `alerts`
     /// a Unix event raised: one alert per process incarnation per
-    /// [`SET_TIME_ALERT_WINDOW_NS`], package managers and systemd's own stamps (timers, units-load)
-    /// skipped.
+    /// [`SET_TIME_ALERT_WINDOW_NS`], package managers and systemd's own stamps (timers, units-load,
+    /// timesyncd's clock file) skipped.
     pub(crate) fn dedup_file_set_time(
         &mut self,
         event: &schema::FileSetTimeEvent,
@@ -580,8 +610,16 @@ impl ImpactState {
         // only that file: `crontab` cannot be pointed at another one.
         let own_scratch_file =
             is_crontab_scratch_file(event) && Self::runs_trusted_binary_named(&event.meta, images);
+        // `systemd-timesyncd` sets the mtime of `/var/lib/systemd/timesync/clock` to the time it
+        // last synchronized, at every sync, so the clock can be advanced to it at the next boot on a
+        // host without an RTC (`timesyncd.conf(5)`, `SaveIntervalSec=`). Every Debian host with
+        // network raised a Low T1070.006 per sync (default set on Debian 13, 2026-12-16). Keyed on
+        // the image, not on `comm`, and only that file.
+        let timesyncd_clock = is_timesyncd_clock_path(&event.path)
+            && Self::runs_trusted_timesyncd(&event.meta, images);
         if package_manager
             || own_scratch_file
+            || timesyncd_clock
             || is_systemd_timer_stamp(event)
             || is_systemd_units_load_stamp(event)
         {
