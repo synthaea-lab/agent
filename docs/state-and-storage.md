@@ -61,6 +61,12 @@ thousands of entries), the amortized cost is small.
   the image path) and `etw_creation_cmdlines_shed` (creation records dropped at
   the store's cap). Its long-path cache counts its clears for
   the log only: a clear loses nothing, the cache refills.
+- What the correlator's bounded state sheds, on every platform (#354): for the
+  web-shell pairing, `web_shell_pending_overflow` (shells alerted generically
+  because 256 were already pending), `web_shell_requests_evicted` (access-log
+  requests dropped from the 512-entry ring) and `web_shell_late_window_expired`
+  (pending shells whose late window closed with no access-log line); for the UDP
+  flow gate, `udp_send_repeats_suppressed` and `udp_send_flows_evicted`.
 
 ### Concurrency
 

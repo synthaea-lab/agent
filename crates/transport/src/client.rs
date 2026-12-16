@@ -653,6 +653,11 @@ mod tests {
             etw_cmdlines_from_creation: 28,
             etw_cmdlines_lost: 29,
             etw_creation_cmdlines_shed: 30,
+            web_shell_pending_overflow: 41,
+            web_shell_requests_evicted: 42,
+            web_shell_late_window_expired: 43,
+            udp_send_repeats_suppressed: 44,
+            udp_send_flows_evicted: 45,
         };
         let body = serde_json::to_value(HeartbeatPayload {
             agent_id: None,
@@ -699,7 +704,12 @@ mod tests {
                     "etw_registry_names_truncated": 27,
                     "etw_cmdlines_from_creation": 28,
                     "etw_cmdlines_lost": 29,
-                    "etw_creation_cmdlines_shed": 30
+                    "etw_creation_cmdlines_shed": 30,
+                    "web_shell_pending_overflow": 41,
+                    "web_shell_requests_evicted": 42,
+                    "web_shell_late_window_expired": 43,
+                    "udp_send_repeats_suppressed": 44,
+                    "udp_send_flows_evicted": 45
                 }
             })
         );
