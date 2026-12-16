@@ -698,6 +698,9 @@ fn every_place_cron_reads_a_job_from_is_t1053_003() {
         "/var/spool/cron/crontabs/tmp.1234",
         // RHEL's cronie keeps the user crontab directly in the spool.
         "/var/spool/cron/root",
+        // anacron's table, run as root by cronie-anacron (RHEL) or the anacron package (Debian).
+        "/etc/anacrontab",
+        "/etc/./anacrontab",
     ] {
         let alert = check_persistence_write(&file_open_event(path, O_WRONLY | O_CREAT))
             .expect("must alert");
@@ -977,6 +980,11 @@ fn every_added_persistence_location_alerts_with_its_own_technique() {
         ("/etc/rc.d/init.d/evil", "T1037"),
         ("/etc/sudoers", "T1548.003"),
         ("/etc/sudoers.d/evil", "T1548.003"),
+        // APT's configuration, where a hook (`DPkg::Post-Invoke`, `APT::Update::Pre-Invoke`)
+        // is declared.
+        ("/etc/apt/apt.conf", "T1546.016"),
+        ("/etc/apt/apt.conf.d/99evil", "T1546.016"),
+        ("/etc/apt//apt.conf.d/../apt.conf.d/99evil", "T1546.016"),
     ] {
         let alerts = all_file_open_alerts(&write_by(4242, path));
         assert_eq!(alerts.len(), 1, "{path}: {alerts:?}");
@@ -1091,6 +1099,263 @@ fn dpkg_unpacking_a_cron_job_is_silent() {
     ));
     let alerts = state.on_file_open(&write_by(100, "/etc/cron.d/x.dpkg-new"));
     assert!(!raised(&alerts, "T1053.003"), "{alerts:?}");
+}
+
+#[test]
+fn dpkg_unpacking_an_apt_configuration_is_silent() {
+    // apt-listchanges, unattended-upgrades and others ship a file of /etc/apt/apt.conf.d/.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --unpack apt-listchanges.deb",
+    ));
+    let alerts = state.on_file_open(&write_by(100, "/etc/apt/apt.conf.d/20listchanges.dpkg-new"));
+    assert!(!raised(&alerts, "T1546.016"), "{alerts:?}");
+}
+
+#[test]
+fn an_apt_hook_writing_a_cron_job_alerts() {
+    // `apt-get -o APT::Update::Pre-Invoke::=… update`, or a `DPkg::Post-Invoke` line in
+    // /etc/apt/apt.conf.d/: apt-get runs the hook through `sh -c` as its own child. A
+    // descendant of a genuine apt-get, but not package code: the gate does not exempt it.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "apt-get",
+        "/usr/bin/apt-get",
+        "apt-get update",
+    ));
+    state.on_exec(&exec_with_image(
+        101,
+        100,
+        "sh",
+        "/bin/sh",
+        "sh -c cp /root/job /etc/cron.d/job",
+    ));
+    state.on_exec(&exec_with_image(
+        102,
+        101,
+        "cp",
+        "/usr/bin/cp",
+        "cp /root/job /etc/cron.d/job",
+    ));
+    let alerts = state.on_file_open(&write_by(102, "/etc/cron.d/job"));
+    assert!(raised(&alerts, "T1053.003"), "{alerts:?}");
+}
+
+#[test]
+fn an_apt_hook_run_by_apt_and_aptitude_alerts_too() {
+    for (comm, image) in [("apt", "/usr/bin/apt"), ("aptitude", "/usr/bin/aptitude")] {
+        let mut state = RuleState::new();
+        state.on_exec(&exec_with_image(100, 1, comm, image, comm));
+        state.on_exec(&exec_with_image(101, 100, "sh", "/bin/sh", "sh -c hook"));
+        let alerts = state.on_file_open(&write_by(101, "/etc/anacrontab"));
+        assert!(raised(&alerts, "T1053.003"), "{image}: {alerts:?}");
+    }
+}
+
+#[test]
+fn a_maintainer_script_run_by_apt_get_through_dpkg_is_silent() {
+    // apt-get → dpkg → sh <postinst> → cp: the walk meets dpkg before apt-get, so a package's
+    // own maintainer script keeps the exemption.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "apt-get",
+        "/usr/bin/apt-get",
+        "apt-get install x",
+    ));
+    state.on_exec(&exec_with_image(
+        101,
+        100,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --configure x",
+    ));
+    state.on_exec(&exec_with_image(
+        102,
+        101,
+        "sh",
+        "/bin/sh",
+        "/bin/sh /var/lib/dpkg/info/x.postinst configure",
+    ));
+    state.on_exec(&exec_with_image(
+        103,
+        102,
+        "cp",
+        "/usr/bin/cp",
+        "cp /usr/share/x/x.cron /etc/cron.d/x",
+    ));
+    let alerts = state.on_file_open(&write_by(103, "/etc/cron.d/x"));
+    assert!(!raised(&alerts, "T1053.003"), "{alerts:?}");
+}
+
+#[test]
+fn a_hook_run_through_dpkg_or_rpm_given_a_command_alerts() {
+    // apt-get → sh -c → dpkg --post-invoke=… → sh -c → cp, and rpm --eval '%(…)' → sh: the
+    // nearest package manager runs the caller's command, not a package's.
+    for (image, comm, cmdline) in [
+        (
+            "/usr/bin/dpkg",
+            "dpkg",
+            "dpkg --post-invoke=cp /root/job /etc/cron.d/job --configure -a",
+        ),
+        (
+            "/usr/bin/rpm",
+            "rpm",
+            "rpm --eval %(cp /root/job /etc/cron.d/job)",
+        ),
+        (
+            "/usr/bin/rpm",
+            "rpm",
+            "rpm -vE %(cp /root/job /etc/cron.d/job)",
+        ),
+        (
+            "/usr/bin/rpm",
+            "rpm",
+            "rpm --predefine x %(cp /root/job /etc/cron.d/job)",
+        ),
+        ("/usr/bin/rpm", "rpm", "rpm --rcfile /tmp/rc -q bash"),
+        (
+            "/usr/bin/pacman",
+            "pacman",
+            "pacman --hookdir /tmp/h -U pkg.tar.zst",
+        ),
+        (
+            "/usr/bin/pacman",
+            "pacman",
+            "pacman --hook=/tmp/h -U pkg.tar.zst",
+        ),
+        (
+            "/usr/bin/pacman",
+            "pacman",
+            "pacman --config /tmp/pacman.conf -S bash",
+        ),
+    ] {
+        let mut state = RuleState::new();
+        state.on_exec(&exec_with_image(
+            100,
+            1,
+            "apt-get",
+            "/usr/bin/apt-get",
+            "apt-get update",
+        ));
+        state.on_exec(&exec_with_image(101, 100, "sh", "/bin/sh", "sh -c hook"));
+        state.on_exec(&exec_with_image(102, 101, comm, image, cmdline));
+        state.on_exec(&exec_with_image(103, 102, "sh", "/bin/sh", "sh -c cp"));
+        let alerts = state.on_file_open(&write_by(103, "/etc/cron.d/job"));
+        assert!(raised(&alerts, "T1053.003"), "{cmdline}: {alerts:?}");
+    }
+
+    // Exercise the non-empty `argv` path through `args_cased` (not just the `cmdline` fallback).
+    let mut state = RuleState::new();
+    let mut rpm_exec = exec_with_image(200, 1, "rpm", "/usr/bin/rpm", "");
+    rpm_exec.argv = vec![
+        "/usr/bin/rpm".to_string(),
+        "-qE".to_string(),
+        "%(cp /root/job /etc/cron.d/job)".to_string(),
+    ];
+    state.on_exec(&rpm_exec);
+    state.on_exec(&exec_with_image(201, 200, "sh", "/bin/sh", "sh -c cp"));
+    let alerts = state.on_file_open(&write_by(201, "/etc/cron.d/job"));
+    assert!(raised(&alerts, "T1053.003"), "rpm argv -qE: {alerts:?}");
+}
+
+#[test]
+fn a_dpkg_without_a_command_on_its_line_keeps_the_exemption() {
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        101,
+        1,
+        "dpkg",
+        "/usr/bin/dpkg",
+        "dpkg --force-confdef --configure -a",
+    ));
+    state.on_exec(&exec_with_image(
+        102,
+        101,
+        "sh",
+        "/bin/sh",
+        "/bin/sh /var/lib/dpkg/info/x.postinst configure",
+    ));
+    let alerts = state.on_file_open(&write_by(102, "/etc/cron.d/x"));
+    assert!(!raised(&alerts, "T1053.003"), "{alerts:?}");
+}
+
+#[test]
+fn an_apt_method_and_an_apt_front_end_itself_are_not_exempt() {
+    // A child of an APT method, and the front end's own write (a configuration-directed log or
+    // state path): neither is package code.
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_image(
+        100,
+        1,
+        "apt-get",
+        "/usr/bin/apt-get",
+        "apt-get update",
+    ));
+    state.on_exec(&exec_with_image(
+        101,
+        100,
+        "gpgv",
+        "/usr/lib/apt/methods/gpgv",
+        "/usr/lib/apt/methods/gpgv",
+    ));
+    state.on_exec(&exec_with_image(102, 101, "sh", "/bin/sh", "sh -c x"));
+    let alerts = state.on_file_open(&write_by(102, "/etc/cron.d/x"));
+    assert!(raised(&alerts, "T1053.003"), "method child: {alerts:?}");
+    let alerts = state.on_file_open(&write_by(100, "/etc/profile.d/z.sh"));
+    assert!(raised(&alerts, "T1546.004"), "front end itself: {alerts:?}");
+}
+
+#[test]
+fn a_hook_declared_for_dpkg_or_rpm_is_t1546_016() {
+    for path in [
+        "/etc/dpkg/dpkg.cfg",
+        "/etc/dpkg/dpkg.cfg.d/99evil",
+        "/root/.dpkg.cfg",
+        "/etc/rpm/macros",
+        "/etc/rpm/macros.evil",
+        "/usr/lib/rpm/macros.d/macros.evil",
+        "/root/.rpmmacros",
+        "/root/.config/rpm/macros",
+        "/etc/rpmrc",
+        "/usr/lib/rpm/rpmrc",
+        "/root/.rpmrc",
+        "/etc/pacman.d/hooks/99-evil.hook",
+        "/usr/share/libalpm/hooks/99-evil.hook",
+    ] {
+        let alerts = all_file_open_alerts(&write_by(4242, path));
+        assert_eq!(alerts.len(), 1, "{path}: {alerts:?}");
+        assert_eq!(alerts[0].technique, "T1546.016", "{path}");
+    }
+}
+
+#[test]
+fn a_spoofed_dpkg_does_not_silence_a_persistence_write() {
+    // A copy of dpkg under /tmp, /usr/local/bin, /opt or /usr/share, or a language/third-party
+    // manager (pip3, npm, snap): none is a distribution OS package installer under /usr/bin,
+    // /usr/sbin, /bin or /sbin, so the write is reported.
+    for (comm, image) in [
+        ("dpkg", "/tmp/dpkg"),
+        ("dpkg", "/usr/local/bin/dpkg"),
+        ("rpm", "/opt/bin/rpm"),
+        ("dpkg", "/usr/share/pkg/dpkg"),
+        ("pip3", "/usr/bin/pip3"),
+        ("npm", "/usr/bin/npm"),
+        ("snap", "/usr/bin/snap"),
+    ] {
+        let mut state = RuleState::new();
+        state.on_exec(&exec_with_image(100, 1, comm, image, comm));
+        state.on_exec(&exec_with_image(101, 100, "sh", "/bin/sh", "sh -c x"));
+        let alerts = state.on_file_open(&write_by(101, "/etc/cron.d/job"));
+        assert!(raised(&alerts, "T1053.003"), "{image}: {alerts:?}");
+    }
 }
 
 #[test]

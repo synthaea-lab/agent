@@ -22,6 +22,11 @@ const SYSTEMD_SERVICE: &str = "T1543.002";
 /// `--on-calendar`, as root and as a user) was reported as T1543.002 (debian12, 2026-12-04).
 const SYSTEMD_TIMER: &str = "T1053.006";
 const SSH_AUTHORIZED_KEYS: &str = "T1098.004";
+/// T1546.016, Event Triggered Execution: Installer Packages. APT runs the commands its
+/// configuration names (`DPkg::Pre-Invoke`, `DPkg::Post-Invoke`, `APT::Update::Pre-Invoke`,
+/// …) as root, through `sh -c`, on every run, including the unattended ones `apt-daily.timer`
+/// starts. Elastic's persistence primer files APT hooks under this technique.
+const INSTALLER_PACKAGES: &str = "T1546.016";
 /// The paths added with the macOS sensor (#32) keep the original tag until their
 /// mapping is confirmed on that side (#495).
 const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
@@ -31,7 +36,10 @@ const MACOS_PATHS_PENDING_REVIEW: &str = "T1037.004/T1053.003";
 /// write many of these on every upgrade of the package that owns the file (a PAM module, a
 /// vendor unit, `/etc/skel/.bashrc`), so `RuleState` reports a write only when the writer's
 /// lineage holds no package manager (`RuleState::check_persistence_write`). A malicious
-/// package installs through that same path: that is T1546.016, not watched here. Windows Run
+/// package installs through that same path: that is T1546.016, not watched here. An APT hook
+/// is T1546.016 too, and is watched: its configuration file below, and the hook's own writes,
+/// which `RuleState` does not exempt when the nearest package manager above the writer is an
+/// APT front end rather than dpkg. Windows Run
 /// keys are registry writes, read by [`crate::registry_autostart`]. The system binary directories (T1554)
 /// are matched by segments after this list ([`SYSTEM_BINARY_DIRECTORIES`]).
 const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
@@ -49,7 +57,16 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (CRON, "/etc/cron.daily/"),
     (CRON, "/etc/cron.weekly/"),
     (CRON, "/etc/cron.monthly/"),
+    (CRON, "/etc/cron.yearly/"),
     (CRON, "/var/spool/cron/"),
+    // fcron tables (alternative cron daemon).
+    (CRON, "/etc/fcrontab"),
+    (CRON, "/var/spool/fcron/"),
+    // anacron's table: each line names a command and a period in days, run as root. RHEL's
+    // cronie-anacron starts anacron from `/etc/cron.hourly/0anacron`; Debian's anacron package
+    // from `/etc/cron.d/anacron` and `anacron.timer`. A job added there needs no write under
+    // any cron directory above. `/var/spool/anacron/` holds only timestamps, not jobs.
+    (CRON, "/etc/anacrontab"),
     (SYSTEMD_SERVICE, "/etc/systemd/system/"),
     // A key added there logs in without a password. The substring also covers
     // `authorized_keys2`, which sshd reads by default too. A key file replaced by a
@@ -106,6 +123,33 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     (BOOT_OR_LOGON_INITIALIZATION_SCRIPTS, "/init.d/"),
     // `/etc/sudoers`, `/etc/sudoers.d/` and visudo's `/etc/sudoers.tmp`.
     (SUDO, "/etc/sudoers"),
+    // APT's configuration: the `apt.conf` file and, through the same substring, every file of
+    // `/etc/apt/apt.conf.d/` (as `/etc/ld.so.conf` covers `ld.so.conf.d/`). A hook declared
+    // there runs as root at the next `apt`/`apt-get` run. dpkg writes the files packages ship
+    // (`20listchanges`, `50unattended-upgrades`) as `.dpkg-new`, under its own lineage, which
+    // `RuleState` exempts; an administrator's own file (a proxy setting) is reported, like an
+    // edit of `/etc/sudoers`. A hook given on the command line (`-o`) or in a file `APT_CONFIG`
+    // names writes nothing here: its writes are what `RuleState` reports.
+    (INSTALLER_PACKAGES, "/etc/apt/apt.conf"),
+    // dpkg's own configuration, `dpkg.cfg`, `dpkg.cfg.d/` and `~/.dpkg.cfg`: a
+    // `pre-invoke`/`post-invoke`/`status-logger` line there runs a command as dpkg's child at
+    // every run, under the exemption `RuleState` gives dpkg's tree.
+    (INSTALLER_PACKAGES, "/etc/dpkg/dpkg.cfg"),
+    (INSTALLER_PACKAGES, "/.dpkg.cfg"),
+    // rpm's macro and rc files: `/etc/rpm/macros*`, distribution `/usr/lib/rpm/macros.d/`,
+    // `/etc/rpmrc`, `/usr/lib/rpm/rpmrc`, and any user's `~/.rpmmacros`, `~/.rpmrc` or
+    // `~/.config/rpm/macros`. A macro holding `%(…)` (or an rpmrc `macrofiles:` pointing to
+    // one) runs a shell command whenever rpm, or dnf through librpm, expands it.
+    (INSTALLER_PACKAGES, "/etc/rpm/macros"),
+    (INSTALLER_PACKAGES, "/rpm/macros.d/"),
+    (INSTALLER_PACKAGES, "/.rpmmacros"),
+    (INSTALLER_PACKAGES, "/.config/rpm/macros"),
+    (INSTALLER_PACKAGES, "/etc/rpmrc"),
+    (INSTALLER_PACKAGES, "/rpm/rpmrc"),
+    (INSTALLER_PACKAGES, "/.rpmrc"),
+    // pacman's alpm hook directories: `/etc/pacman.d/hooks/` and `/usr/share/libalpm/hooks/`.
+    (INSTALLER_PACKAGES, "/etc/pacman.d/hooks/"),
+    (INSTALLER_PACKAGES, "/libalpm/hooks/"),
 ];
 
 const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
@@ -137,12 +181,12 @@ const AT_OUTPUT_SPOOL: &str = "/var/spool/cron/atspool/";
 const AT_OUTPUT_DIR: &str = "spool";
 
 /// The at(1) job `path` schedules, if it is a job file of the queue.
-fn at_job_location(path: &str) -> Option<Option<(&'static str, &'static str)>> {
-    if path.contains(AT_OUTPUT_SPOOL) {
+fn at_job_location(path: &str, unresolved: bool) -> Option<Option<(&'static str, &'static str)>> {
+    if holds_location(path, AT_OUTPUT_SPOOL, unresolved) {
         return Some(None);
     }
     AT_JOB_SPOOLS.iter().find_map(|spool| {
-        let (_, name) = path.split_once(spool)?;
+        let name = rooted_rest(path, spool, unresolved)?;
         Some(
             (!name.is_empty()
                 && !name.starts_with('.')
@@ -176,35 +220,96 @@ const SYSTEM_BINARY_DIRECTORIES: &[(&[&str], &str)] = &[
 
 /// The system binary directory `path` names a file of, read lexically
 /// ([`crate::lexical_path::absolute_segments`]) so that `/usr/bin/./sshd`, `/usr//bin/sshd` or
-/// `/proc/self/root/usr/bin/sshd` is that file too. A relative path is not judged.
-fn system_binary_location(path: &str) -> Option<(&'static str, &'static str)> {
+/// `/proc/self/root/usr/bin/sshd` is that file too. Below an unresolved `cwd` or descriptor
+/// link (`unresolved`), the directory suffix is matched, as [`holds_location`] does for rooted
+/// patterns. A relative path is not judged.
+fn system_binary_location(path: &str, unresolved: bool) -> Option<(&'static str, &'static str)> {
     let segments = crate::lexical_path::absolute_segments(path)?;
     let (_, directory) = segments.split_last()?;
     SYSTEM_BINARY_DIRECTORIES
         .iter()
-        .find(|(segments, _)| *segments == directory)
+        .find(|(target, _)| {
+            if unresolved {
+                directory.ends_with(target)
+            } else {
+                *target == directory
+            }
+        })
         .map(|(_, shown)| (COMPROMISE_HOST_SOFTWARE_BINARY, *shown))
 }
 
 /// The first persistence location `path` holds, with its technique.
+///
+/// The path is normalized lexically first ([`crate::lexical_path::normalize_lexical_path`])
+/// so obfuscated paths such as `/etc//cron.d/evil`, `/etc/foo/../cron.d/evil`,
+/// `/etc/./crontab`, or `/proc/self/root/etc/cron.d/evil` cannot bypass the pattern match,
+/// and non-persistence traversals such as `/etc/cron.d/../hosts` do not false-positive.
 fn persistence_location(path: &str) -> Option<(&'static str, &'static str)> {
+    // A relative path reaches the rules only when the working directory was not resolved. It
+    // is rooted before normalization when it climbs above its own start (`../../etc/cron.d/x`,
+    // `./../x`, `a/../../x`, `../../proc/self/root/etc/cron.d/x`: the kernel walks toward `/`)
+    // so `/proc/<pid>/root` and `cwd`/`fd` aliases after the climb are handled too; otherwise
+    // `bin/foo` or `etc/cron.d/sample` in a build tree stays relative.
+    let rooted_raw = (!path.starts_with('/') && crate::lexical_path::climbs_above_start(path))
+        .then(|| format!("/{path}"));
+    let effective_raw = rooted_raw.as_deref().unwrap_or(path);
+    let normalized = crate::lexical_path::normalize_lexical_path(effective_raw);
+    let candidate = if normalized == ".profile" {
+        format!("/{normalized}")
+    } else {
+        normalized
+    };
+    let unresolved = crate::lexical_path::through_unresolved_alias(effective_raw);
     // Before the list: the at spool is under the cron spool, which the cron entry matches.
-    if let Some(at_job) = at_job_location(path) {
+    if let Some(at_job) = at_job_location(&candidate, unresolved) {
         return at_job;
     }
     PERSISTENCE_PATH_PATTERNS
         .iter()
-        .find(|(_, pattern)| path.contains(*pattern))
+        .find(|(_, pattern)| holds_location(&candidate, pattern, unresolved))
         .copied()
         .map(|(technique, pattern)| {
-            if technique == SYSTEMD_SERVICE && is_timer_unit_file(path) {
+            if technique == SYSTEMD_SERVICE && is_timer_unit_file(&candidate) {
                 (SYSTEMD_TIMER, pattern)
             } else {
                 (technique, pattern)
             }
         })
-        .or_else(|| system_binary_location(path))
+        // Pass the original `path` (NOT the synthetically rooted `candidate`) so
+        // `system_binary_location` preserves its contract of never judging relative paths.
+        .or_else(|| system_binary_location(path, unresolved))
 }
+
+/// Whether the normalized `path` is in the persistence location `pattern`. A pattern under
+/// `/etc/` or `/var/` names one place from the root, so it must start the path: the same
+/// segments inside a build or staging tree (`debian/pkg/etc/cron.d/x`, a `DESTDIR`, a
+/// debootstrap target) are not that place. macOS reports those directories under `/private`
+/// (or `/System/Volumes/Data/private`), which is accepted. A path that continues below a
+/// working-directory or descriptor link (`unresolved`, see
+/// [`crate::lexical_path::through_unresolved_alias`]) is relative to a directory the rules
+/// cannot know, so the pattern is searched anywhere in it, as before anchoring. The prefix still
+/// extends past the pattern on purpose: `/etc/ld.so.conf` covers `ld.so.conf.d/`,
+/// `/etc/sudoers` covers `sudoers.d/` and `sudoers.tmp`, and `/etc/crontab` covers the
+/// `.dpkg-new` an atomic save renames from, which [`check_persistence_rename`] needs to
+/// recognise. Any other pattern names a place wherever it is (`.bashrc`,
+/// `/lib/systemd/system/`, `/init.d/`) and matches anywhere in the path.
+fn holds_location(path: &str, pattern: &str, unresolved: bool) -> bool {
+    rooted_rest(path, pattern, unresolved).is_some()
+}
+
+/// What follows `pattern` in `path`, by the matching [`holds_location`] describes.
+fn rooted_rest<'p>(path: &'p str, pattern: &str, unresolved: bool) -> Option<&'p str> {
+    if !(pattern.starts_with("/etc/") || pattern.starts_with("/var/")) || unresolved {
+        return path.split_once(pattern).map(|(_, rest)| rest);
+    }
+    MACOS_SYSTEM_PREFIXES
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix)?.strip_prefix(pattern))
+}
+
+/// The prefixes a rooted location may follow: none, and the macOS spellings of `/etc` and
+/// `/var` (links into `/private`, itself on the Data volume).
+const MACOS_SYSTEM_PREFIXES: &[&str] = &["", "/private", "/System/Volumes/Data/private"];
 
 /// Whether a file of a systemd unit directory defines or overrides a timer: `<name>.timer`, or
 /// a drop-in under `<name>.timer.d/`.
@@ -240,6 +345,47 @@ fn persistence_write_alert(
     })
 }
 
+/// Matches `path`, or `path + "/"` when `path` has no trailing slash so write-intent opens
+/// (such as `O_TMPFILE`) or renames targeting a watched directory itself (`/etc/cron.d`,
+/// `/etc/systemd/system`) are caught even though directory patterns end with `/`.
+fn persistence_location_or_dir(path: &str) -> Option<(&'static str, &'static str)> {
+    persistence_location(path).or_else(|| {
+        (!path.ends_with('/'))
+            .then(|| persistence_location(&format!("{path}/")))
+            .flatten()
+    })
+}
+
+/// Linux eBPF `MAX_PATH_LEN - 1`: a path of this length filled the probe's path buffer and
+/// may have been truncated before the target filename.
+const EBPF_TRUNCATED_PATH_LEN: usize = 255;
+
+/// Minimum byte shrinkage from redundant segments (`/./`, `//`, `..`, nested `/proc/self/root`)
+/// required to classify a buffer-filling path as padding-truncation evasion rather than a
+/// legitimately deep path.
+const MIN_PADDING_TRUNCATION_SHRINK: usize = 32;
+
+/// Minimum count of redundant padding sequences (`/./`, `//`, `/..`, `/proc/`) in a
+/// buffer-filling path to classify it as padding-truncation evasion without false-positiving
+/// on legitimate deep build paths that contain a few `..` segments.
+const MIN_PADDING_SEQUENCES: usize = 8;
+
+/// Whether `path` filled the eBPF path buffer (`>= 255` bytes) with redundant segments
+/// (`/./`, `//`, `/tmp/../tmp/…`, nested `/proc/self/root/…`) that shrink away under lexical
+/// normalization and hide the real tail of the path.
+fn is_padded_truncated_path(path: &str) -> bool {
+    if path.len() < EBPF_TRUNCATED_PATH_LEN {
+        return false;
+    }
+    let normalized = crate::lexical_path::normalize_lexical_path(path);
+    let redundant_sequences = path.matches("/./").count()
+        + path.matches("//").count()
+        + path.matches("/..").count()
+        + path.matches("/proc/").count();
+    path.len().saturating_sub(normalized.len()) >= MIN_PADDING_TRUNCATION_SHRINK
+        && redundant_sequences >= MIN_PADDING_SEQUENCES
+}
+
 /// The `open` collector reports the path the caller wrote, and the userspace normalizer makes a
 /// relative one absolute from `/proc` (wire v30). A process that has already exited when the event
 /// is normalized leaves the raw relative path, so the substring filter still tolerates it as long
@@ -249,7 +395,20 @@ fn persistence_write_alert(
 /// The match before the package-manager lineage gate, which `RuleState` applies.
 #[must_use]
 pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
-    persistence_write_alert(event, persistence_location(&event.path)?)
+    if let Some(location) = persistence_location_or_dir(&event.path) {
+        return persistence_write_alert(event, location);
+    }
+    if has_write_intent(event.flags) && is_padded_truncated_path(&event.path) {
+        return Some(Alert {
+            technique: "T1036",
+            severity: Severity::High,
+            message: format!(
+                "pid={} comm={}: write to padded truncated path (possible path-filter/persistence evasion): {}",
+                event.meta.pid, event.meta.comm, event.path,
+            ),
+        });
+    }
+    None
 }
 
 /// A file renamed into a persistence location: `mv` of a file staged on the same
@@ -261,8 +420,38 @@ pub(crate) fn check_persistence_write(event: &FileOpenEvent) -> Option<Alert> {
 /// temporary file, dpkg's `.dpkg-new`): not reported twice.
 #[must_use]
 pub(crate) fn check_persistence_rename(event: &FileRenameEvent) -> Option<Alert> {
-    let (technique, matched_pattern) = persistence_location(&event.new_path)?;
-    if persistence_location(&event.old_path).is_some_and(|(_, from)| from == matched_pattern) {
+    let Some((technique, matched_pattern)) = persistence_location_or_dir(&event.new_path) else {
+        if is_padded_truncated_path(&event.new_path) {
+            return Some(Alert {
+                technique: "T1036",
+                severity: Severity::High,
+                message: format!(
+                    "pid={} comm={}: file renamed to padded truncated path (possible path-filter/persistence evasion): {} -> {}",
+                    event.meta.pid, event.meta.comm, event.old_path, event.new_path,
+                ),
+            });
+        }
+        return None;
+    };
+    // Suppress only atomic in-place saves inside the same normalized parent directory
+    // (e.g. `/etc/cron.d/.tmp` -> `/etc/cron.d/job`), never cross-directory renames from a
+    // staging path that merely contains the same substring (`/tmp/etc/cron.d/x` -> `/etc/cron.d/x`).
+    // A side reached through `/proc/<pid>/root` or containing `..` is never an in-place save,
+    // even when its normalized parent is the same: `/proc/<chrooted pid>/root/etc/cron.d/x` or
+    // `/etc/cron.d/link/../evil` (where `link` is a symlink) can move a file from outside the
+    // watched directory.
+    let has_dotdot = |p: &str| p.split('/').any(|s| s == "..");
+    let through_alias = crate::lexical_path::crosses_proc_root_alias(&event.old_path)
+        || crate::lexical_path::crosses_proc_root_alias(&event.new_path)
+        || has_dotdot(&event.old_path)
+        || has_dotdot(&event.new_path);
+    let same_parent = !through_alias
+        && crate::lexical_path::normalized_parent(&event.old_path)
+            .zip(crate::lexical_path::normalized_parent(&event.new_path))
+            .is_some_and(|(old_dir, new_dir)| old_dir == new_dir);
+    if same_parent
+        && persistence_location(&event.old_path).is_some_and(|(_, from)| from == matched_pattern)
+    {
         return None;
     }
     Some(Alert {
@@ -744,5 +933,252 @@ mod bpf_tests {
         assert!(evaluate_bpf_operation(&bpf_event("systemd", 5)).is_empty());
         assert!(evaluate_bpf_operation(&bpf_event("dockerd", 5)).is_empty());
         assert!(evaluate_bpf_operation(&bpf_event("containerd", 5)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod persistence_lexical_path_tests {
+    use schema::{EventMeta, FileOpenEvent, FileRenameEvent, User};
+
+    use super::{check_persistence_rename, check_persistence_write};
+
+    fn meta() -> EventMeta {
+        EventMeta {
+            pid: 1234,
+            ppid: 100,
+            user: User::Unix { uid: 0, gid: 0 },
+            timestamp_ns: 1_000,
+            comm: "sh".to_string(),
+            process_generation: Some(1),
+            parent_process_generation: Some(1),
+            container: None,
+        }
+    }
+
+    fn write_open(path: &str) -> FileOpenEvent {
+        FileOpenEvent {
+            meta: meta(),
+            path: path.to_string(),
+            flags: 0o101, // O_WRONLY | O_CREAT
+        }
+    }
+
+    #[test]
+    fn catches_dotdot_dot_double_slash_and_proc_root_persistence_bypasses() {
+        let cases = [
+            ("/etc//cron.d/evil", "T1053.003"),
+            ("/etc/./cron.d/evil", "T1053.003"),
+            ("/etc/foo/../cron.d/evil", "T1053.003"),
+            ("/tmp/../etc/./crontab", "T1053.003"),
+            ("/proc/self/root/etc//cron.d/evil", "T1053.003"),
+            ("/proc/self/root/proc/self/root/usr/bin/sshd", "T1554"),
+            ("/proc/self/task/1234/root/usr/bin/sshd", "T1554"),
+            ("/proc/thread-self/root/etc/cron.d/evil", "T1053.003"),
+            ("/proc/thread-self/root/usr/bin/sshd", "T1554"),
+            (
+                "/proc/42/root/etc/./systemd/system/evil.service",
+                "T1543.002",
+            ),
+            ("/home/alice/.ssh/foo/../authorized_keys", "T1098.004"),
+            ("/home/alice/./.bashrc", "T1546.004"),
+            ("../../../etc/cron.d/evil", "T1053.003"),
+            (".profile", "T1546.004"),
+            (".ssh/./authorized_keys", "T1098.004"),
+            ("foo/../.bashrc", "T1546.004"),
+            // Climbing above the start, however spelled, roots the path (cwd unresolved).
+            ("./../etc/cron.d/evil", "T1053.003"),
+            ("foo/../../etc/cron.d/evil", "T1053.003"),
+            ("./.profile", "T1546.004"),
+            ("../../../etc/anacrontab", "T1053.003"),
+            ("/etc/cron.yearly/evil", "T1053.003"),
+            ("/etc/fcrontab", "T1053.003"),
+            ("/var/spool/fcron/root", "T1053.003"),
+            // Write-intent open (e.g. O_TMPFILE) directly on a watched directory without `/`.
+            ("/etc/cron.d", "T1053.003"),
+            ("/var/spool/cron", "T1053.003"),
+            // macOS reports /etc and /var under /private, possibly on the Data volume.
+            (
+                "/private/etc/periodic/daily/999.evil",
+                "T1037.004/T1053.003",
+            ),
+            ("/private/var/at/tabs/root", "T1037.004/T1053.003"),
+            (
+                "/System/Volumes/Data/private/var/at/tabs/root",
+                "T1037.004/T1053.003",
+            ),
+            // A /proc root link is `/` even before a `..`.
+            ("/proc/self/root/../etc/cron.d/evil", "T1053.003"),
+            ("/proc/1/root/../var/spool/cron/crontabs/root", "T1053.003"),
+            ("/proc/self/root/../var/spool/at/a0001", "T1053.002"),
+            // Below a working-directory or descriptor link the base is unknown: the pattern is
+            // searched anywhere, as before anchoring (including after a `..` and for T1554).
+            ("/proc/1/cwd/etc/cron.d/evil", "T1053.003"),
+            ("/proc/self/cwd/etc/sudoers.d/evil", "T1548.003"),
+            ("/proc/42/task/43/cwd/etc/crontab", "T1053.003"),
+            ("/dev/fd/3/etc/cron.d/evil", "T1053.003"),
+            ("/proc/self/fd/3/etc/ld.so.preload", "T1574.006"),
+            ("/proc/1/cwd/var/spool/at/a0001", "T1053.002"),
+            ("/proc/self/cwd/../etc/cron.d/evil", "T1053.003"),
+            ("/proc/self/fd/3/../../etc/sudoers.d/evil", "T1548.003"),
+            ("/dev/fd/3/../etc/cron.d/evil", "T1053.003"),
+            ("/proc/1/cwd/usr/bin/sshd", "T1554"),
+            ("/proc/self/cwd/../usr/bin/sshd", "T1554"),
+            // Relative path climbing above start and then crossing a `/proc/<pid>/root` link.
+            ("../../proc/self/root/etc/cron.d/evil", "T1053.003"),
+            ("../proc/1/root/etc/sudoers.d/evil", "T1548.003"),
+        ];
+        for (path, expected) in cases {
+            let alert = check_persistence_write(&write_open(path))
+                .unwrap_or_else(|| panic!("expected persistence alert for {path}"));
+            assert_eq!(alert.technique, expected, "wrong technique for {path}");
+        }
+    }
+
+    #[test]
+    fn catches_obfuscated_rename_into_cron_and_ignores_traversals_out_of_cron() {
+        let rename = FileRenameEvent {
+            meta: meta(),
+            old_path: "/tmp/staged".to_string(),
+            new_path: "/etc/foo/../cron.d/evil".to_string(),
+            executable_path: None,
+        };
+        let alert = check_persistence_rename(&rename).expect("obfuscated rename must alert");
+        assert_eq!(alert.technique, "T1053.003");
+
+        // Staging path containing `/etc/cron.d/` in `/tmp` must NOT suppress the rename into real `/etc/cron.d/`.
+        let staged_bypass = FileRenameEvent {
+            meta: meta(),
+            old_path: "/tmp/etc/cron.d/evil".to_string(),
+            new_path: "/etc/cron.d/evil".to_string(),
+            executable_path: None,
+        };
+        assert!(
+            check_persistence_rename(&staged_bypass).is_some(),
+            "cross-directory rename from /tmp/etc/cron.d/evil must not be suppressed"
+        );
+
+        // Renames through a descriptor link, from a chroot through its /proc root link, or
+        // replacing an entire watched directory in place.
+        for (old_path, new_path) in [
+            ("/tmp/x", "/proc/1/cwd/etc/cron.d/x"),
+            ("/tmp/x", "/proc/self/cwd/../etc/cron.d/x"),
+            ("/proc/4242/root/etc/cron.d/x", "/etc/cron.d/x"),
+            ("/etc/cron.d/.x", "/proc/self/root/etc/cron.d/x"),
+            ("/tmp/staged", "/etc/cron.d"),
+            ("/tmp/staged", "/etc/systemd/system"),
+            // A `..` segment in either side is never suppressed as an in-place save: `link`
+            // could be a symlink into `/tmp`.
+            ("/etc/cron.d/link/../evil", "/etc/cron.d/job"),
+        ] {
+            let rename = FileRenameEvent {
+                meta: meta(),
+                old_path: old_path.to_string(),
+                new_path: new_path.to_string(),
+                executable_path: None,
+            };
+            assert!(
+                check_persistence_rename(&rename).is_some(),
+                "{old_path} -> {new_path} must alert"
+            );
+        }
+
+        // Atomic in-place save inside `/etc/cron.d/` still stays suppressed.
+        let atomic_save = FileRenameEvent {
+            meta: meta(),
+            old_path: "/etc/cron.d/.job.tmp".to_string(),
+            new_path: "/etc/cron.d/job".to_string(),
+            executable_path: None,
+        };
+        assert!(check_persistence_rename(&atomic_save).is_none());
+
+        // Resolves to `/etc/hosts`, NOT inside `/etc/cron.d/`.
+        assert!(check_persistence_write(&write_open("/etc/cron.d/../hosts")).is_none());
+
+        // A rooted location's segments inside a build or staging tree are not that location.
+        for staged in [
+            "/home/u/pkg/debian/cron/etc/cron.d/job",
+            "/var/tmp/rpmbuild/BUILDROOT/x/etc/crontab",
+            "/srv/chroot/etc/sudoers.d/admin",
+            "/home/u/src/x/var/spool/cron/crontabs/root",
+            "/home/u/src/x/var/spool/at/a0001",
+            "/opt/img/etc/apt/apt.conf.d/99x",
+        ] {
+            assert!(
+                check_persistence_write(&write_open(staged)).is_none(),
+                "{staged} is not a persistence location"
+            );
+        }
+
+        // Relative build/repo paths must NOT falsely trigger T1554 or rooted persistence rules.
+        for safe_relative in [
+            "bin/foo",
+            "./bin/foo",
+            "usr/bin/foo",
+            "etc/cron.d/sample",
+            "a/b/../etc/cron.d/sample",
+        ] {
+            assert!(
+                check_persistence_write(&write_open(safe_relative)).is_none(),
+                "relative path {safe_relative} must not false-positive"
+            );
+        }
+    }
+
+    #[test]
+    fn catches_padded_truncated_write_and_rename_paths_without_fp_on_deep_paths() {
+        // 255-byte `/./` padding attack (truncated before `/etc/cron.d/x` by eBPF MAX_PATH_LEN).
+        let padded = "/.".repeat(127) + "/";
+        assert_eq!(padded.len(), 255);
+        let alert = check_persistence_write(&write_open(&padded))
+            .expect("padded truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let slash_padded = "/".repeat(255);
+        let alert = check_persistence_write(&write_open(&slash_padded))
+            .expect("slash-padded truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let dotdot_padded = "/tmp/..".repeat(37);
+        assert!(dotdot_padded.len() >= 255);
+        let alert = check_persistence_write(&write_open(&dotdot_padded))
+            .expect("dotdot-padded truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let proc_root_padded = "/proc/self/root".repeat(17);
+        assert_eq!(proc_root_padded.len(), 255);
+        let alert = check_persistence_write(&write_open(&proc_root_padded))
+            .expect("nested /proc/self/root truncated write must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        let padded_rename = FileRenameEvent {
+            meta: meta(),
+            old_path: "/tmp/staged".to_string(),
+            new_path: padded.clone(),
+            executable_path: None,
+        };
+        let alert =
+            check_persistence_rename(&padded_rename).expect("padded truncated rename must alert");
+        assert_eq!(alert.technique, "T1036");
+
+        // Read-only open of a padded path does not alert here.
+        let mut ro = write_open(&padded);
+        ro.flags = 0; // O_RDONLY
+        assert!(check_persistence_write(&ro).is_none());
+
+        // Legitimate deep 260-byte path with no `/./` or `//` padding stays silent, even with
+        // a few `..` segments from a build system.
+        let deep = format!(
+            "/home/user/project/node_modules/{}/index.js",
+            "a".repeat(230)
+        );
+        assert!(deep.len() >= 255);
+        assert!(check_persistence_write(&write_open(&deep)).is_none());
+
+        let deep_build = format!(
+            "/home/user/workspace/project/{}/long_dir_one/long_dir_two/long_dir_three/long_dir_four/../../../../shared/generated/out.o",
+            "sub/".repeat(40)
+        );
+        assert!(deep_build.len() >= 255);
+        assert!(check_persistence_write(&write_open(&deep_build)).is_none());
     }
 }

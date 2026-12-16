@@ -127,8 +127,8 @@ the exclusion, because a sensor limitation is not evidence of masquerade.
 
 ### Linux package-management false positives
 
-Installing a package is routine administration, and three of its steps look like attacker
-behaviour to a single-event rule. All three exclusions below are keyed on the **image path**,
+Installing a package is routine administration, and four of its steps look like attacker
+behaviour to a single-event rule. All four exclusions below are keyed on the **image path**,
 never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update`,
 `benign-apt-install`, debian12, 2026-11-30):
 
@@ -173,11 +173,110 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
   `dpkg → <maintainer-script shell> → base64` install path). Keying on the image, not `comm`,
   makes it anti-spoof: a `prctl(PR_SET_NAME, "dpkg")`, a renamed copy under `/tmp`, or an unknown
   parent image does not grant the suppression, and an attacker cannot forge their parent's
-  `/proc/<pid>/exe` nor make their stager a child of a genuine apt helper. The `encoded-stager`
+  `/proc/<pid>/exe`. With root, though, a command can be a child of a genuine `apt-get`: an APT
+  hook (next item) is exactly that, and this gate still exempts its `base64 -d`. The `encoded-stager`
   and `argv` scenarios (a `base64 … | sh` and an `sh -c '… | base64 -d'` from a scenario shell)
   keep firing T1059.004, because their parent is a shell, never an apt process. The
   complementary, non-deterministic signal stays the ML model's (`threat-model.md`); demoting this
   heuristic to belief-evidence is the roadmap's longer-term path.
+- **A persistence write by a package install.** dpkg writes `<file>.dpkg-new` for every
+  configuration file a package ships (`/etc/skel/.bashrc`, a PAM module, a vendor unit, a cron
+  job, a file of `/etc/apt/apt.conf.d/`), and its maintainer scripts write from inside its tree
+  (`dpkg → sh <postinst> → cp`). [`RuleState::check_persistence_write`](../../crates/rules/src/state.rs)
+  drops the alert when the nearest package manager on the writer's recorded lineage, read by
+  image at a trusted system path and the writer itself included, installs packages and runs
+  only their code. Three kinds do not qualify, at any depth (audit, 2026-12-15):
+  - an APT front end (`apt`, `apt-get`, `aptitude`:
+    [`policy::image_is_apt_front_end`](../../crates/policy/src/lib.rs)). It runs the commands
+    APT's configuration names (`DPkg::Pre-Invoke`, `DPkg::Post-Invoke`,
+    `APT::Update::Pre-Invoke`, from `/etc/apt/apt.conf.d/`, `APT_CONFIG` or `-o`) as its own
+    children, through `sh -c`, and its own configuration-directed writes are the caller's too.
+    A package's writes come through dpkg, which the front end runs, so their walk meets dpkg
+    first: `apt-get → dpkg → <postinst shell> → cp` stays silent;
+  - an APT method (`/usr/lib/apt/methods/`, [`policy::image_is_apt_method`](../../crates/policy/src/lib.rs)):
+    it fetches and verifies, and nothing it runs is package code;
+  - a dpkg, rpm or pacman given a command or hook file on its command line (dpkg
+    `--pre-invoke`, `--post-invoke`, `--status-logger`; rpm `--eval`, `--define`,
+    `--predefine`, `--macros`, `--load`, `--rcfile`, `--pipe`, `-E`, `-D`, including grouped
+    short flags such as `-vE` or `-qE`; pacman `--hookdir` including `getopt_long` prefixes
+    `--hook`..`--hookdir`, and `--config`:
+    [`policy::argv_names_package_manager_hook`](../../crates/policy/src/lib.rs)), recorded at its
+    exec. A hook that reaches dpkg, rpm or pacman this way, from an APT hook or a shell, is the
+    caller's. Note that container or `mock`-style `rpm -ivh --define …` installs also trigger
+    this check and are no longer exempt when writing package files to persistence paths.
+  - Only genuine distribution OS package installers (`dpkg`, `rpm`, `dnf`, `yum`, `zypper`,
+    `pacman`, `apk`) living directly under `/usr/bin/`, `/usr/sbin/`, `/bin/` or `/sbin/`
+    ([`policy::image_is_os_package_installer`](../../crates/policy/src/lib.rs)) qualify for
+    the persistence-write exemption: binaries placed under `/usr/local/`, `/opt/` or
+    `/usr/share/`, as well as language/third-party managers (`pip*`, `npm`, `snap*`), are not
+    exempt.
+
+  The declarations of those hooks are watched as well, see
+  [Linux persistence locations](#linux-persistence-locations): APT's configuration, dpkg's
+  `dpkg.cfg(.d)` / `~/.dpkg.cfg` and rpm's macro files. rpm-based managers (dnf, yum, zypper)
+  run scriptlets in their own process tree, with no dpkg-like boundary to tell a scriptlet from
+  a plugin's command, so they keep the exemption; their plugin hooks (`/etc/dnf/plugins/`,
+  `dnf --setopt=pluginpath=…`, the `post-transaction-actions` plugin) are neither watched nor
+  separated, which is open. Under apt-get, `dpkg-preconfigure`'s package configuration scripts
+  are no longer exempt either; no real one is known to write a persistence location. The
+  `apt-hook-persistence` scenario runs the APT hook shape; `benign-apt-install` is the package
+  shape that must stay silent.
+
+### Linux persistence locations
+
+A write-intent open or a rename into a known persistence location raises the location's
+technique (`PERSISTENCE_PATH_PATTERNS` in
+[`persistence.rs`](../../crates/rules/src/stateless/persistence.rs)), subject to the
+package-install gate above. The path is read lexically first ([`lexical_path.rs`](../../crates/rules/src/lexical_path.rs)):
+`.`, `..` and repeated `/` resolved, and a `/proc/<pid>/root` link (also `self`, `thread-self`,
+`task/<tid>`) read as `/` where it is met, before any later `..`, so
+`/proc/self/root/../etc/cron.d/x` is `/etc/cron.d/x`. A path that continues below a link whose
+target the rules cannot know, a working directory (`/proc/<pid>/cwd/`) or a descriptor
+(`/proc/<pid>/fd/<n>/`, `/dev/fd/<n>/`), is relative to an unknown directory: there the
+patterns are searched anywhere in it, as for any pattern before anchoring. A symlink is not
+followed. A relative path, left only when
+the working directory was not resolved, is read from `/` when it climbs above its own start
+(`../../etc/cron.d/x`, `a/../../etc/cron.d/x`) or names a `.profile`, and stays relative
+otherwise, so `etc/cron.d/sample` in a build tree matches nothing. A location under `/etc/` or
+`/var/` must start the path (or follow macOS's `/private` or `/System/Volumes/Data/private`): the same segments inside a build or
+staging tree (`debian/pkg/etc/cron.d/x`, a `DESTDIR`, a debootstrap target) are not that place,
+and a write there is not reported. Such a pattern still extends past its end, on purpose
+(`/etc/ld.so.conf` covers `ld.so.conf.d/`, `/etc/crontab` its `.dpkg-new`); the other patterns
+(`.bashrc`, `/lib/systemd/system/`, `/init.d/`) name a place wherever it is and match anywhere.
+A host process writing into a container's root filesystem through its overlay directory is no
+longer reported by this rule (audit, 2026-12-15); through `/proc/<pid>/root/` it still is. A rename is
+taken for an in-place save, and not reported, only when both sides have the same normalized
+directory and neither went through a `/proc/<pid>/root` link or a `..` segment: moving a file
+staged in a chroot (`/proc/<pid>/root/etc/cron.d/x` → `/etc/cron.d/x`) or traversing a
+symlink with `..` (`/etc/cron.d/link/../evil` → `/etc/cron.d/job`) is reported. Write-intent
+opens (such as `O_TMPFILE`) or renames targeting a watched directory directly without a
+trailing slash (`/etc/cron.d`, `/etc/systemd/system`) are matched by also testing `path + "/"`.
+The cron family (T1053.003) is
+every place a cron daemon reads a job from: `/etc/cron.d/`, `/etc/crontab`, the run-parts
+directories `/etc/cron.{hourly,daily,weekly,monthly,yearly}/`, the user crontabs under
+`/var/spool/cron/`, fcron's `/etc/fcrontab` and `/var/spool/fcron/`, and `/etc/anacrontab`, anacron's table, which RHEL's cronie-anacron (from
+`/etc/cron.hourly/0anacron`) and Debian's anacron package (from `/etc/cron.d/anacron` and
+`anacron.timer`) run as root (audit, 2026-12-15: no entry until then). `/var/spool/anacron/`
+holds timestamps, not jobs, and is not watched. APT's configuration, `/etc/apt/apt.conf` and, by
+the same substring, every file of `/etc/apt/apt.conf.d/`, is T1546.016 (Installer Packages,
+where Elastic's Linux persistence primer files APT hooks): a hook declared there runs as root at
+every `apt`/`apt-get` run, including the unattended ones `apt-daily.timer` starts. A hook given
+with `-o` or in a file `APT_CONFIG` names writes nothing there; its own writes are what the gate
+above no longer exempts. An administrator's own file there (a proxy setting) is reported, like an
+edit of `/etc/sudoers`. The same holds for dpkg's own configuration, `/etc/dpkg/dpkg.cfg`,
+`dpkg.cfg.d/` and `~/.dpkg.cfg`, where a `post-invoke` line runs a command as dpkg's child at
+every run, for rpm's macro and rc files (`/etc/rpm/macros*`, `/usr/lib/rpm/macros.d/`,
+`~/.rpmmacros`, `~/.config/rpm/macros`, `/etc/rpmrc`, `/usr/lib/rpm/rpmrc`, `~/.rpmrc`),
+where a `%(…)` macro runs a shell command whenever rpm, or dnf through librpm, expands it,
+and for pacman's hook directories (`/etc/pacman.d/hooks/`, `/usr/share/libalpm/hooks/`): all
+are T1546.016.
+
+A write-intent open or a rename whose path fills the Linux eBPF 255-byte path buffer
+(`MAX_PATH_LEN - 1`) with repetitive padding segments (`/./`, `//`, `/..`, `/proc/`, at least 8
+sequences and at least 32 bytes of lexical shrinkage) raises **T1036** (`Severity::High`),
+closing padding-truncation evasion (`is_padded_truncated_path` in
+[`persistence.rs`](../../crates/rules/src/stateless/persistence.rs)) without false-positiving on
+legitimate deep paths.
 
 ### Linux account-service false positive
 

@@ -179,8 +179,11 @@ pub(super) const AT_FDCWD: i32 = -100;
 /// one, because a prefix exclusion would then act on a place the rename never touched.
 pub(super) fn resolve_dirfd_path(pid: u32, dfd: i32, raw: &[u8]) -> String {
     let path = String::from_utf8_lossy(raw).into_owned();
-    if path.is_empty() || path.starts_with('/') {
+    if path.is_empty() {
         return path;
+    }
+    if path.starts_with('/') {
+        return resolve_proc_alias_path(pid, &path).unwrap_or(path);
     }
     let link = if dfd == AT_FDCWD {
         format!("/proc/{pid}/cwd")
@@ -193,6 +196,129 @@ pub(super) fn resolve_dirfd_path(pid: u32, dfd: i32, raw: &[u8]) -> String {
         Ok(base) => join_resolved(&base, &path).unwrap_or(path),
         Err(_) => path,
     }
+}
+
+/// Peels the first non-empty, non-`.` `/`-delimited segment from `s`, returning
+/// `(segment, remainder)`.
+fn next_segment(mut s: &str) -> Option<(&str, &str)> {
+    loop {
+        s = s.trim_start_matches('/');
+        if s.is_empty() {
+            return None;
+        }
+        let (seg, rest) = match s.find('/') {
+            Some(idx) => (&s[..idx], &s[idx..]),
+            None => (s, ""),
+        };
+        if seg == "." {
+            s = rest;
+            continue;
+        }
+        return Some((seg, rest));
+    }
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses an absolute path that continues below a `/proc/{self,thread-self}/...` (or the
+/// process's own host pid) `cwd` or `fd/<n>` link, `/dev/fd/<n>`, or `/dev/std{in,out,err}`
+/// link into `(proc_link_to_read, relative_remainder)`.
+///
+/// Other numeric pids (`/proc/1/cwd/...`) are deliberately left untouched because in a
+/// container pid namespace a numeric pid does not name the same host process; downstream rules
+/// still match those when the watched pattern appears in the trailing subpath. Bare links with
+/// no trailing subpath (e.g. `/dev/fd/63`, `/proc/self/cwd`) return `None`.
+fn proc_alias_link_and_rest(pid: u32, path: &str) -> Option<(String, &str)> {
+    let (first, after_first) = next_segment(path)?;
+    match first {
+        "dev" => {
+            let (second, after_second) = next_segment(after_first)?;
+            let (fd_str, after_alias) = match second {
+                "fd" => {
+                    let (fd, rest) = next_segment(after_second)?;
+                    if !is_ascii_digits(fd) {
+                        return None;
+                    }
+                    (fd, rest)
+                }
+                "stdin" => ("0", after_second),
+                "stdout" => ("1", after_second),
+                "stderr" => ("2", after_second),
+                _ => return None,
+            };
+            let rest = after_alias.trim_start_matches('/');
+            if rest.is_empty() {
+                return None;
+            }
+            Some((format!("/proc/{pid}/fd/{fd_str}"), rest))
+        }
+        "proc" => {
+            let (pid_tok, after_pid) = next_segment(after_first)?;
+            let pid_str = pid.to_string();
+            if pid_tok != "self" && pid_tok != "thread-self" && pid_tok != pid_str {
+                return None;
+            }
+            let (third, after_third) = next_segment(after_pid)?;
+            let (base_prefix, kind, after_kind) = if third == "task" {
+                let (tid, after_tid) = next_segment(after_third)?;
+                if !is_ascii_digits(tid) {
+                    return None;
+                }
+                let (k, after_k) = next_segment(after_tid)?;
+                (format!("/proc/{pid_str}/task/{tid}"), k, after_k)
+            } else {
+                (format!("/proc/{pid_str}"), third, after_third)
+            };
+            let (link, after_alias) = match kind {
+                "cwd" => (format!("{base_prefix}/cwd"), after_kind),
+                "fd" => {
+                    let (fd, after_fd) = next_segment(after_kind)?;
+                    if !is_ascii_digits(fd) {
+                        return None;
+                    }
+                    (format!("{base_prefix}/fd/{fd}"), after_fd)
+                }
+                _ => return None,
+            };
+            let rest = after_alias.trim_start_matches('/');
+            if rest.is_empty() {
+                return None;
+            }
+            Some((link, rest))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a path continuing below a procfs `cwd` or descriptor link (`/proc/self/cwd/job`,
+/// `/dev/fd/3/cron.d/x`, …) by reading the link target from `/proc` and joining the remainder.
+///
+/// - Checks `metadata(&link).is_dir()` on the `/proc` link itself (not on the target string in
+///   the host mount namespace) so container mount namespaces work while regular-file fds are
+///   never rewritten into a bogus `/path/to/file/subpath`.
+/// - Only skips resolution at `MAX_PATH_LEN - 1` (255 bytes) when the path carries repetitive
+///   padding (`/./`, `//`, `/..`, `/proc/`), so padded-truncation evasion (`/dev/fd/3/././...`,
+///   `/proc/self/cwd/././...`) is not shortened below 255 bytes, while a legitimate long
+///   filename (`/dev/fd/3/<245×a>`, `/proc/self/cwd/<240×a>`) still resolves to its real
+///   directory (e.g. `/etc/cron.d/<240×a>`).
+fn resolve_proc_alias_path(pid: u32, path: &str) -> Option<String> {
+    if path.len() >= wire::MAX_PATH_LEN - 1
+        && path.matches("/./").count()
+            + path.matches("//").count()
+            + path.matches("/..").count()
+            + path.matches("/proc/").count()
+            >= 8
+    {
+        return None;
+    }
+    let (link, rest) = proc_alias_link_and_rest(pid, path)?;
+    if !std::fs::metadata(&link).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let base = std::fs::read_link(&link).ok()?;
+    join_resolved(&base, rest)
 }
 
 /// `base` joined with the relative `path`, or `None` when `base` is not a usable
@@ -1060,5 +1186,107 @@ mod tests {
             join_resolved(std::path::Path::new("/tmp/"), "f").as_deref(),
             Some("/tmp/f")
         );
+    }
+
+    #[test]
+    fn proc_alias_link_and_rest_parses_cwd_and_fd_aliases_only_with_subpath() {
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "/proc/self/cwd/job"),
+            Some(("/proc/4242/cwd".to_string(), "job"))
+        );
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "/proc/thread-self/fd/3/cron.d/x"),
+            Some(("/proc/4242/fd/3".to_string(), "cron.d/x"))
+        );
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "/./proc/self/./cwd/job"),
+            Some(("/proc/4242/cwd".to_string(), "job"))
+        );
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "/proc/4242/cwd/etc/cron.d/x"),
+            Some(("/proc/4242/cwd".to_string(), "etc/cron.d/x"))
+        );
+        // Another numeric pid is left raw (could be a container-namespace pid).
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "/proc/1/cwd/etc/cron.d/x"),
+            None
+        );
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "/proc/self/task/7/fd/4/job"),
+            Some(("/proc/4242/task/7/fd/4".to_string(), "job"))
+        );
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "/dev/fd/3/cron.d/x"),
+            Some(("/proc/4242/fd/3".to_string(), "cron.d/x"))
+        );
+        assert_eq!(
+            proc_alias_link_and_rest(4242, "//dev//stdin/job"),
+            Some(("/proc/4242/fd/0".to_string(), "job"))
+        );
+        // Bare links with no subpath and non-alias paths must not be rewritten.
+        for bare in [
+            "/proc/self/cwd",
+            "/proc/self/fd/3",
+            "/dev/fd/63",
+            "/dev/stdin",
+            "/dev/fd/abc/x",
+            "/etc/cron.d/job",
+        ] {
+            assert_eq!(proc_alias_link_and_rest(4242, bare), None, "{bare}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn proc_cwd_and_dev_fd_aliases_are_resolved_for_open_and_rename() {
+        use std::os::fd::AsRawFd as _;
+        let pid = std::process::id();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            open_of(pid, AT_FDCWD, b"/proc/self/cwd/job"),
+            format!("{}/job", cwd.display())
+        );
+
+        let dir = std::env::temp_dir().join(format!("open-alias-fd-{pid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = std::fs::File::open(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let dev_fd_path = format!("/dev/fd/{}/job", handle.as_raw_fd());
+        assert_eq!(
+            open_of(pid, AT_FDCWD, dev_fd_path.as_bytes()),
+            format!("{}/job", canonical.display())
+        );
+        let proc_fd_path = format!("/proc/self/fd/{}/job", handle.as_raw_fd());
+        assert_eq!(
+            open_of(pid, AT_FDCWD, proc_fd_path.as_bytes()),
+            format!("{}/job", canonical.display())
+        );
+        // A regular-file fd must NOT be rewritten into `/tmp/file/job`.
+        let reg_file_path = dir.join("plain.txt");
+        let reg_handle = std::fs::File::create(&reg_file_path).unwrap();
+        let reg_fd_path = format!("/dev/fd/{}/job", reg_handle.as_raw_fd());
+        assert_eq!(open_of(pid, AT_FDCWD, reg_fd_path.as_bytes()), reg_fd_path);
+        // A buffer-filling 255-byte padded alias path must not be shortened below
+        // MAX_PATH_LEN - 1, while a 255-byte unpadded long filename behind an alias MUST still
+        // resolve so `/dev/fd/3/<245×a>` or `/proc/self/cwd/<240×a>` reaches its real dir.
+        let padded_alias = format!("/proc/self/cwd/{}", "./".repeat(120));
+        let truncated_alias = &padded_alias[..wire::MAX_PATH_LEN - 1];
+        assert_eq!(
+            open_of(pid, AT_FDCWD, truncated_alias.as_bytes()),
+            truncated_alias
+        );
+        let long_name = "a".repeat(wire::MAX_PATH_LEN - 1 - "/proc/self/cwd/".len());
+        let long_cwd_alias = format!("/proc/self/cwd/{long_name}");
+        assert_eq!(long_cwd_alias.len(), wire::MAX_PATH_LEN - 1);
+        assert_eq!(
+            open_of(pid, AT_FDCWD, long_cwd_alias.as_bytes()),
+            format!("{}/{long_name}", cwd.display())
+        );
+        // If the process is gone, the raw alias path is kept unchanged.
+        assert_eq!(
+            open_of(u32::MAX, AT_FDCWD, b"/proc/self/cwd/job"),
+            "/proc/self/cwd/job"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
