@@ -856,14 +856,7 @@ mod tests {
 
         // A strictly newer manifest applied afterwards clears revoked and reloads cleanly.
         *source.manifest.borrow_mut() = Some(signed_manifest(NOW + 120, -0.031));
-        let act = sync_threshold_step(
-            &source,
-            dir.path(),
-            FAMILY,
-            VERSION,
-            NOW + 120,
-            &mut active,
-        );
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 120, &mut active);
         assert!(matches!(act, SyncAction::Apply { .. }));
         let reloaded =
             load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 150).unwrap();
