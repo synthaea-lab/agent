@@ -5650,6 +5650,28 @@ fn fedora43_usr_sbin_dracut_with_seven_char_staging_id_is_silent() {
         change_time: None,
     });
     assert!(!raised(&stomp_alerts, "T1070.006"), "{stomp_alerts:?}");
+
+    // Plymouth helper invoked by dracut with a double slash in parent_image_path.
+    state.on_exec(&exec_with_parent(
+        21341,
+        21300,
+        "/usr/bin/cp",
+        Some("/usr/libexec/plymouth//plymouth-populate-initrd"),
+        "cp -a /usr/lib64/libply.so.5.0.0 /var/tmp/dracut.d3kWC0T/initramfs/usr/lib64/",
+    ));
+    let mut ply_meta = file_open_event("", 0).meta;
+    ply_meta.pid = 21341;
+    ply_meta.ppid = 21300;
+    ply_meta.comm = "cp".into();
+    let ply_alerts = state.on_file_set_time(&schema::FileSetTimeEvent {
+        meta: ply_meta,
+        path: format!("{staging}/usr/lib64/libply.so.5.0.0"),
+        creation_time: None,
+        last_access_time: Some(1_700_000_000),
+        last_write_time: Some(1_700_000_000),
+        change_time: None,
+    });
+    assert!(!raised(&ply_alerts, "T1070.006"), "{ply_alerts:?}");
 }
 
 #[test]

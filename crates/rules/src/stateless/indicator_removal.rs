@@ -214,20 +214,37 @@ pub(crate) fn is_package_manager_comm(comm: &str) -> bool {
 /// Only the shipped script and helpers are trusted, never `/etc/dracut.conf.d/`.
 #[must_use]
 pub(crate) fn is_initramfs_builder(image: Option<&str>) -> bool {
-    let Some(path) = image.filter(|path| !path.is_empty()) else {
+    let Some(raw) = image.filter(|path| !path.is_empty()) else {
         return false;
     };
-    if path.split('/').any(|component| component == "..")
-        || !policy::name_exclusion_applies(Some(path))
+    if raw.split('/').any(|component| component == "..")
+        || !policy::name_exclusion_applies(Some(raw))
     {
         return false;
     }
+    // dracut invokes plymouth-populate-initrd via `$plymouthdir/plymouth-populate-initrd`,
+    // which can produce a double slash (`/usr/libexec/plymouth//plymouth-populate-initrd`).
+    let normalized: std::borrow::Cow<'_, str> = if raw.contains("//") {
+        let mut out = String::with_capacity(raw.len());
+        let mut prev_slash = false;
+        for ch in raw.chars() {
+            if ch == '/' && prev_slash {
+                continue;
+            }
+            prev_slash = ch == '/';
+            out.push(ch);
+        }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let path = normalized.as_ref();
     INITRAMFS_BUILDERS.contains(&path)
         || INITRAMFS_HOOK_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
 /// The builders themselves, before and after usrmerge (and Fedora's sbin merge):
-/// initramfs-tools' `mkinitramfs` and dracut.
+/// initramfs-tools' `mkinitramfs`, dracut, and dracut's Plymouth initrd helper.
 const INITRAMFS_BUILDERS: &[&str] = &[
     "/usr/sbin/mkinitramfs",
     "/sbin/mkinitramfs",
@@ -235,6 +252,8 @@ const INITRAMFS_BUILDERS: &[&str] = &[
     "/bin/dracut",
     "/usr/sbin/dracut",
     "/sbin/dracut",
+    "/usr/libexec/plymouth/plymouth-populate-initrd",
+    "/usr/lib/plymouth/plymouth-populate-initrd",
 ];
 
 /// The hooks and scripts initramfs-tools and dracut ship (`dracut-install`, `dracut-functions.sh`,
