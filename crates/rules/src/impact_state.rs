@@ -126,6 +126,74 @@ fn is_timesyncd_clock_path(path: &str) -> bool {
     name == "clock" && parents.iter().rev().eq(TIMESYNCD_CLOCK_PARENTS.iter())
 }
 
+/// Exact installed paths of `logrotate`, which preserves the original log's mtime on the
+/// rotated compressed archive (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`) after compression.
+const LOGROTATE_PATHS: &[&str] = &[
+    "/usr/sbin/logrotate",
+    "/sbin/logrotate",
+    "/usr/bin/logrotate",
+    "/bin/logrotate",
+];
+
+/// Compressed rotated-log suffixes stamped by `logrotate`.
+const LOGROTATE_ARCHIVE_SUFFIXES: &[&str] = &[".gz", ".bz2", ".xz", ".zst", ".lz4"];
+
+/// Whether `path` names a compressed archive stamped by `logrotate` (rejecting `..` traversal).
+fn is_logrotate_compressed_archive(path: &str) -> bool {
+    !path.is_empty()
+        && !path.split('/').any(|c| c == "..")
+        && LOGROTATE_ARCHIVE_SUFFIXES
+            .iter()
+            .any(|suffix| path.len() > suffix.len() && path.ends_with(suffix))
+}
+
+/// Exact installed paths of shadow-utils account-administration tools, which preserve the
+/// previous file's mtime when creating the `/etc/*-` backup copies during account updates.
+const SHADOW_UTILS_PATHS: &[&str] = &[
+    "/usr/sbin/useradd",
+    "/sbin/useradd",
+    "/usr/bin/useradd",
+    "/bin/useradd",
+    "/usr/sbin/usermod",
+    "/sbin/usermod",
+    "/usr/bin/usermod",
+    "/bin/usermod",
+    "/usr/sbin/userdel",
+    "/sbin/userdel",
+    "/usr/bin/userdel",
+    "/bin/userdel",
+    "/usr/sbin/groupadd",
+    "/sbin/groupadd",
+    "/usr/bin/groupadd",
+    "/bin/groupadd",
+    "/usr/sbin/groupmod",
+    "/sbin/groupmod",
+    "/usr/bin/groupmod",
+    "/bin/groupmod",
+    "/usr/sbin/groupdel",
+    "/sbin/groupdel",
+    "/usr/bin/groupdel",
+    "/bin/groupdel",
+    "/usr/sbin/gpasswd",
+    "/sbin/gpasswd",
+    "/usr/bin/gpasswd",
+    "/bin/gpasswd",
+    "/usr/bin/passwd",
+    "/bin/passwd",
+    "/usr/sbin/passwd",
+    "/sbin/passwd",
+];
+
+/// Exact `/etc/*-` backup files written and timestamp-preserved by shadow-utils.
+const SHADOW_BACKUP_PATHS: &[&str] = &[
+    "/etc/passwd-",
+    "/etc/shadow-",
+    "/etc/group-",
+    "/etc/gshadow-",
+    "/etc/subuid-",
+    "/etc/subgid-",
+];
+
 /// Whether a time change by `crontab` is on its scratch file, `crontab.<random>` directly under a
 /// `tmp` directory (`/tmp`). Read on the last two segments: the hook rebuilds the path from dentries, so where `/tmp`
 /// is a mount of its own (a tmpfs on Fedora) the path is `/crontab.<random>`. The caller also
@@ -586,6 +654,17 @@ impl ImpactState {
         })
     }
 
+    /// True when this pid's exec-time image is known and matches one of `allowed` by exact path
+    /// (rejecting `..` traversal components and never falling back to `comm`).
+    fn runs_exact_image(
+        meta: &schema::EventMeta,
+        images: &BoundedMap<u32, PidFact>,
+        allowed: &[&str],
+    ) -> bool {
+        PidFact::current(images, meta.pid, meta.process_generation)
+            .is_some_and(|p| !p.split('/').any(|c| c == "..") && allowed.contains(&p))
+    }
+
     /// The Linux per-process dedup of [`crate::RuleState::on_file_set_time`] over the `alerts`
     /// a Unix event raised: one alert per process incarnation per
     /// [`SET_TIME_ALERT_WINDOW_NS`], package managers and systemd's own stamps (timers, units-load,
@@ -617,9 +696,22 @@ impl ImpactState {
         // the image, not on `comm`, and only that file.
         let timesyncd_clock = is_timesyncd_clock_path(&event.path)
             && Self::runs_trusted_timesyncd(&event.meta, images);
+        // `logrotate` copies the original log's mtime onto the rotated compressed archive
+        // (Fedora 43 `benign-logrotate-force`, 2026-12-17: T1070.006 x3). Keyed on exact
+        // installed binary path and compressed archive suffix only.
+        let logrotate_archive = is_logrotate_compressed_archive(&event.path)
+            && Self::runs_exact_image(&event.meta, images, LOGROTATE_PATHS);
+        // shadow-utils (`useradd`, `usermod`, `userdel`, etc.) preserves the previous mtime on
+        // `/etc/passwd-`, `/etc/shadow-`, `/etc/group-`, `/etc/gshadow-`, `/etc/subuid-`,
+        // `/etc/subgid-` backup files (Fedora 43, 2026-12-17: T1070.006 x4). Keyed on exact
+        // installed binary path and exact backup path only.
+        let shadow_utils_backup = SHADOW_BACKUP_PATHS.contains(&event.path.as_str())
+            && Self::runs_exact_image(&event.meta, images, SHADOW_UTILS_PATHS);
         if package_manager
             || own_scratch_file
             || timesyncd_clock
+            || logrotate_archive
+            || shadow_utils_backup
             || is_systemd_timer_stamp(event)
             || is_systemd_units_load_stamp(event)
         {
