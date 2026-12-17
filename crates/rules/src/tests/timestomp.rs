@@ -514,6 +514,117 @@ fn timesyncd_with_no_known_image_fails_closed() {
     );
 }
 
+// ── logrotate compressed archives and shadow-utils backups (Fedora 43, 2026-12-17) ──
+
+#[test]
+fn logrotate_stamping_compressed_rotated_archives_is_silent() {
+    for (image, path) in [
+        (
+            "/usr/bin/logrotate",
+            "/.../home/edr-lab/synthaea-scenario-logrotate-Izo/app.log.1.gz",
+        ),
+        ("/usr/sbin/logrotate", "/var/log/messages-20261217.xz"),
+        ("/sbin/logrotate", "/var/log/audit/audit.log.1.zst"),
+    ] {
+        assert!(
+            set_time_on_after_exec("logrotate", image, path).is_empty(),
+            "{image} -> {path}"
+        );
+    }
+}
+
+#[test]
+fn logrotate_stamping_non_archive_or_untrusted_image_still_alerts() {
+    for path in [
+        "/var/log/messages",
+        "/usr/bin/implant",
+        "/var/log/../tmp/evil.gz",
+        ".gz",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec("logrotate", "/usr/bin/logrotate", path).len(),
+            1,
+            "{path}"
+        );
+    }
+    for image in [
+        "/tmp/logrotate",
+        "/usr/../tmp/logrotate",
+        "/opt/x/logrotate",
+        "/usr/local/sbin/logrotate",
+        "/usr/bin/python3",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec("logrotate", image, "/var/log/app.log.1.gz").len(),
+            1,
+            "{image}"
+        );
+    }
+    let mut event = linux_event("logrotate");
+    event.path = "/var/log/app.log.1.gz".into();
+    assert_eq!(
+        crate::RuleState::new()
+            .on_file_set_time_settled(&event)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn shadow_utils_stamping_etc_backup_files_is_silent() {
+    for (comm, image, path) in [
+        ("useradd", "/usr/sbin/useradd", "/etc/passwd-"),
+        ("useradd", "/usr/sbin/useradd", "/etc/shadow-"),
+        ("usermod", "/usr/sbin/usermod", "/etc/group-"),
+        ("usermod", "/usr/sbin/usermod", "/etc/gshadow-"),
+        ("userdel", "/usr/sbin/userdel", "/etc/subuid-"),
+        ("userdel", "/usr/sbin/userdel", "/etc/subgid-"),
+        ("passwd", "/usr/bin/passwd", "/etc/shadow-"),
+    ] {
+        assert!(
+            set_time_on_after_exec(comm, image, path).is_empty(),
+            "{image} -> {path}"
+        );
+    }
+}
+
+#[test]
+fn shadow_utils_stamping_other_files_or_untrusted_image_still_alerts() {
+    for path in [
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/passwd-bak",
+        "/tmp/passwd-",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec("useradd", "/usr/sbin/useradd", path).len(),
+            1,
+            "{path}"
+        );
+    }
+    for image in [
+        "/tmp/useradd",
+        "/usr/../tmp/useradd",
+        "/opt/x/useradd",
+        "/usr/local/sbin/useradd",
+        "/usr/bin/touch",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec("useradd", image, "/etc/passwd-").len(),
+            1,
+            "{image}"
+        );
+    }
+    let mut event = linux_event("useradd");
+    event.path = "/etc/passwd-".into();
+    assert_eq!(
+        crate::RuleState::new()
+            .on_file_set_time_settled(&event)
+            .len(),
+        1
+    );
+}
+
 // ── children of a package manager and Debian's initramfs builder (lab, 2026-12-03) ──
 //
 // A dpkg upgrade that rebuilt the initramfs on Debian 12 raised T1070.006 ×838: `tar` extracting

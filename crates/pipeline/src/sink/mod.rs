@@ -59,6 +59,8 @@ pub struct DetectionSink {
     /// model is unavailable (missing registry, load error) — the agent works without
     /// ML (hand-calibrated features still function).
     ml_scorer: Mutex<Option<ml::CorrelationScorer>>,
+    /// The `(model_family, model_version)` actually loaded into `ml_scorer` (primary or fallback).
+    ml_model_identity: Option<(&'static str, &'static str)>,
     /// How often the scorer runs for one process ([`ml_throttle`]): the model costs about
     /// 0.7 ms a run and runs on the capture thread.
     ml_throttle: Mutex<ml_throttle::MlThrottle>,
@@ -275,11 +277,17 @@ impl DetectionSink {
             event_spool: storage.event_spool,
         }
         .start()?;
+        let (ml_model_identity, ml_scorer) =
+            match correlation::load_correlation_scorer(&storage.model_root) {
+                Some((family, version, scorer)) => (Some((family, version)), Some(scorer)),
+                None => (None, None),
+            };
         let response = Arc::new(ResponseCell::new());
         Ok(Self {
             rule_state: Mutex::new(rule_state),
             correlator,
-            ml_scorer: Mutex::new(correlation::load_correlation_scorer(&storage.model_root)),
+            ml_scorer: Mutex::new(ml_scorer),
+            ml_model_identity,
             ml_throttle: Mutex::new(ml_throttle::MlThrottle::new()),
             ml_alerted: Mutex::new(store::BoundedMap::new(4096)),
             ml_score_samples: Mutex::new(store::BoundedMap::new(500)),
@@ -720,10 +728,10 @@ impl DetectionSink {
         }
     }
 
-    /// `FileRename` events: a file renamed into a persistence path, mass-rename ransomware
-    /// detection (T1486, issue #262) + write-volume corroboration (issue #82).
+    /// `FileRename` events: a file renamed into a persistence path (deduplicated in
+    /// `RuleState::on_file_rename`), mass-rename ransomware detection (T1486, issue #262) +
+    /// write-volume corroboration (issue #82).
     fn detect_file_rename(&self, wrapped: &Event, event: &schema::FileRenameEvent) {
-        self.record_rule_alerts(wrapped, rules::evaluate_file_rename(event));
         self.rule_alerts(wrapped, |state| state.on_file_rename(event));
     }
 

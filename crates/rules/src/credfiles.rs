@@ -332,20 +332,32 @@ fn reads_shadow_for_package_config(image: Option<&str>) -> bool {
 /// Account services that read the shadow files to describe accounts, not to authenticate.
 /// `accounts-daemon` (accountsservice) reloads its user list, from `/etc/shadow`,
 /// `/etc/passwd` and the login records, about ten seconds after a login session opens or
-/// closes (fedora41, 2026-12-03), so every login raised T1003.008. The decision is in
-/// `docs/detection/rules.md`.
+/// closes (fedora41, 2026-12-03), so every login raised T1003.008.
 ///
 /// Matched like [`PACKAGE_CONFIG_TOOLS`]: the basename of the exec-time image at a trusted
-/// system path, never `comm`. The daemon usually starts before the agent, whose start-up seed
-/// of running processes records its image.
+/// system path (rejecting `..` traversal components), never `comm`. The daemon usually
+/// starts before the agent, whose start-up seed of running processes records its image.
 const ACCOUNT_SERVICES: &[&str] = &["accounts-daemon"];
 
-/// Whether the shadow reader is an account service (see [`ACCOUNT_SERVICES`]). Image-keyed
-/// only: an unknown image is not excluded.
+/// Exact installed paths of `systemd-userwork` (worker of `systemd-userdbd`), which reads
+/// `/etc/shadow` on every `sudo` / privileged userdb lookup on Fedora (reopened #480;
+/// decision and `userdbctl` limitation documented in `docs/detection/rules.md`).
+///
+/// Matched by exact path only (never by basename under `/opt/` or `/usr/local/`, never by
+/// `comm`, and never with `..` components).
+const USERDB_WORKER_PATHS: &[&str] = &[
+    "/usr/lib/systemd/systemd-userwork",
+    "/lib/systemd/systemd-userwork",
+];
+
+/// Whether the shadow reader is an account service (see [`ACCOUNT_SERVICES`] and
+/// [`USERDB_WORKER_PATHS`]). Image-keyed only: an unknown image is not excluded.
 fn reads_shadow_for_account_listing(image: Option<&str>) -> bool {
     match image {
-        Some(path) if !path.is_empty() => {
-            policy::name_exclusion_applies(Some(path)) && ACCOUNT_SERVICES.contains(&basename(path))
+        Some(path) if !path.is_empty() && !path.split('/').any(|c| c == "..") => {
+            USERDB_WORKER_PATHS.contains(&path)
+                || (policy::name_exclusion_applies(Some(path))
+                    && ACCOUNT_SERVICES.contains(&basename(path)))
         }
         _ => false,
     }

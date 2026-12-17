@@ -227,11 +227,11 @@ models when emitting `ML_BEHAVIOR` detections. Isolation Forest T2 models still 
 
 ### Loading and degraded mode
 
-At construction, [`load_correlation_scorer`](../../crates/pipeline/src/sink/correlation.rs) looks for
-`correlation-gbm-linux/0.1.0/model.onnx` on Linux (falling back to legacy
-`correlation-iforest-linux/0.1.0/model.onnx` if not yet installed) and
-`correlation-iforest-{windows,macos}/0.1.0/model.onnx` on Windows/macOS under
-`<state_dir>/ml/registry` (`model_root`), then under `ml/registry` relative to the working
+At construction, [`load_correlation_scorer`](../../crates/pipeline/src/sink/correlation.rs) searches
+`MODEL_CANDIDATES` in preference order: on Linux, `correlation-gbm-linux/0.2.0/model.onnx`, then
+`correlation-gbm-linux/0.1.0/model.onnx`, then legacy `correlation-iforest-linux/0.1.0/model.onnx`;
+on Windows/macOS, `correlation-iforest-{windows,macos}/0.1.0/model.onnx`. Each candidate is checked
+under `<state_dir>/ml/registry` (`model_root`), then under `ml/registry` relative to the working
 directory (for a source checkout). The `model_metadata.json` next to it is optional. On any
 failure it logs `ML correlation scorer unavailable — agent works without ML` and runs with
 `None`. The correlator's hand-calibrated features keep working. Models are not reloaded on
@@ -308,10 +308,10 @@ What the cap rests on (agent#465, `correlation-iforest-linux` 0.1.0, 2026-12-07)
   operating systems). The simulated scenarios are benign by construction and ran on one OS.
 - `agent replay --events <capture> --model-root <registry>` reproduces the effect offline.
 
-A supervised T2 v2 model (`correlation-gbm-linux` 0.1.0, 31 features, calibrated on worst-site
-per-process minimum benign scores) is registered in the `ml` repo, validated offline and live on
-Debian 13 (`edr-lab-debian`), and selected by default on Linux in
-[`host.rs`](../../crates/pipeline/src/host.rs) (with fallback to `correlation-iforest-linux`).
+Supervised T2 v2 models (`correlation-gbm-linux`, 31 features, calibrated on worst-site
+per-process minimum benign scores) are registered in the `ml` repo (`0.2.0` preferred over `0.1.0`
+on Linux in [`host.rs`](../../crates/pipeline/src/host.rs), with fallback to
+`correlation-iforest-linux` `0.1.0`).
 The `+0.5` cap on the `BAYES` ML term remains unchanged pending validation on non-Sigma / non-root
 attacks; additive models instead surface standalone signals through the non-killing `ML_BEHAVIOR`
 alert.
@@ -347,7 +347,12 @@ provisional.
 
 When a `snapshot` Ed25519 key is embedded and a T2 correlation scorer is loaded,
 [`ml_threshold_sync`](../../crates/pipeline/src/ml_threshold_sync.rs) runs a periodic sync loop
-(every 6 hours by default, overridable via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`):
+(every 6 hours by default, overridable via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`) scoped to the
+actually loaded `(model_family, model_version)`
+([`DetectionSink::ml_model_identity`](../../crates/pipeline/src/sink/correlation.rs) — on Linux,
+`correlation-gbm-linux` `0.2.0` is preferred over `0.1.0` and the `correlation-iforest-linux`
+`0.1.0` fallback, so a host always uploads scores and fetches thresholds for the exact model
+version it loaded):
 
 - **Score upload:** drains bounded batches of benign per-process minimum scores from
   [`DetectionSink`](../../crates/pipeline/src/sink/correlation.rs) to `POST /api/ml/scores`.
@@ -355,11 +360,14 @@ When a `snapshot` Ed25519 key is embedded and a T2 correlation scorer is loaded,
   [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs), model match, safety bounds
   (`[-0.5, 0.25]`), monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json`
   atomically alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the
-  scorer's conformal threshold in place without restarting the agent.
+  scorer's conformal threshold in place without restarting the agent. On startup,
+  `load_verified_cached_manifest` also checks `site-threshold.watermark` (rejecting older manifests
+  and exact-timestamp replays marked `revoked`).
 - **Hot-expiry & admin reset:** if an active site threshold exceeds its 14-day TTL (even while
   offline) or the control plane responds with HTTP 404 (e.g. after an admin reset), the sync loop
-  removes `site-threshold.json` (while preserving `site-threshold.watermark` against rollback) and
-  reverts the live scorer to its shipped `default_threshold` via
+  removes `site-threshold.json`, marks `site-threshold.watermark` as `revoked` at that timestamp
+  against replay on subsequent polls or restarts, and reverts the live scorer to its shipped
+  `default_threshold` via
   [`CorrelationScorer::reset_threshold_to_default`](../../crates/ml/src/scorer/correlation.rs).
 
 ## Build

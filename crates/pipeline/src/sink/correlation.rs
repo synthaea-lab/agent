@@ -46,13 +46,13 @@ pub fn model_root(state_dir: &Path) -> PathBuf {
     state_dir.join("ml").join("registry")
 }
 
-/// The version directory of `family` under the first of `roots` that holds a
+/// The version directory of `(family, version)` under the first of `roots` that holds a
 /// `model.onnx`. When none does, the first root's directory: it is the one the
 /// "scorer unavailable" warning should name, where an operator would put the model.
-pub(super) fn locate_model_dir(roots: &[&Path], family: &str) -> PathBuf {
+pub(super) fn locate_model_dir(roots: &[&Path], family: &str, version: &str) -> PathBuf {
     let dirs: Vec<PathBuf> = roots
         .iter()
-        .map(|root| root.join(family).join("0.1.0"))
+        .map(|root| root.join(family).join(version))
         .collect();
     dirs.iter()
         .find(|dir| dir.join("model.onnx").is_file())
@@ -60,45 +60,52 @@ pub(super) fn locate_model_dir(roots: &[&Path], family: &str) -> PathBuf {
         .clone()
 }
 
-/// Resolves the directory containing `model.onnx`, checking `primary` across `roots`
-/// first and falling back to `fallback` (when set) only if no primary model is present.
-pub(super) fn locate_model_dir_with_fallback(
+/// Resolves the directory containing `model.onnx`, checking `(family, version)` candidates
+/// in preference order across `roots` and returning the first match. When none exists,
+/// returns the first candidate's expected path under `roots[0]` for diagnostics.
+pub(super) fn locate_model_dir_candidates<'a>(
     roots: &[&Path],
-    primary: &str,
-    fallback: Option<&str>,
-) -> PathBuf {
-    let primary_dir = locate_model_dir(roots, primary);
-    if primary_dir.join("model.onnx").is_file() {
-        return primary_dir;
+    candidates: &[(&'a str, &'a str)],
+) -> (&'a str, &'a str, PathBuf) {
+    let (first_family, first_version) = candidates[0];
+    let first_dir = locate_model_dir(roots, first_family, first_version);
+    if first_dir.join("model.onnx").is_file() {
+        return (first_family, first_version, first_dir);
     }
-    if let Some(fb) = fallback {
-        let fb_dir = locate_model_dir(roots, fb);
-        if fb_dir.join("model.onnx").is_file() {
-            return fb_dir;
+    for &(family, version) in &candidates[1..] {
+        let dir = locate_model_dir(roots, family, version);
+        if dir.join("model.onnx").is_file() {
+            return (family, version, dir);
         }
     }
-    primary_dir
+    (first_family, first_version, first_dir)
 }
 
-/// The ML correlation scorer of this platform, or `None` (logged) when it cannot be
-/// loaded: the agent then runs on the hand-calibrated features alone. Where it looks
-/// and why: `docs/detection/ml.md`, "Loading and degraded mode".
-pub(super) fn load_correlation_scorer(model_root: &Path) -> Option<ml::CorrelationScorer> {
-    let model_dir = locate_model_dir_with_fallback(
+/// The ML correlation scorer of this platform and the `(family, version)` that was actually
+/// loaded, or `None` (logged) when it cannot be loaded: the agent then runs on the
+/// hand-calibrated features alone. Where it looks and why: `docs/detection/ml.md`, "Loading
+/// and degraded mode".
+pub(super) fn load_correlation_scorer(
+    model_root: &Path,
+) -> Option<(&'static str, &'static str, ml::CorrelationScorer)> {
+    let (family, version, model_dir) = locate_model_dir_candidates(
         &[model_root, Path::new("ml/registry")],
-        crate::host::MODEL_FAMILY,
-        crate::host::MODEL_FAMILIES.get(1).copied(),
+        crate::host::MODEL_CANDIDATES,
     );
     match try_load_scorer(&model_dir) {
         Ok(scorer) => {
             tracing::info!(
+                model_family = family,
+                model_version = version,
                 model_dir = %model_dir.display(),
                 "ML correlation scorer loaded"
             );
-            Some(scorer)
+            Some((family, version, scorer))
         }
         Err(e) => {
             tracing::warn!(
+                model_family = family,
+                model_version = version,
                 model_dir = %model_dir.display(),
                 error = %e,
                 "ML correlation scorer unavailable — agent works without ML"
@@ -164,6 +171,21 @@ impl DetectionSink {
     #[must_use]
     pub fn has_ml_scorer(&self) -> bool {
         self.ml_scorer.lock_recovering().is_some()
+    }
+
+    /// Returns the model family name actually loaded on this sink (e.g.
+    /// `"correlation-gbm-linux"` or `"correlation-iforest-linux"` when falling back),
+    /// or `None` when no ML correlation scorer is loaded.
+    #[must_use]
+    pub fn ml_model_family(&self) -> Option<&'static str> {
+        self.ml_model_identity.map(|(family, _)| family)
+    }
+
+    /// Returns the `(model_family, model_version)` actually loaded on this sink,
+    /// or `None` when no ML correlation scorer is loaded.
+    #[must_use]
+    pub fn ml_model_identity(&self) -> Option<(&'static str, &'static str)> {
+        self.ml_model_identity
     }
 
     /// Hot-reloads the active ML correlation scorer's conformal decision threshold from a
@@ -361,11 +383,14 @@ impl DetectionSink {
                 explained.value,
                 top.join(", ")
             );
+            let (family, version) = self
+                .ml_model_identity
+                .unwrap_or((crate::host::MODEL_FAMILY, crate::host::MODEL_VERSION));
             let finding = Finding::ml_behavior(
                 &entity,
                 &message,
-                crate::host::MODEL_FAMILY.to_string(),
-                "0.1.0".to_string(),
+                family.to_string(),
+                version.to_string(),
                 explained,
             );
             self.record(finding, event, Vec::new());
@@ -482,29 +507,37 @@ mod attribution_filter_tests {
     }
 
     #[test]
-    fn locate_model_dir_prefers_primary_and_falls_back_to_legacy() {
+    fn locate_model_dir_prefers_newest_primary_and_falls_back_in_order() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let candidates = &[
+            ("correlation-gbm-linux", "0.2.0"),
+            ("correlation-gbm-linux", "0.1.0"),
+            ("correlation-iforest-linux", "0.1.0"),
+        ];
+
+        // Only legacy iforest present -> selects iforest 0.1.0.
         let legacy = root.join("correlation-iforest-linux").join("0.1.0");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("model.onnx"), b"stub").unwrap();
-
-        let found = super::locate_model_dir_with_fallback(
-            &[root],
-            "correlation-gbm-linux",
-            Some("correlation-iforest-linux"),
-        );
+        let (family, version, found) = super::locate_model_dir_candidates(&[root], candidates);
+        assert_eq!((family, version), ("correlation-iforest-linux", "0.1.0"));
         assert_eq!(found, legacy);
 
-        let primary = root.join("correlation-gbm-linux").join("0.1.0");
-        std::fs::create_dir_all(&primary).unwrap();
-        std::fs::write(primary.join("model.onnx"), b"stub").unwrap();
+        // GBM 0.1.0 added -> prefers GBM 0.1.0 over iforest.
+        let gbm_v1 = root.join("correlation-gbm-linux").join("0.1.0");
+        std::fs::create_dir_all(&gbm_v1).unwrap();
+        std::fs::write(gbm_v1.join("model.onnx"), b"stub").unwrap();
+        let (family, version, found) = super::locate_model_dir_candidates(&[root], candidates);
+        assert_eq!((family, version), ("correlation-gbm-linux", "0.1.0"));
+        assert_eq!(found, gbm_v1);
 
-        let found_primary = super::locate_model_dir_with_fallback(
-            &[root],
-            "correlation-gbm-linux",
-            Some("correlation-iforest-linux"),
-        );
-        assert_eq!(found_primary, primary);
+        // GBM 0.2.0 added -> prefers GBM 0.2.0 over GBM 0.1.0.
+        let gbm_v2 = root.join("correlation-gbm-linux").join("0.2.0");
+        std::fs::create_dir_all(&gbm_v2).unwrap();
+        std::fs::write(gbm_v2.join("model.onnx"), b"stub").unwrap();
+        let (family, version, found) = super::locate_model_dir_candidates(&[root], candidates);
+        assert_eq!((family, version), ("correlation-gbm-linux", "0.2.0"));
+        assert_eq!(found, gbm_v2);
     }
 }
