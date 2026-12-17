@@ -177,6 +177,13 @@ pub struct RuleState {
     /// `systemctl set-property` execs that explain them, for SET-PROPERTY-DROPIN (T1562.001,
     /// agent#533): see [`crate::securitytool::ControlDropins`].
     control_dropins: crate::securitytool::ControlDropins,
+    /// Recent persistence-rename alerts keyed by `(pid, generation, old_path, new_path)` →
+    /// `timestamp_ns`, deduplicated over a 1-second window. GNU coreutils `mv` probes
+    /// `renameat2(RENAME_NOREPLACE)` first and, when the target already exists (e.g.
+    /// `/usr/sbin` symlinked to `/usr/bin` on Fedora 43), retries `renameat2(0)` ~20 µs
+    /// later; since the eBPF hook fires on `sys_enter_renameat2`, both emit identical
+    /// `FileRenameEvent`s for one rename.
+    recent_persistence_renames: BoundedMap<(u32, Option<u64>, String, String), u64>,
     /// Lineage → its last SERVICE-STOP-BURST finding, so a T1486 finding from the same lineage
     /// can say it was preceded by one (#973). Read for the message only. LRU-bounded.
     burst_marks: BoundedMap<crate::recon::Lineage, crate::impactctx::BurstMark>,
@@ -242,6 +249,9 @@ pub(crate) const PACKAGE_MANAGER_ANCESTRY_DEPTH: usize = 16;
 pub(crate) const PID_COMM_CAP: usize = 65_536;
 /// Counter/write-history bounds — one logical entity per key, far fewer than pids.
 pub(crate) const COUNTER_CAP: usize = 16_384;
+/// Deduplication window for identical `(pid, generation, old_path, new_path)` persistence renames
+/// (handles GNU `mv`'s `renameat2(RENAME_NOREPLACE)` probe followed ~20 µs later by `renameat2(0)`).
+const PERSISTENCE_RENAME_DEDUP_NS: u64 = 1_000_000_000;
 
 impl Default for RuleState {
     fn default() -> Self {
@@ -277,6 +287,7 @@ impl RuleState {
             service_stop: BoundedMap::new(COUNTER_CAP),
             unit_stops: crate::unitstop::UnitStops::new(),
             control_dropins: crate::securitytool::ControlDropins::new(),
+            recent_persistence_renames: BoundedMap::new(COUNTER_CAP),
             burst_marks: BoundedMap::new(COUNTER_CAP),
             impact_marks: BoundedMap::new(COUNTER_CAP),
             drift: DriftState::new(),
@@ -1553,14 +1564,36 @@ impl RuleState {
         alerts
     }
 
-    /// To be called for every `FileRenameEvent` in the stream (T1486, issue #262 +
-    /// #82's write-volume corroboration).
+    /// To be called for every `FileRenameEvent` in the stream: persistence-path rename
+    /// detection (deduplicated against GNU `mv`'s `RENAME_NOREPLACE` + `renameat2(0)` pair),
+    /// MOTW / browser download tracking, control drop-ins, and mass-rename ransomware
+    /// detection (T1486, issue #262 + #82's write-volume corroboration).
     pub fn on_file_rename(&mut self, event: &FileRenameEvent) -> Vec<Alert> {
+        let mut alerts = Vec::new();
+        if let Some(alert) = crate::stateless::check_persistence_rename(event) {
+            let key = (
+                event.meta.pid,
+                event.meta.process_generation,
+                event.old_path.clone(),
+                event.new_path.clone(),
+            );
+            let is_dup = self
+                .recent_persistence_renames
+                .peek(&key)
+                .is_some_and(|&prev_ns| {
+                    event.meta.timestamp_ns.abs_diff(prev_ns) < PERSISTENCE_RENAME_DEDUP_NS
+                });
+            if !is_dup {
+                self.recent_persistence_renames
+                    .insert(key, event.meta.timestamp_ns);
+                alerts.push(alert);
+            }
+        }
         self.downloads.record_motw_stream_rename(event);
         self.downloads
             .on_browser_download_rename(event, &self.pid_image_path);
         self.control_dropins.on_file_rename(event);
-        let mut alerts = self.impact.on_file_rename(event, &self.pid_image_path);
+        alerts.extend(self.impact.on_file_rename(event, &self.pid_image_path));
         self.note_t1486(&event.meta, &mut alerts);
         alerts
     }

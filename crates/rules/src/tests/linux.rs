@@ -5653,6 +5653,42 @@ fn fedora43_usr_sbin_dracut_with_seven_char_staging_id_is_silent() {
 }
 
 #[test]
+fn duplicate_persistence_rename_from_mv_noreplace_probe_alerts_once() {
+    // Fedora 43 (lab, 2026-12-17): GNU `mv` probes `renameat2(RENAME_NOREPLACE)` first and,
+    // when `/usr/sbin` is symlinked to `/usr/bin` so the target already exists, immediately
+    // retries `renameat2(0)` ~20 us later. Both hit `sys_enter_renameat2`.
+    let mut state = RuleState::new();
+    let mut first = rename_event("/var/tmp/synthaea-t1554", "/usr/sbin/synthaea-t1554");
+    first.meta.pid = 11106;
+    first.meta.process_generation = Some(557_111_141_750);
+    first.meta.timestamp_ns = 1_797_496_851_083_360_663;
+
+    let mut second = first.clone();
+    second.meta.timestamp_ns += 18_764;
+
+    assert!(raised(&state.on_file_rename(&first), "T1554"));
+    assert!(
+        !raised(&state.on_file_rename(&second), "T1554"),
+        "identical rename 19 us later from same incarnation must be deduplicated"
+    );
+
+    // Different generation (recycled pid), different target, or >1s later still alerts.
+    let mut next_gen = first.clone();
+    next_gen.meta.process_generation = Some(557_111_141_999);
+    next_gen.meta.timestamp_ns += 25_000;
+    assert!(raised(&state.on_file_rename(&next_gen), "T1554"));
+
+    let mut other_target = first.clone();
+    other_target.new_path = "/usr/sbin/other-bin".into();
+    other_target.meta.timestamp_ns += 30_000;
+    assert!(raised(&state.on_file_rename(&other_target), "T1554"));
+
+    let mut later = first.clone();
+    later.meta.timestamp_ns += 2_000_000_000;
+    assert!(raised(&state.on_file_rename(&later), "T1554"));
+}
+
+#[test]
 fn a_write_into_the_staging_tree_by_a_process_outside_the_build_still_alerts() {
     let mut state = RuleState::new();
     state.on_exec(&exec_with_parent(200, 1, "/usr/bin/bash", None, "bash"));
