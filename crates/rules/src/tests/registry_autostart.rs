@@ -1,6 +1,6 @@
 //! Registry autostart locations: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004),
 //! IFEO-DEBUGGER (T1546.012, T1546.008 on a logon-screen accessibility program), the other
-//! autostart locations and COM-HIJACK (T1546.015).
+//! autostart locations, COM-HIJACK (T1546.015) and FILE-ASSOCIATION (T1546.001).
 
 use schema::{RegistryKey, RegistrySetEvent, detection::Severity};
 
@@ -684,4 +684,96 @@ fn a_service_write_by_an_unknown_writer_still_alerts() {
         0,
     ));
     assert_eq!(alerts.len(), 1);
+}
+
+const SCENARIO_VERB_COMMAND: &str = r"synthaea.scenariofile\shell\open\command";
+
+/// Whether a fresh state stays quiet on `value_name` set under `key`.
+fn stays_quiet(key: RegistryKey, value_name: &str) -> bool {
+    RuleState::new()
+        .on_registry_set(&write_under(key, value_name, 0))
+        .is_empty()
+}
+
+#[test]
+fn a_per_user_verb_command_alerts_file_association_medium_naming_the_key_and_writer() {
+    let key = format!(r"{USER_CLASSES}\{SCENARIO_VERB_COMMAND}");
+    let mut state = state_with_writer();
+    let alerts = state.on_registry_set(&write_under(resolved(&key), "", 0));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].technique, "T1546.001");
+    assert_eq!(alerts[0].severity, Severity::Medium);
+    for part in [
+        "per-user file association command",
+        "value (Default)",
+        &key,
+        REG_EXE,
+    ] {
+        assert!(
+            alerts[0].message.contains(part),
+            "{part} missing from {}",
+            alerts[0].message
+        );
+    }
+}
+
+#[test]
+fn every_per_user_verb_command_and_delegate_alerts_file_association_in_either_name_of_the_hive() {
+    for (key, value) in [
+        (format!(r"{USER_CLASSES}\txtfile\shell\open\command"), ""),
+        (format!(r"{USER_CLASSES}\.txt\shell\edit\command"), ""),
+        (
+            format!(r"{USER_CLASSES}\{SCENARIO_VERB_COMMAND}"),
+            "DelegateExecute",
+        ),
+        (
+            r"HKU\S-1-5-21-1\Software\Classes\HTMLFILE\SHELL\OPEN\COMMAND".to_string(),
+            "",
+        ),
+    ] {
+        assert_eq!(
+            single_alert(&key, value).technique,
+            "T1546.001",
+            r"{key}\{value} is not a file association hijack"
+        );
+    }
+}
+
+#[test]
+fn a_verb_command_registered_for_the_machine_stays_quiet() {
+    for key in [
+        r"HKLM\SOFTWARE\Classes\WdMam\Shell\Open\Command",
+        r"HKLM\SOFTWARE\Classes\txtfile\shell\open\command",
+    ] {
+        assert!(stays_quiet(resolved(key), ""), "{key} alerted");
+    }
+}
+
+#[test]
+fn a_verb_command_key_whose_hive_the_sensor_did_not_see_stays_quiet() {
+    assert!(stays_quiet(
+        unresolved(&format!(r"Software\Classes\{SCENARIO_VERB_COMMAND}")),
+        ""
+    ));
+}
+
+#[test]
+fn the_other_values_and_keys_of_a_per_user_file_type_stay_quiet() {
+    for (key, value) in [
+        (
+            format!(r"{USER_CLASSES}\{SCENARIO_VERB_COMMAND}"),
+            "IsolatedCommand",
+        ),
+        (
+            format!(r"{USER_CLASSES}\synthaea.scenariofile\shell\open"),
+            "",
+        ),
+        (
+            format!(r"{USER_CLASSES}\synthaea.scenariofile\DefaultIcon"),
+            "",
+        ),
+        (format!(r"{USER_CLASSES}\.scenario"), ""),
+    ] {
+        assert!(stays_quiet(resolved(&key), value), r"{key}\{value} alerted");
+    }
 }

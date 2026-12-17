@@ -1398,8 +1398,9 @@ impl RuleState {
 
     /// To be called for every `RegistrySetEvent`. Reports a value set where Windows reads a
     /// program to start: RUN-KEY (T1547.001), WINLOGON-HELPER (T1547.004), IFEO-DEBUGGER
-    /// (T1546.012, T1546.008), the other autostart locations, SERVICE-REGISTRY (T1574.011) and
-    /// COM-HIJACK (T1546.015), see [`crate::registry_autostart`].
+    /// (T1546.012, T1546.008), the other autostart locations, SERVICE-REGISTRY (T1574.011),
+    /// COM-HIJACK (T1546.015) and FILE-ASSOCIATION (T1546.001), see
+    /// [`crate::registry_autostart`].
     pub fn on_registry_set(&mut self, event: &schema::RegistrySetEvent) -> Vec<Alert> {
         let Some(write) = registry_autostart::autostart_write(event) else {
             return Vec::new();
