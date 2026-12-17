@@ -347,7 +347,10 @@ provisional.
 
 When a `snapshot` Ed25519 key is embedded and a T2 correlation scorer is loaded,
 [`ml_threshold_sync`](../../crates/pipeline/src/ml_threshold_sync.rs) runs a periodic sync loop
-(every 6 hours by default, overridable via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`):
+(every 6 hours by default, overridable via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`) scoped to the
+actually loaded model family ([`DetectionSink::ml_model_family`](../../crates/pipeline/src/sink/correlation.rs),
+so a Linux host running the `correlation-iforest-linux` fallback never uploads scores or fetches
+thresholds under `correlation-gbm-linux`):
 
 - **Score upload:** drains bounded batches of benign per-process minimum scores from
   [`DetectionSink`](../../crates/pipeline/src/sink/correlation.rs) to `POST /api/ml/scores`.
@@ -355,11 +358,14 @@ When a `snapshot` Ed25519 key is embedded and a T2 correlation scorer is loaded,
   [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs), model match, safety bounds
   (`[-0.5, 0.25]`), monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json`
   atomically alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the
-  scorer's conformal threshold in place without restarting the agent.
+  scorer's conformal threshold in place without restarting the agent. On startup,
+  `load_verified_cached_manifest` also checks `site-threshold.watermark` (rejecting older manifests
+  and exact-timestamp replays marked `revoked`).
 - **Hot-expiry & admin reset:** if an active site threshold exceeds its 14-day TTL (even while
   offline) or the control plane responds with HTTP 404 (e.g. after an admin reset), the sync loop
-  removes `site-threshold.json` (while preserving `site-threshold.watermark` against rollback) and
-  reverts the live scorer to its shipped `default_threshold` via
+  removes `site-threshold.json`, marks `site-threshold.watermark` as `revoked` at that timestamp
+  against replay on subsequent polls or restarts, and reverts the live scorer to its shipped
+  `default_threshold` via
   [`CorrelationScorer::reset_threshold_to_default`](../../crates/ml/src/scorer/correlation.rs).
 
 ## Build

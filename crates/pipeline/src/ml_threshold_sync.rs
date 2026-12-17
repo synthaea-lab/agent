@@ -47,15 +47,28 @@ struct ThresholdWatermark {
     model_family: String,
     model_version: String,
     calibrated_at: u64,
+    /// True when the manifest at `calibrated_at` was explicitly revoked (404 reset
+    /// or 14-day hot-expiry), so replaying the exact same timestamp on startup is
+    /// also rejected.
+    #[serde(default)]
+    revoked: bool,
 }
 
-fn load_watermark(content_root: &Path, model_family: &str, model_version: &str) -> Option<u64> {
+fn load_watermark_record(
+    content_root: &Path,
+    model_family: &str,
+    model_version: &str,
+) -> Option<ThresholdWatermark> {
     let bytes = std::fs::read(threshold_watermark_path(content_root)).ok()?;
     let wm: ThresholdWatermark = serde_json::from_slice(&bytes).ok()?;
     if wm.model_family != model_family || wm.model_version != model_version {
         return None;
     }
-    Some(wm.calibrated_at)
+    Some(wm)
+}
+
+fn load_watermark(content_root: &Path, model_family: &str, model_version: &str) -> Option<u64> {
+    load_watermark_record(content_root, model_family, model_version).map(|wm| wm.calibrated_at)
 }
 
 fn persist_watermark(
@@ -63,9 +76,16 @@ fn persist_watermark(
     model_family: &str,
     model_version: &str,
     calibrated_at: u64,
+    revoked: bool,
 ) {
-    let best = load_watermark(content_root, model_family, model_version)
-        .map_or(calibrated_at, |prev| prev.max(calibrated_at));
+    let (best, best_revoked) =
+        match load_watermark_record(content_root, model_family, model_version) {
+            Some(prev) if prev.calibrated_at > calibrated_at => (prev.calibrated_at, prev.revoked),
+            Some(prev) if prev.calibrated_at == calibrated_at => {
+                (calibrated_at, prev.revoked || revoked)
+            }
+            _ => (calibrated_at, revoked),
+        };
     let dest = threshold_watermark_path(content_root);
     if let Some(dir) = dest.parent()
         && let Err(e) = std::fs::create_dir_all(dir)
@@ -77,6 +97,7 @@ fn persist_watermark(
         model_family: model_family.to_owned(),
         model_version: model_version.to_owned(),
         calibrated_at: best,
+        revoked: best_revoked,
     };
     if let Ok(bytes) = serde_json::to_vec(&wm)
         && let Err(e) = updater::fsutil::write_atomically(content_root, &dest, &bytes)
@@ -153,7 +174,7 @@ impl MlCalibrationSource for TransportClient {
 }
 
 /// Reads and verifies the cached manifest on disk, returning `None` if absent, invalid,
-/// for a different model, or expired.
+/// for a different model, expired, or rolled back behind the persisted anti-rollback watermark.
 pub(crate) fn load_verified_cached_manifest(
     content_root: &Path,
     model_family: &str,
@@ -165,6 +186,12 @@ pub(crate) fn load_verified_cached_manifest(
     manifest.verify_signature().ok()?;
     manifest.check_model(model_family, model_version).ok()?;
     if manifest.is_expired(now_secs, DEFAULT_ML_THRESHOLD_MAX_AGE_SECS) {
+        return None;
+    }
+    if let Some(wm) = load_watermark_record(content_root, model_family, model_version)
+        && (manifest.calibrated_at < wm.calibrated_at
+            || (wm.revoked && manifest.calibrated_at == wm.calibrated_at))
+    {
         return None;
     }
     Some(manifest)
@@ -286,6 +313,7 @@ pub(crate) fn poll_threshold_once(
         model_family,
         model_version,
         manifest.calibrated_at,
+        false,
     );
 
     Ok(ThresholdOutcome::Applied {
@@ -350,7 +378,7 @@ pub(crate) fn sync_threshold_step(
         }
         Ok(ThresholdOutcome::NothingPublished) => {
             if let Some(cal_at) = active_calibrated_at.take() {
-                persist_watermark(content_root, model_family, model_version, cal_at);
+                persist_watermark(content_root, model_family, model_version, cal_at, true);
                 remove_cached_manifest(content_root);
                 return SyncAction::ResetToDefault {
                     reason: "server has no active site threshold (404)",
@@ -387,7 +415,7 @@ pub(crate) fn sync_threshold_step(
     if let Some(cal_at) = *active_calibrated_at
         && updater::snapshot::is_expired(cal_at, now_secs, DEFAULT_ML_THRESHOLD_MAX_AGE_SECS)
     {
-        persist_watermark(content_root, model_family, model_version, cal_at);
+        persist_watermark(content_root, model_family, model_version, cal_at, true);
         remove_cached_manifest(content_root);
         *active_calibrated_at = None;
         return SyncAction::ResetToDefault {
@@ -425,12 +453,10 @@ pub fn spawn_if_enabled(
         tracing::info!("ml threshold sync: off, this build embeds no snapshot key");
         return;
     }
-    if !sink.has_ml_scorer() {
+    let Some(model_family) = sink.ml_model_family() else {
         tracing::debug!("ml threshold sync: off, no ML correlation scorer loaded");
         return;
-    }
-
-    let model_family = crate::host::MODEL_FAMILY;
+    };
     let model_version = DEFAULT_ML_MODEL_VERSION;
 
     // Immediately apply any verified, non-expired cached threshold on startup.
@@ -799,5 +825,63 @@ mod tests {
         assert!(matches!(act, SyncAction::ResetToDefault { .. }));
         assert_eq!(active, None);
         assert!(!threshold_manifest_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn startup_cache_load_rejects_rollback_and_revoked_watermark_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = FakeSource {
+            uploaded: RefCell::new(Vec::new()),
+            manifest: RefCell::new(Some(signed_manifest(NOW, -0.0412))),
+        };
+        let mut active = None;
+
+        // Apply at NOW -> watermark is (NOW, revoked=false); startup reload accepts NOW.
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW, &mut active);
+        assert!(matches!(act, SyncAction::Apply { .. }));
+        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 30).is_some());
+
+        // Overwrite cached manifest on disk with an older validly signed manifest -> rejected.
+        let older_bytes = serde_json::to_vec(&signed_manifest(NOW - 60, -0.05)).unwrap();
+        std::fs::write(threshold_manifest_path(dir.path()), &older_bytes).unwrap();
+        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 30).is_none());
+
+        // Restore NOW and trigger a 404 reset -> watermark becomes (NOW, revoked=true).
+        let now_bytes = serde_json::to_vec(&signed_manifest(NOW, -0.0412)).unwrap();
+        std::fs::write(threshold_manifest_path(dir.path()), &now_bytes).unwrap();
+        *source.manifest.borrow_mut() = None;
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 60, &mut active);
+        assert!(matches!(act, SyncAction::ResetToDefault { .. }));
+        assert!(!threshold_manifest_path(dir.path()).exists());
+
+        // Replaying the exact revoked manifest back onto disk before restart -> rejected.
+        std::fs::write(threshold_manifest_path(dir.path()), &now_bytes).unwrap();
+        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 90).is_none());
+
+        // A strictly newer manifest applied afterwards clears revoked and reloads cleanly.
+        *source.manifest.borrow_mut() = Some(signed_manifest(NOW + 120, -0.031));
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            NOW + 120,
+            &mut active,
+        );
+        assert!(matches!(act, SyncAction::Apply { .. }));
+        let reloaded =
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 150).unwrap();
+        assert_eq!(reloaded.calibrated_at, NOW + 120);
+        assert_eq!(reloaded.threshold, -0.031);
+
+        // Legacy watermark JSON without the `revoked` field still enforces `< calibrated_at`.
+        let legacy_wm = format!(
+            r#"{{"model_family":"{FAMILY}","model_version":"{VERSION}","calibrated_at":{}}}"#,
+            NOW + 120
+        );
+        std::fs::write(threshold_watermark_path(dir.path()), legacy_wm).unwrap();
+        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 150).is_some());
+        std::fs::write(threshold_manifest_path(dir.path()), &now_bytes).unwrap();
+        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 150).is_none());
     }
 }

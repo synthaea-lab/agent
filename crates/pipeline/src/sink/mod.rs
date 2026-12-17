@@ -59,6 +59,8 @@ pub struct DetectionSink {
     /// model is unavailable (missing registry, load error) — the agent works without
     /// ML (hand-calibrated features still function).
     ml_scorer: Mutex<Option<ml::CorrelationScorer>>,
+    /// The model family actually loaded into `ml_scorer` (primary or fallback).
+    ml_model_family: Option<&'static str>,
     /// How often the scorer runs for one process ([`ml_throttle`]): the model costs about
     /// 0.7 ms a run and runs on the capture thread.
     ml_throttle: Mutex<ml_throttle::MlThrottle>,
@@ -275,11 +277,17 @@ impl DetectionSink {
             event_spool: storage.event_spool,
         }
         .start()?;
+        let (ml_model_family, ml_scorer) =
+            match correlation::load_correlation_scorer(&storage.model_root) {
+                Some((family, scorer)) => (Some(family), Some(scorer)),
+                None => (None, None),
+            };
         let response = Arc::new(ResponseCell::new());
         Ok(Self {
             rule_state: Mutex::new(rule_state),
             correlator,
-            ml_scorer: Mutex::new(correlation::load_correlation_scorer(&storage.model_root)),
+            ml_scorer: Mutex::new(ml_scorer),
+            ml_model_family,
             ml_throttle: Mutex::new(ml_throttle::MlThrottle::new()),
             ml_alerted: Mutex::new(store::BoundedMap::new(4096)),
             ml_score_samples: Mutex::new(store::BoundedMap::new(500)),

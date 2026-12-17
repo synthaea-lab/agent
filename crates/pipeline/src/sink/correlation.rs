@@ -62,29 +62,32 @@ pub(super) fn locate_model_dir(roots: &[&Path], family: &str) -> PathBuf {
 
 /// Resolves the directory containing `model.onnx`, checking `primary` across `roots`
 /// first and falling back to `fallback` (when set) only if no primary model is present.
-pub(super) fn locate_model_dir_with_fallback(
+/// Returns the selected model family name alongside its directory.
+pub(super) fn locate_model_dir_with_fallback<'a>(
     roots: &[&Path],
-    primary: &str,
-    fallback: Option<&str>,
-) -> PathBuf {
+    primary: &'a str,
+    fallback: Option<&'a str>,
+) -> (&'a str, PathBuf) {
     let primary_dir = locate_model_dir(roots, primary);
     if primary_dir.join("model.onnx").is_file() {
-        return primary_dir;
+        return (primary, primary_dir);
     }
     if let Some(fb) = fallback {
         let fb_dir = locate_model_dir(roots, fb);
         if fb_dir.join("model.onnx").is_file() {
-            return fb_dir;
+            return (fb, fb_dir);
         }
     }
-    primary_dir
+    (primary, primary_dir)
 }
 
-/// The ML correlation scorer of this platform, or `None` (logged) when it cannot be
-/// loaded: the agent then runs on the hand-calibrated features alone. Where it looks
-/// and why: `docs/detection/ml.md`, "Loading and degraded mode".
-pub(super) fn load_correlation_scorer(model_root: &Path) -> Option<ml::CorrelationScorer> {
-    let model_dir = locate_model_dir_with_fallback(
+/// The ML correlation scorer of this platform and the model family that was actually loaded,
+/// or `None` (logged) when it cannot be loaded: the agent then runs on the hand-calibrated
+/// features alone. Where it looks and why: `docs/detection/ml.md`, "Loading and degraded mode".
+pub(super) fn load_correlation_scorer(
+    model_root: &Path,
+) -> Option<(&'static str, ml::CorrelationScorer)> {
+    let (family, model_dir) = locate_model_dir_with_fallback(
         &[model_root, Path::new("ml/registry")],
         crate::host::MODEL_FAMILY,
         crate::host::MODEL_FAMILIES.get(1).copied(),
@@ -92,13 +95,15 @@ pub(super) fn load_correlation_scorer(model_root: &Path) -> Option<ml::Correlati
     match try_load_scorer(&model_dir) {
         Ok(scorer) => {
             tracing::info!(
+                model_family = family,
                 model_dir = %model_dir.display(),
                 "ML correlation scorer loaded"
             );
-            Some(scorer)
+            Some((family, scorer))
         }
         Err(e) => {
             tracing::warn!(
+                model_family = family,
                 model_dir = %model_dir.display(),
                 error = %e,
                 "ML correlation scorer unavailable — agent works without ML"
@@ -164,6 +169,14 @@ impl DetectionSink {
     #[must_use]
     pub fn has_ml_scorer(&self) -> bool {
         self.ml_scorer.lock_recovering().is_some()
+    }
+
+    /// Returns the model family name actually loaded on this sink (e.g.
+    /// `"correlation-gbm-linux"` or `"correlation-iforest-linux"` when falling back),
+    /// or `None` when no ML correlation scorer is loaded.
+    #[must_use]
+    pub fn ml_model_family(&self) -> Option<&'static str> {
+        self.ml_model_family
     }
 
     /// Hot-reloads the active ML correlation scorer's conformal decision threshold from a
@@ -364,7 +377,9 @@ impl DetectionSink {
             let finding = Finding::ml_behavior(
                 &entity,
                 &message,
-                crate::host::MODEL_FAMILY.to_string(),
+                self.ml_model_family
+                    .unwrap_or(crate::host::MODEL_FAMILY)
+                    .to_string(),
                 "0.1.0".to_string(),
                 explained,
             );
@@ -489,22 +504,24 @@ mod attribution_filter_tests {
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("model.onnx"), b"stub").unwrap();
 
-        let found = super::locate_model_dir_with_fallback(
+        let (family, found) = super::locate_model_dir_with_fallback(
             &[root],
             "correlation-gbm-linux",
             Some("correlation-iforest-linux"),
         );
+        assert_eq!(family, "correlation-iforest-linux");
         assert_eq!(found, legacy);
 
         let primary = root.join("correlation-gbm-linux").join("0.1.0");
         std::fs::create_dir_all(&primary).unwrap();
         std::fs::write(primary.join("model.onnx"), b"stub").unwrap();
 
-        let found_primary = super::locate_model_dir_with_fallback(
+        let (primary_family, found_primary) = super::locate_model_dir_with_fallback(
             &[root],
             "correlation-gbm-linux",
             Some("correlation-iforest-linux"),
         );
+        assert_eq!(primary_family, "correlation-gbm-linux");
         assert_eq!(found_primary, primary);
     }
 }
