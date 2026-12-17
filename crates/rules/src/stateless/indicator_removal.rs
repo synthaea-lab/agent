@@ -226,21 +226,26 @@ pub(crate) fn is_initramfs_builder(image: Option<&str>) -> bool {
         || INITRAMFS_HOOK_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
-/// The builders themselves, before and after usrmerge: initramfs-tools' `mkinitramfs` and dracut.
+/// The builders themselves, before and after usrmerge (and Fedora's sbin merge):
+/// initramfs-tools' `mkinitramfs` and dracut.
 const INITRAMFS_BUILDERS: &[&str] = &[
     "/usr/sbin/mkinitramfs",
     "/sbin/mkinitramfs",
     "/usr/bin/dracut",
     "/bin/dracut",
+    "/usr/sbin/dracut",
+    "/sbin/dracut",
 ];
 
 /// The hooks and scripts initramfs-tools and dracut ship (`dracut-install`, `dracut-functions.sh`,
 /// the module scripts).
 const INITRAMFS_HOOK_DIRS: &[&str] = &["/usr/share/initramfs-tools/", "/usr/lib/dracut/"];
 
-/// Whether `path` lies in the staging tree of a dracut build, `<tmp>/dracut.<6 characters>/
+/// Whether `path` lies in the staging tree of a dracut build, `<tmp>/dracut.<6-7 characters>/
 /// initramfs/…` with `<tmp>` one of the temporary directories dracut uses (`/var/tmp`, its default,
-/// `/tmp`, `/dev/shm`): the copy of the image's root dracut assembles before packing it. Every
+/// `/tmp`, `/dev/shm`): the copy of the image's root dracut assembles before packing it. Classic
+/// dracut (Rocky 9) uses 6 alphanumeric characters (`XXXXXX`); dracut-ng on Fedora 43 uses 7
+/// (`XXXXXXX`, e.g. `dracut.d3kWC0T`). Every
 /// unit, udev rule and generator of the running system is copied there, so the path ends like a
 /// persistence location while nothing is installed. Read lexically: dracut links with relative
 /// targets (`…/sockets.target.wants/../systemd-journald-dev-log.socket`, lab 2026-12-04), so a
@@ -258,9 +263,9 @@ pub(crate) fn is_initramfs_staging_path(path: &str) -> bool {
     };
     let mut components = rest.split('/');
     let root_named = components.next().is_some_and(|component| {
-        component
-            .strip_prefix("dracut.")
-            .is_some_and(|id| id.len() == 6 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        component.strip_prefix("dracut.").is_some_and(|id| {
+            (6..=7).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
     }) && components.next() == Some("initramfs");
     if !root_named {
         return false;

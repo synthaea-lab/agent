@@ -5528,6 +5528,9 @@ fn the_staging_tree_of_a_dracut_build_is_read_lexically() {
     use crate::stateless::is_initramfs_staging_path;
     for path in [
         "/var/tmp/dracut.KsPpZz/initramfs/usr/lib/systemd/system/debug-shell.service",
+        // dracut-ng on Fedora 43 uses 7-character mktemp IDs.
+        "/var/tmp/dracut.d3kWC0T/initramfs/usr/lib/systemd/system/debug-shell.service",
+        "/var/tmp/dracut.d3kWC0T/initramfs/usr/lib/udev/rules.d/sedOVduva",
         "/tmp/dracut.a1B2c3/initramfs/usr/lib/udev/rules.d/99-systemd.rules",
         "/var/tmp/dracut.KsPpZz/initramfs",
         "/dev/shm/dracut.KsPpZz/initramfs/x",
@@ -5594,6 +5597,59 @@ fn dracut_install_writing_units_and_udev_rules_into_its_staging_tree_is_silent()
             "{path}: {alerts:?}"
         );
     }
+}
+
+#[test]
+fn fedora43_usr_sbin_dracut_with_seven_char_staging_id_is_silent() {
+    // Fedora 43 (lab, 2026-12-17): dracut runs as `/usr/sbin/dracut` and dracut-ng
+    // creates 7-character staging directories (`/var/tmp/dracut.d3kWC0T/initramfs`).
+    let staging = "/var/tmp/dracut.d3kWC0T/initramfs";
+    let mut state = RuleState::new();
+    state.on_exec(&exec_with_parent(
+        21948,
+        21942,
+        "/usr/sbin/dracut",
+        Some("/usr/sbin/bash"),
+        "/usr/bin/bash -p /usr/sbin/dracut --force",
+    ));
+    let cut_alerts = state.on_exec(&cut_exec(
+        22518,
+        21948,
+        "/usr/bin/cp",
+        Some("/usr/sbin/dracut"),
+    ));
+    assert!(!raised(&cut_alerts, "T1027.010"), "{cut_alerts:?}");
+
+    state.on_exec(&exec_with_parent(
+        22360,
+        21948,
+        "/usr/lib/dracut/dracut-install",
+        Some("/usr/sbin/dracut"),
+        "dracut-install -D /var/tmp/dracut.d3kWC0T/initramfs",
+    ));
+    for path in [
+        format!("{staging}/usr/lib/systemd/system/debug-shell.service"),
+        format!("{staging}/usr/lib/udev/rules.d/sedOVduva"),
+    ] {
+        let alerts = state.on_file_open(&write_by(22360, &path));
+        assert!(
+            !raised(&alerts, "T1543.002") && !raised(&alerts, "T1546.017"),
+            "{path}: {alerts:?}"
+        );
+    }
+    let mut meta = file_open_event("", 0).meta;
+    meta.pid = 22518;
+    meta.ppid = 21948;
+    meta.comm = "cp".into();
+    let stomp_alerts = state.on_file_set_time(&schema::FileSetTimeEvent {
+        meta,
+        path: format!("{staging}/usr/lib64/libply.so.5.0.0"),
+        creation_time: None,
+        last_access_time: Some(1_700_000_000),
+        last_write_time: Some(1_700_000_000),
+        change_time: None,
+    });
+    assert!(!raised(&stomp_alerts, "T1070.006"), "{stomp_alerts:?}");
 }
 
 #[test]

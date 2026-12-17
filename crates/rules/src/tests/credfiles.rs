@@ -319,14 +319,46 @@ fn the_account_service_exclusion_is_image_keyed_not_comm_keyed() {
 }
 
 #[test]
-fn the_userdb_worker_reading_etc_shadow_still_alerts() {
-    // It reads on behalf of any root client, so excluding it would hide a hash obtained
-    // through userdb. See docs/detection/rules.md before changing this.
-    let image = "/usr/lib/systemd/systemd-userwork";
-    let mut state = state_with(&[(200, 1, "systemd-userwor", image)]);
+fn the_userdb_worker_reading_etc_shadow_is_excluded_only_by_exact_system_path() {
+    // Reopened #480 (Fedora 43, 2026-12-17): systemd-userwork reads /etc/shadow on every sudo
+    // invocation. Excluded strictly by exact installed path, never by comm, prefix, or `..`.
+    for trusted in [
+        "/usr/lib/systemd/systemd-userwork",
+        "/lib/systemd/systemd-userwork",
+    ] {
+        let mut state = state_with(&[(200, 1, "systemd-userwor", trusted)]);
+        assert!(
+            read(&mut state, 200, "systemd-userwor", "/etc/shadow").is_empty(),
+            "{trusted}"
+        );
+    }
+
+    for untrusted in [
+        "/tmp/systemd-userwork",
+        "/usr/bin/python3",
+        "/usr/../tmp/systemd-userwork",
+        "/usr/local/bin/systemd-userwork",
+        "/opt/x/systemd-userwork",
+        "/usr/lib/systemd/../systemd/systemd-userwork",
+    ] {
+        let mut spoofed = state_with(&[(200, 1, "systemd-userwor", untrusted)]);
+        assert_eq!(
+            techniques(&read(&mut spoofed, 200, "systemd-userwor", "/etc/shadow")),
+            ["T1003.008"],
+            "{untrusted}"
+        );
+    }
+    // Path traversal must also never bypass `accounts-daemon`.
+    let mut traversal = state_with(&[(201, 1, "accounts-daemon", "/usr/../tmp/accounts-daemon")]);
     assert_eq!(
-        techniques(&read(&mut state, 200, "systemd-userwor", "/etc/shadow")),
+        techniques(&read(&mut traversal, 201, "accounts-daemon", "/etc/shadow")),
         ["T1003.008"]
+    );
+    let mut no_image = RuleState::new();
+    assert_eq!(
+        techniques(&read(&mut no_image, 202, "systemd-userwor", "/etc/shadow")),
+        ["T1003.008"],
+        "comm is never trusted for systemd-userwork"
     );
 }
 
