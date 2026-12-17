@@ -52,6 +52,7 @@ mod state;
 mod stateless;
 mod sudo;
 mod task_registration;
+mod taskbar_shortcut;
 mod unitstop;
 mod windows_image;
 mod wmi_subscription;

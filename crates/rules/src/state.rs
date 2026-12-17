@@ -40,6 +40,7 @@ use crate::{
     staging::StagingState,
     startup_folder,
     task_registration::TaskRegistrations,
+    taskbar_shortcut,
 };
 
 /// False only when both generation stamps exist and differ: the same rule as
@@ -1424,6 +1425,20 @@ impl RuleState {
         })
     }
 
+    /// TASKBAR-SHORTCUT (T1547.009), see [`crate::taskbar_shortcut`]: a pinned shortcut written
+    /// by anything but Explorer, once per writer and file per window, like a Startup folder file.
+    fn check_pinned_shortcut_write(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
+        let Some(write) = taskbar_shortcut::pinned_shortcut_write(event) else {
+            return Vec::new();
+        };
+        if write.is_explorer_pinning(self.writer_image(&event.meta)) {
+            return Vec::new();
+        }
+        self.alert_autostart_once(&event.meta, write.deduplication_key(), |image| {
+            write.alert(image)
+        })
+    }
+
     /// The autostart alert `alert_for` builds from the writer's image, unless the writer already
     /// had one for `deduplication_key` within [`AUTOSTART_ALERT_WINDOW_NS`].
     fn alert_autostart_once(
@@ -1464,7 +1479,8 @@ impl RuleState {
     /// another process's memory (see [`ProcMemState::on_file_open`]), T1564.004, a write to an NTFS alternate data
     /// stream (it needs the writer's image), a write to a persistence location outside
     /// a package manager ([`Self::check_persistence_write`]), a file written in a Windows Startup
-    /// folder ([`Self::check_startup_folder_write`]), and updates the history of
+    /// folder ([`Self::check_startup_folder_write`]), a pinned shortcut
+    /// ([`Self::check_pinned_shortcut_write`]), and updates the history of
     /// downloader writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
         self.unit_stops.advance_clock(event.meta.timestamp_ns);
@@ -1500,6 +1516,7 @@ impl RuleState {
         alerts.extend(self.proc_mem.on_file_open(event));
         alerts.extend(self.check_persistence_write(event));
         alerts.extend(self.check_startup_folder_write(event));
+        alerts.extend(self.check_pinned_shortcut_write(event));
         alerts
     }
 
