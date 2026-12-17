@@ -39,7 +39,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1053.005 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_scheduled_task_system.yml` |
 | T1053.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/systemd_run_timer.yml` |
 | T1098.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
-| T1136.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1136.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/local_account_created.yml` |
 | T1543.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1543.002 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1543.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_service_shell_command.yml`, `sigma:rules/sigma/windows/service_created_with_shell_binpath.yml` |
