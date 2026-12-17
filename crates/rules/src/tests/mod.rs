@@ -442,6 +442,7 @@ mod staging;
 mod startup_folder;
 mod sudo;
 mod tamper;
+mod taskbar_shortcut;
 mod timestomp;
 mod unitstop;
 mod windows;

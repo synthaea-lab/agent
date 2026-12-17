@@ -222,6 +222,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1547.004 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.005 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1547.009 | 3 | `rules:crates/rules/src/taskbar_shortcut.rs` |
 | T1547.010 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.012 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1547.014 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
