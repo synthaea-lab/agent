@@ -2686,7 +2686,7 @@ fn the_model_is_found_under_the_state_directory_before_the_working_directory() {
     std::fs::create_dir_all(&under_cwd).unwrap();
     std::fs::write(under_cwd.join("model.onnx"), b"y").unwrap();
 
-    let found = locate_model_dir(&[&super::model_root(&state), &cwd_root], "fam");
+    let found = locate_model_dir(&[&super::model_root(&state), &cwd_root], "fam", "0.1.0");
     assert_eq!(found, under_state);
 }
 
@@ -2698,7 +2698,7 @@ fn the_working_directory_registry_is_the_fallback_for_a_source_checkout() {
     std::fs::create_dir_all(&under_cwd).unwrap();
     std::fs::write(under_cwd.join("model.onnx"), b"y").unwrap();
 
-    let found = locate_model_dir(&[&super::model_root(&state), &cwd_root], "fam");
+    let found = locate_model_dir(&[&super::model_root(&state), &cwd_root], "fam", "0.1.0");
     assert_eq!(found, under_cwd);
 }
 
@@ -2706,7 +2706,7 @@ fn the_working_directory_registry_is_the_fallback_for_a_source_checkout() {
 fn with_no_model_anywhere_the_state_directory_is_the_one_named() {
     let state = tmp("model-none");
     let cwd_root = tmp("model-none-cwd");
-    let found = locate_model_dir(&[&super::model_root(&state), &cwd_root], "fam");
+    let found = locate_model_dir(&[&super::model_root(&state), &cwd_root], "fam", "0.1.0");
     assert_eq!(found, super::model_root(&state).join("fam").join("0.1.0"));
 }
 

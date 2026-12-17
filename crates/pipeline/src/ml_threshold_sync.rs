@@ -23,9 +23,6 @@ use updater::{
 
 use crate::sink::DetectionSink;
 
-/// Default correlation model version queried on the control plane.
-pub const DEFAULT_ML_MODEL_VERSION: &str = "0.1.0";
-
 /// Maximum samples uploaded per `POST /api/ml/scores` request (mirrors server cap).
 pub const MAX_UPLOAD_BATCH: usize = 500;
 
@@ -453,11 +450,10 @@ pub fn spawn_if_enabled(
         tracing::info!("ml threshold sync: off, this build embeds no snapshot key");
         return;
     }
-    let Some(model_family) = sink.ml_model_family() else {
+    let Some((model_family, model_version)) = sink.ml_model_identity() else {
         tracing::debug!("ml threshold sync: off, no ML correlation scorer loaded");
         return;
     };
-    let model_version = DEFAULT_ML_MODEL_VERSION;
 
     // Immediately apply any verified, non-expired cached threshold on startup.
     let mut active_calibrated_at = None;
