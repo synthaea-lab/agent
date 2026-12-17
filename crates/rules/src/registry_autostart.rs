@@ -27,16 +27,21 @@
 //!   `LocalServer32`) or `TreatAs` redirection registered in a user's own classes. COM reads
 //!   the user's classes before the machine's, so a class registered there, with no elevation,
 //!   is loaded in place of the machine's into every process of that user that creates it.
+//! - FILE-ASSOCIATION (T1546.001): the command a verb of a file type or program identifier runs
+//!   (`<type>\shell\<verb>\command`, its default value or `DelegateExecute`) registered in a
+//!   user's own classes. Explorer reads the user's classes first, so opening a file of that type
+//!   starts the user's command instead of the machine's, with no elevation.
 //!
 //! The key is read from its last components, whatever its hive and form: `HKLM\...`,
 //! `HKU\<sid>\...`, the 32-bit view under `Wow6432Node`, and an unresolved key's relative name
 //! (a key opened below a root the sensor never saw opened) all end the same way. Windows 11
 //! 26300 delivers no value data, so the alert names the key, the value and the writer, never
-//! the command the value starts. COM classes are the one exception: there the hive is the
-//! signal. The machine's classes (`HKLM\SOFTWARE\Classes`) are where every installer registers
-//! its servers, and writing them needs the elevation that opens every other location here, so
-//! only a user's classes (`HKU\<sid>_Classes`, `HKU\<sid>\Software\Classes`) are read; an
-//! unresolved key names no hive, so it is never taken for a user's class.
+//! the command the value starts. COM classes and file associations are the exception: there the
+//! hive is the signal. The machine's classes (`HKLM\SOFTWARE\Classes`) are where every installer
+//! registers its servers and file types, and writing them needs the elevation that opens every
+//! other location here, so only a user's classes (`HKU\<sid>_Classes`,
+//! `HKU\<sid>\Software\Classes`) are read; an unresolved key names no hive, so it is never
+//! taken for a user's class.
 //!
 //! No writer is left out, by image or by path, but one: Windows servicing. Measured on the
 //! Windows 11 lab (build 26200): 200 scenario runs, the benign corpus included, held 25 089
@@ -45,9 +50,11 @@
 //! (44 762 writes, 2026-12-14) none at the logon script, print processor, shim or Startup
 //! folder locations (`winget` sets the user's `Environment\Path`, a value that starts nothing),
 //! and 492 runs (46 084 writes, 2026-12-16) no service `ImagePath`, `FailureCommand` or
-//! `ServiceDll` written around the SCM. The servicing stack's `TiWorker.exe` writes a
-//! component's service values straight into its key, `ImagePath` and `ServiceDll` included
-//! (an optional feature enabled, 2026-12-16), as every cumulative update does on every host:
+//! `ServiceDll` written around the SCM; 537 runs (54 136 writes, 2026-12-17) no verb command in a
+//! user's classes (Defender's `SecurityHealthService.exe` sets one in the machine's). The
+//! servicing stack's `TiWorker.exe` writes a component's service values straight into its key,
+//! `ImagePath` and `ServiceDll` included (an optional feature enabled, 2026-12-16), as every
+//! cumulative update does on every host:
 //! at a service location, a write by it, from its own `WinSxS` directory, is left out. The
 //! measurements are in `docs/detection/registry-autostart.md` (umbrella). Installers and
 //! updaters that register themselves (`OneDrive`, Teams) do write here on real hosts; their
@@ -78,6 +85,7 @@ const LOGON_SCRIPT_TECHNIQUE: &str = "T1037.001";
 const PRINT_PROCESSOR_TECHNIQUE: &str = "T1547.012";
 const APPLICATION_SHIMMING_TECHNIQUE: &str = "T1546.011";
 const SERVICE_REGISTRY_TECHNIQUE: &str = "T1574.011";
+const FILE_ASSOCIATION_TECHNIQUE: &str = "T1546.001";
 
 /// One alert per (writer pid, process generation, key and value) per window: a writer that
 /// sets the same value again and again (an updater's loop) is one finding.
@@ -113,8 +121,11 @@ enum Hive {
     UserClasses,
 }
 
-/// The default value of a key, the one a COM server's path and a `TreatAs` CLSID are in.
+/// The default value of a key, the one a COM server's path, a `TreatAs` CLSID and a verb's
+/// command line are in.
 const DEFAULT_VALUE: &str = "";
+/// The value of a verb's `command` key naming a COM class Explorer runs the verb through.
+const DELEGATE_EXECUTE_VALUE: &str = "delegateexecute";
 
 /// The programs Windows runs from the logon screen's accessibility menu and shortcuts, as
 /// SYSTEM, before anyone logs on: an IFEO `Debugger` on one of them is a logon-screen backdoor.
@@ -477,6 +488,15 @@ const AUTOSTART_LOCATIONS: &[AutostartLocation] = &[
         technique: COM_HIJACKING_TECHNIQUE,
         severity: Severity::Medium,
         kind: "per-user COM class redirection",
+        written_by_servicing: false,
+    },
+    AutostartLocation {
+        key_ending: &[ANY, "shell", ANY, "command"],
+        value_names: &[DEFAULT_VALUE, DELEGATE_EXECUTE_VALUE],
+        hive: Hive::UserClasses,
+        technique: FILE_ASSOCIATION_TECHNIQUE,
+        severity: Severity::Medium,
+        kind: "per-user file association command",
         written_by_servicing: false,
     },
 ];

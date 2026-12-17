@@ -39,7 +39,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1053.005 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_scheduled_task_system.yml` |
 | T1053.006 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/systemd_run_timer.yml` |
 | T1098.004 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
-| T1136.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
+| T1136.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/local_account_created.yml` |
 | T1543.001 | 3 | `rules:crates/rules/src/stateless/persistence.rs` |
 | T1543.002 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/linux/persistence.yml` |
 | T1543.003 | 3 | `rules:crates/rules/src/stateless/persistence.rs`, `sigma:rules/sigma/windows/remote_service_shell_command.yml`, `sigma:rules/sigma/windows/service_created_with_shell_binpath.yml` |
@@ -206,6 +206,7 @@ Generated from ATT&CK technique identifiers tagged in source (`crates/rules`, `c
 | T1531 | 3 | `sigma:rules/sigma/linux/account_locked.yml` |
 | T1539 | 3 | `rules:crates/rules/src/credfiles.rs` |
 | T1546 | 6 | `correlator:crates/correlator/src/rules.rs` |
+| T1546.001 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1546.002 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
 | T1546.003 | 3 | `rules:crates/rules/src/wmi_subscription.rs` |
 | T1546.007 | 3 | `rules:crates/rules/src/registry_autostart.rs` |
