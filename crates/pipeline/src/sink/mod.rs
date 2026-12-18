@@ -57,10 +57,10 @@ pub struct DetectionSink {
     /// ML correlation scorer (issue #46 Phase 3, #47 Phase 2): scores behavior over
     /// the correlator window and feeds the Bayesian belief state. `None` when the
     /// model is unavailable (missing registry, load error) — the agent works without
-    /// ML (hand-calibrated features still function).
-    ml_scorer: Mutex<Option<ml::CorrelationScorer>>,
-    /// The `(model_family, model_version)` actually loaded into `ml_scorer` (primary or fallback).
-    ml_model_identity: Option<(&'static str, &'static str)>,
+    /// ML (hand-calibrated features still function). Bundled with its loaded
+    /// `(model_family, model_version)` so `reload_content` swaps scorer and identity
+    /// atomically.
+    ml_scorer: Mutex<Option<correlation::LoadedMlScorer>>,
     /// How often the scorer runs for one process ([`ml_throttle`]): the model costs about
     /// 0.7 ms a run and runs on the capture thread.
     ml_throttle: Mutex<ml_throttle::MlThrottle>,
@@ -147,6 +147,9 @@ pub struct DetectionSink {
     /// runtime, so re-resolving on every reload would add nothing but a
     /// syscall.
     content_root: PathBuf,
+    /// Directory holding versioned ML model registries (`<state_dir>/ml/registry`),
+    /// reused by `reload_content` to hot-reload the ML correlation scorer.
+    model_root: PathBuf,
     /// Which canary touches become findings (#81).
     canary: canary::CanaryGate,
     /// The ransomware reflex's trigger (#82): a process that raised the burst rule and
@@ -277,17 +280,13 @@ impl DetectionSink {
             event_spool: storage.event_spool,
         }
         .start()?;
-        let (ml_model_identity, ml_scorer) =
-            match correlation::load_correlation_scorer(&storage.model_root) {
-                Some((family, version, scorer)) => (Some((family, version)), Some(scorer)),
-                None => (None, None),
-            };
+        let model_root = storage.model_root;
+        let ml_scorer = correlation::load_correlation_scorer(&model_root);
         let response = Arc::new(ResponseCell::new());
         Ok(Self {
             rule_state: Mutex::new(rule_state),
             correlator,
             ml_scorer: Mutex::new(ml_scorer),
-            ml_model_identity,
             ml_throttle: Mutex::new(ml_throttle::MlThrottle::new()),
             ml_alerted: Mutex::new(store::BoundedMap::new(4096)),
             ml_score_samples: Mutex::new(store::BoundedMap::new(500)),
@@ -315,6 +314,7 @@ impl DetectionSink {
             response,
             verdict,
             content_root,
+            model_root,
             canary: canary::CanaryGate::new(),
             ransomware_join: Mutex::new(rules::RansomwareJoin::new()),
         })

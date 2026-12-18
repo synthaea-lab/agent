@@ -162,10 +162,16 @@ impl CorrelationScorer {
     }
 
     /// Maps an anomaly score produced by this scorer to a log-odds term using the model's
-    /// calibrated [`LlrConfig`].
+    /// calibrated [`LlrConfig`], centered at the active conformal threshold when present so
+    /// evidence ramps continuously from `0.0` at `score == threshold` rather than jumping
+    /// discontinuously whenever `threshold < 0`.
     #[must_use]
     pub fn score_to_llr_calibrated(&self, score: f32) -> f32 {
-        self.llr_config.score_to_llr(score)
+        let relative = match self.threshold {
+            Some(t) => score - t,
+            None => score,
+        };
+        self.llr_config.score_to_llr(relative)
     }
 
     /// Loads a model from ONNX bytes (legacy: no metadata).

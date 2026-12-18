@@ -228,8 +228,9 @@ models when emitting `ML_BEHAVIOR` detections. Isolation Forest T2 models still 
 ### Loading and degraded mode
 
 At construction, [`load_correlation_scorer`](../../crates/pipeline/src/sink/correlation.rs) searches
-`MODEL_CANDIDATES` in preference order: on Linux, `correlation-gbm-linux/0.2.0/model.onnx`, then
-`correlation-gbm-linux/0.1.0/model.onnx`, then legacy `correlation-iforest-linux/0.1.0/model.onnx`;
+`MODEL_CANDIDATES` in preference order: on Linux, `correlation-gbm-linux/0.3.0/model.onnx`, then
+`correlation-gbm-linux/0.2.0/model.onnx`, `correlation-gbm-linux/0.1.0/model.onnx`, and legacy
+`correlation-iforest-linux/0.1.0/model.onnx`;
 on Windows/macOS, `correlation-iforest-{windows,macos}/0.1.0/model.onnx`. Each candidate is checked
 under `<state_dir>/ml/registry` (`model_root`), then under `ml/registry` relative to the working
 directory (for a source checkout). The `model_metadata.json` next to it is optional. On any
@@ -289,7 +290,11 @@ A belief is the prior (-4.6) plus three terms: behaviour (the hand-calibrated LL
   is the number of such scores after the throttle, not the number of events.
 
 [`score_to_llr`](../../crates/ml/src/scorer/correlation.rs) maps the score linearly:
-`(-score × 20).clamp(-0.25, 0.5)`. The cap of +0.5 is a measured margin, not a guarantee. A package
+`(-score × 20).clamp(-0.25, 0.5)`. When a conformal threshold `t` is active on
+[`CorrelationScorer`](../../crates/ml/src/scorer/correlation.rs), `score_to_llr_calibrated`
+centers the ramp at `t` (`((t - score) × gain).clamp(min, max)`), so evidence grows continuously
+from `0.0` at `score == t` instead of jumping discontinuously on borderline crossings when `t < 0`
+(including after per-site threshold hot-reload). The cap of +0.5 is a measured margin, not a guarantee. A package
 manager (`dnf`, `pip`, `npm`) or a Chromium helper reaches about +1.3 log-odds from the
 hand-calibrated terms alone, and the alert threshold is +2.0; the former cap of +3.0, with T2 terms of
 +1.06 to +1.16 on those processes' first connections, tipped them over it. The floor is lower in
@@ -309,8 +314,8 @@ What the cap rests on (agent#465, `correlation-iforest-linux` 0.1.0, 2026-12-07)
 - `agent replay --events <capture> --model-root <registry>` reproduces the effect offline.
 
 Supervised T2 v2 models (`correlation-gbm-linux`, 31 features, calibrated on worst-site
-per-process minimum benign scores) are registered in the `ml` repo (`0.2.0` preferred over `0.1.0`
-on Linux in [`host.rs`](../../crates/pipeline/src/host.rs), with fallback to
+per-process minimum benign scores) are registered in the `ml` repo (`0.3.0` preferred over `0.2.0`
+and `0.1.0` on Linux in [`host.rs`](../../crates/pipeline/src/host.rs), with fallback to
 `correlation-iforest-linux` `0.1.0`).
 The `+0.5` cap on the `BAYES` ML term remains unchanged pending validation on non-Sigma / non-root
 attacks; additive models instead surface standalone signals through the non-killing `ML_BEHAVIOR`
@@ -350,19 +355,28 @@ When a `snapshot` Ed25519 key is embedded and a T2 correlation scorer is loaded,
 (every 6 hours by default, overridable via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`) scoped to the
 actually loaded `(model_family, model_version)`
 ([`DetectionSink::ml_model_identity`](../../crates/pipeline/src/sink/correlation.rs) — on Linux,
-`correlation-gbm-linux` `0.2.0` is preferred over `0.1.0` and the `correlation-iforest-linux`
+`correlation-gbm-linux` `0.3.0` is preferred over `0.2.0`, `0.1.0`, and the `correlation-iforest-linux`
 `0.1.0` fallback, so a host always uploads scores and fetches thresholds for the exact model
 version it loaded):
 
 - **Score upload:** drains bounded batches of benign per-process minimum scores from
   [`DetectionSink`](../../crates/pipeline/src/sink/correlation.rs) to `POST /api/ml/scores`.
 - **Signed threshold hot-reload:** polls `GET /api/ml/threshold`, verifies the Ed25519
-  [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs), model match, safety bounds
-  (`[-0.5, 0.25]`), monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json`
-  atomically alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the
-  scorer's conformal threshold in place without restarting the agent. On startup,
-  `load_verified_cached_manifest` also checks `site-threshold.watermark` (rejecting older manifests
-  and exact-timestamp replays marked `revoked`).
+  [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs) (`schema_version: 2`
+  with tenant-bound `tenant_id`, accepting legacy v1 without `tenant_id` during rolling upgrades;
+  roll out v2-capable agents before enabling v2 signing on the server, since v1-only agents fail
+  closed to the shipped default on v2 manifests), model match, safety bounds (`[-0.5, 0.25]`),
+  monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json` atomically
+  alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the scorer's
+  conformal threshold in place without restarting the agent. On startup and after any
+  `reload_content` model identity change, `load_verified_cached_manifest` also checks
+  `site-threshold.watermark` (rejecting older manifests and exact-timestamp replays marked
+  `revoked`).
+- **Model hot-reload:** [`DetectionSink::reload_content`](../../crates/pipeline/src/sink/content.rs)
+  also reloads the T2 correlation scorer from `model_root` outside the capture lock (preserving an
+  active per-site threshold when `(model_family, model_version)` is unchanged, clearing score/alert
+  buffers when the model version changes, and keeping the previous scorer running if the new model
+  file is corrupt).
 - **Hot-expiry & admin reset:** if an active site threshold exceeds its 14-day TTL (even while
   offline) or the control plane responds with HTTP 404 (e.g. after an admin reset), the sync loop
   removes `site-threshold.json`, marks `site-threshold.watermark` as `revoked` at that timestamp
