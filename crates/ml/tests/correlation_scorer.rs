@@ -219,7 +219,8 @@ fn set_and_reset_threshold_restores_shipped_default() {
 #[test]
 fn score_to_llr_calibrated_centers_at_active_threshold() {
     let model = std::fs::read(fixture_path("additive_gbm_tiny.onnx")).unwrap();
-    let metadata = br#"{"threshold": -0.02034, "llr_gain": 20.0, "llr_max": 0.5, "llr_min": -0.25}"#;
+    let metadata =
+        br#"{"threshold": -0.02034, "llr_gain": 20.0, "llr_max": 0.5, "llr_min": -0.25}"#;
     let mut s = CorrelationScorer::from_onnx_bytes_with_metadata(&model, Some(metadata)).unwrap();
 
     // Continuous at the conformal boundary: no step-function jump when threshold < 0.

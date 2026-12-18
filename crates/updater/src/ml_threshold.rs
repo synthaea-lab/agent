@@ -437,7 +437,11 @@ mod tests {
         let mut missing_tenant = v2;
         missing_tenant.tenant_id = None;
         missing_tenant.sign(&key_pair);
-        assert!(missing_tenant.verify_signature_with(Some(&pub_key)).is_err());
+        assert!(
+            missing_tenant
+                .verify_signature_with(Some(&pub_key))
+                .is_err()
+        );
 
         // Legacy v1 manifest (no tenant_id) still verifies cleanly.
         let mut v1 = SiteCalibrationManifest {

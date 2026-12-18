@@ -427,7 +427,9 @@ impl DetectionSink {
                     let mut alerted = self.ml_alerted.lock_recovering();
                     if alerted.peek(&(pid, generation)).is_none()
                         && let Ok(Some(mut explained)) =
-                            loaded.scorer.score_explained(engine.bus(), pid, generation, 31)
+                            loaded
+                                .scorer
+                                .score_explained(engine.bus(), pid, generation, 31)
                     {
                         retain_anomalous_attributions(&mut explained.attributions, 3);
                         alerted.insert((pid, generation), ());
@@ -639,7 +641,10 @@ mod attribution_filter_tests {
         std::fs::copy(&fixture, dir.join("model.onnx")).unwrap();
         match super::reload_correlation_scorer(root) {
             crate::sink::content::Load::Loaded(loaded) => {
-                assert_eq!((loaded.family, loaded.version), (primary_family, primary_version));
+                assert_eq!(
+                    (loaded.family, loaded.version),
+                    (primary_family, primary_version)
+                );
             }
             _ => panic!("expected Load::Loaded for valid ONNX model"),
         }
