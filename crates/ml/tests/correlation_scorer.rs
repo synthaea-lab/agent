@@ -216,6 +216,35 @@ fn set_and_reset_threshold_restores_shipped_default() {
     assert!(!s.reset_threshold_to_default());
 }
 
+#[test]
+fn score_to_llr_calibrated_centers_at_active_threshold() {
+    let model = std::fs::read(fixture_path("additive_gbm_tiny.onnx")).unwrap();
+    let metadata = br#"{"threshold": -0.02034, "llr_gain": 20.0, "llr_max": 0.5, "llr_min": -0.25}"#;
+    let mut s = CorrelationScorer::from_onnx_bytes_with_metadata(&model, Some(metadata)).unwrap();
+
+    // Continuous at the conformal boundary: no step-function jump when threshold < 0.
+    assert!(s.score_to_llr_calibrated(-0.02034).abs() < 1e-6);
+
+    // Borderline score (e.g. benign pip at -0.0240, 0.00366 below threshold) ramps smoothly
+    // instead of saturating at +0.50.
+    let borderline = s.score_to_llr_calibrated(-0.0240);
+    assert!((borderline - 0.0732).abs() < 1e-3, "got {borderline}");
+
+    // Strongly anomalous score (>= 0.025 below threshold) still reaches the full +0.50 cap.
+    assert_eq!(s.score_to_llr_calibrated(-0.050), 0.5);
+
+    // Hot-reloading the site threshold re-centers the LLR ramp automatically.
+    assert!(s.set_threshold(-0.050));
+    assert!(s.score_to_llr_calibrated(-0.050).abs() < 1e-6);
+    assert!((s.score_to_llr_calibrated(-0.055) - 0.10).abs() < 1e-5);
+
+    // Legacy scorer without metadata threshold stays centered at 0.0.
+    let legacy = CorrelationScorer::from_onnx_bytes(&model).unwrap();
+    assert_eq!(legacy.threshold(), None);
+    assert_eq!(legacy.score_to_llr_calibrated(0.0), 0.0);
+    assert_eq!(legacy.score_to_llr_calibrated(-0.025), 0.5);
+}
+
 /// The fixture with its input `X` declared `width` columns wide. The graph declares `X` as
 /// `[N, 8]`: the second dimension is `dim { dim_value: 8 }`, bytes `0a 02 08 08`, which occurs
 /// once in the file, and the width is its last byte.

@@ -289,7 +289,11 @@ A belief is the prior (-4.6) plus three terms: behaviour (the hand-calibrated LL
   is the number of such scores after the throttle, not the number of events.
 
 [`score_to_llr`](../../crates/ml/src/scorer/correlation.rs) maps the score linearly:
-`(-score × 20).clamp(-0.25, 0.5)`. The cap of +0.5 is a measured margin, not a guarantee. A package
+`(-score × 20).clamp(-0.25, 0.5)`. When a conformal threshold `t` is active on
+[`CorrelationScorer`](../../crates/ml/src/scorer/correlation.rs), `score_to_llr_calibrated`
+centers the ramp at `t` (`((t - score) × gain).clamp(min, max)`), so evidence grows continuously
+from `0.0` at `score == t` instead of jumping discontinuously on borderline crossings when `t < 0`
+(including after per-site threshold hot-reload). The cap of +0.5 is a measured margin, not a guarantee. A package
 manager (`dnf`, `pip`, `npm`) or a Chromium helper reaches about +1.3 log-odds from the
 hand-calibrated terms alone, and the alert threshold is +2.0; the former cap of +3.0, with T2 terms of
 +1.06 to +1.16 on those processes' first connections, tipped them over it. The floor is lower in
