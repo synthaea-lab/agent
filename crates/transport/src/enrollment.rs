@@ -75,6 +75,10 @@ pub struct EnrollmentResponse {
     /// The enrollment id the server assigned; the certificate's subject CN.
     #[serde(rename = "enrollmentId")]
     pub enrollment_id: String,
+    /// The tenant the enrollment token carried. Absent from servers that predate the field, so it
+    /// defaults to `None`; the host pins ML threshold manifests to it when present.
+    #[serde(rename = "tenantId", default)]
+    pub tenant_id: Option<String>,
     /// The ring the agent joined.
     pub ring: String,
     /// The signed client certificate, PEM-encoded, for the host to write beside its key.
@@ -122,5 +126,25 @@ mod tests {
         let second = generate_enrollment_key_material().expect("generation succeeds");
         assert_ne!(first.private_key_pem, second.private_key_pem);
         assert_ne!(first.csr_pem, second.csr_pem);
+    }
+
+    fn response_json(tenant_field: &str) -> String {
+        format!(
+            r#"{{"status":"enrolled","agentId":"a1","enrollmentId":"agent-0","ring":"prod",{tenant_field}"certificatePem":"CERT","caCertificatePem":"CA","notAfter":"2027-01-01T00:00:00.000Z"}}"#
+        )
+    }
+
+    #[test]
+    fn the_response_carries_the_tenant_when_the_server_returns_it() {
+        let response: EnrollmentResponse =
+            serde_json::from_str(&response_json(r#""tenantId":"tenant-alpha","#)).unwrap();
+        assert_eq!(response.tenant_id.as_deref(), Some("tenant-alpha"));
+    }
+
+    #[test]
+    fn a_server_that_predates_the_tenant_field_still_enrols() {
+        let response: EnrollmentResponse = serde_json::from_str(&response_json("")).unwrap();
+        assert_eq!(response.tenant_id, None);
+        assert_eq!(response.agent_id, "a1");
     }
 }

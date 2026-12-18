@@ -48,6 +48,7 @@ mod load;
 mod schema;
 mod secret;
 mod template;
+pub mod tenant;
 
 #[cfg(test)]
 pub(crate) mod test_util;

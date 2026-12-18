@@ -313,11 +313,25 @@ fn cmd_enroll(cli_arg: Option<&std::path::Path>, args: &EnrollArgs) -> anyhow::R
     // there — the agent presents its certificate and key, and nginx verifies against its own copy.
     write_private_key(key_path, &material.private_key_pem)?;
     write_certificate(cert_path, &response.certificate_pem)?;
+    // The identity is already in place, so a tenant record that cannot be written is a warning,
+    // not a failed enrolment: the host just runs unpinned, as one enrolled before the field.
+    // `None` clears what a previous enrolment left, so a re-enrolled host never pins to its old tenant.
+    if let Err(e) =
+        config::tenant::write_tenant_id(&cfg.storage.state_dir, response.tenant_id.as_deref())
+    {
+        eprintln!(
+            "warning: cannot record the tenant in {}: {e}; ML threshold manifests will not be pinned to a tenant on this host",
+            config::tenant::tenant_id_path(&cfg.storage.state_dir).display()
+        );
+    }
 
     println!(
         "Enrolled as {} (agent {}) in ring {}.",
         response.enrollment_id, response.agent_id, response.ring
     );
+    if let Some(tenant_id) = &response.tenant_id {
+        println!("Tenant {tenant_id}.");
+    }
     println!("Certificate valid until {}.", response.not_after);
     println!("  key  -> {}", key_path.display());
     println!("  cert -> {}", cert_path.display());

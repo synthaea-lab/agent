@@ -315,6 +315,9 @@ cause a panic.
   handshake and carries no client identity. The server names the agent (the host never chooses its
   own CN) and returns the signed certificate, which `cli enroll` writes to `server.mtls_cert` and
   the key to `server.mtls_key` (owner-only on Unix). The private key never leaves the host. The
+  tenant the token carried (`tenantId` in the response) is recorded in `<state_dir>/tenant_id`,
+  where the agent reads it to pin the ML site-threshold manifests to that tenant
+  ([ml.md](detection/ml.md#per-site-threshold-calibration)). The
   server returns the enrollment CA its certificate chains to, which is *not* written over
   `server.ca_cert` (that bundle verifies the server's own TLS certificate, a different CA). Renewal
   over the existing certificate is wired on the server (`POST /api/v1/enroll/renew`,

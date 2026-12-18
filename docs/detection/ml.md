@@ -235,8 +235,10 @@ on Windows/macOS, `correlation-iforest-{windows,macos}/0.1.0/model.onnx`. Each c
 under `<state_dir>/ml/registry` (`model_root`), then under `ml/registry` relative to the working
 directory (for a source checkout). The `model_metadata.json` next to it is optional. On any
 failure it logs `ML correlation scorer unavailable — agent works without ML` and runs with
-`None`. The correlator's hand-calibrated features keep working. Models are not reloaded on
-`reload_content`.
+`None`. The correlator's hand-calibrated features keep working. `reload_content` reloads the
+scorer from the same candidates (see *Model hot-reload* under
+[Per-site threshold calibration](#per-site-threshold-calibration)); a corrupt new model leaves
+the previous scorer running.
 
 ### Per event
 
@@ -366,12 +368,26 @@ version it loaded):
   with tenant-bound `tenant_id`, accepting legacy v1 without `tenant_id` during rolling upgrades;
   roll out v2-capable agents before enabling v2 signing on the server, since v1-only agents fail
   closed to the shipped default on v2 manifests), model match, safety bounds (`[-0.5, 0.25]`),
-  monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json` atomically
+  monotonicity, the host's enrolled tenant (below), and 14-day TTL, persists `<content_root>/ml/site-threshold.json` atomically
   alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the scorer's
   conformal threshold in place without restarting the agent. On startup and after any
   `reload_content` model identity change, `load_verified_cached_manifest` also checks
   `site-threshold.watermark` (rejecting older manifests and exact-timestamp replays marked
   `revoked`).
+- **Tenant pinning:** `cli enroll` records the `tenantId` the server returns in
+  `<state_dir>/tenant_id` ([`config::tenant`](../../crates/config/src/tenant.rs)); the agent reads
+  it at startup and passes it to `ml_threshold_sync` as `expected_tenant`. When set, every manifest
+  (live fetch and cached load) must pass
+  [`SiteCalibrationManifest::check_tenant`](../../crates/updater/src/ml_threshold.rs): a v2
+  manifest minted for another tenant is refused, the threshold in force is kept, and the cached
+  copy is not applied at startup. A host with no recorded tenant (enrolled before the server
+  returned one) is unpinned and behaves as before; so does a host whose `tenant_id` file is
+  unreadable (logged). Re-enrolling overwrites the file, or removes it when the server returns no
+  tenant. The tenant lives in the state directory, not `agent.toml`, because enrolment cannot
+  rewrite an operator-owned config file. To pin a host enrolled earlier, write the tenant id
+  into `<state_dir>/tenant_id` or re-enrol with `--force`. A legacy v1 manifest carries no
+  tenant, so `check_tenant` lets it through even on a pinned host (the rolling-upgrade
+  allowance above).
 - **Model hot-reload:** [`DetectionSink::reload_content`](../../crates/pipeline/src/sink/content.rs)
   also reloads the T2 correlation scorer from `model_root` outside the capture lock (preserving an
   active per-site threshold when `(model_family, model_version)` is unchanged, clearing score/alert

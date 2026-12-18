@@ -170,18 +170,34 @@ impl MlCalibrationSource for TransportClient {
     }
 }
 
+/// Checks a manifest against the tenant this host enrolled into. With no known tenant (a host
+/// enrolled before the server returned one) nothing is checked, which is the behaviour before
+/// the pin existed; with one, [`SiteCalibrationManifest::check_tenant`] decides.
+fn check_expected_tenant(
+    manifest: &SiteCalibrationManifest,
+    expected_tenant: Option<&str>,
+) -> Result<(), UpdaterError> {
+    match expected_tenant {
+        Some(tenant) => manifest.check_tenant(tenant),
+        None => Ok(()),
+    }
+}
+
 /// Reads and verifies the cached manifest on disk, returning `None` if absent, invalid,
-/// for a different model, expired, or rolled back behind the persisted anti-rollback watermark.
+/// for a different model, for a different tenant than `expected_tenant` (when known), expired,
+/// or rolled back behind the persisted anti-rollback watermark.
 pub(crate) fn load_verified_cached_manifest(
     content_root: &Path,
     model_family: &str,
     model_version: &str,
+    expected_tenant: Option<&str>,
     now_secs: u64,
 ) -> Option<SiteCalibrationManifest> {
     let bytes = std::fs::read(threshold_manifest_path(content_root)).ok()?;
     let manifest: SiteCalibrationManifest = serde_json::from_slice(&bytes).ok()?;
     manifest.verify_signature().ok()?;
     manifest.check_model(model_family, model_version).ok()?;
+    check_expected_tenant(&manifest, expected_tenant).ok()?;
     if manifest.is_expired(now_secs, DEFAULT_ML_THRESHOLD_MAX_AGE_SECS) {
         return None;
     }
@@ -262,6 +278,7 @@ pub(crate) fn poll_threshold_once(
     content_root: &Path,
     model_family: &str,
     model_version: &str,
+    expected_tenant: Option<&str>,
     now_secs: u64,
 ) -> anyhow::Result<ThresholdOutcome> {
     let Some(manifest) = source
@@ -277,6 +294,8 @@ pub(crate) fn poll_threshold_once(
     manifest
         .check_model(model_family, model_version)
         .context("ML site threshold manifest model mismatch")?;
+    check_expected_tenant(&manifest, expected_tenant)
+        .context("ML site threshold manifest tenant mismatch")?;
 
     match manifest.check_freshness(
         calibrated_at_in_force(content_root, model_family, model_version),
@@ -355,10 +374,18 @@ pub(crate) fn sync_threshold_step(
     content_root: &Path,
     model_family: &str,
     model_version: &str,
+    expected_tenant: Option<&str>,
     now_secs: u64,
     active_calibrated_at: &mut Option<u64>,
 ) -> SyncAction {
-    match poll_threshold_once(source, content_root, model_family, model_version, now_secs) {
+    match poll_threshold_once(
+        source,
+        content_root,
+        model_family,
+        model_version,
+        expected_tenant,
+        now_secs,
+    ) {
         Ok(ThresholdOutcome::Applied {
             calibrated_at,
             threshold,
@@ -444,10 +471,16 @@ fn apply_cached_threshold_for(
     content_root: &Path,
     model_family: &str,
     model_version: &str,
+    expected_tenant: Option<&str>,
     now_secs: u64,
 ) -> Option<u64> {
-    let cached =
-        load_verified_cached_manifest(content_root, model_family, model_version, now_secs)?;
+    let cached = load_verified_cached_manifest(
+        content_root,
+        model_family,
+        model_version,
+        expected_tenant,
+        now_secs,
+    )?;
     #[allow(clippy::cast_possible_truncation)]
     let threshold_f32 = cached.threshold as f32;
     if sink.apply_ml_site_threshold_for(model_family, model_version, threshold_f32) {
@@ -466,14 +499,26 @@ fn apply_cached_threshold_for(
 /// Starts the per-site ML threshold sync thread when a `snapshot` verification key is
 /// embedded. Follows live [`DetectionSink::ml_model_identity`] across `reload_content`
 /// swaps (including when a scorer is loaded after startup).
+///
+/// `expected_tenant` is the tenant this host enrolled into. When `Some`, every manifest, cached
+/// or fetched, must name it (a schema v2 manifest for another tenant is refused). When `None`
+/// (a host enrolled before the server returned a tenant) no tenant is checked.
 pub fn spawn_if_enabled(
     client: Arc<TransportClient>,
     content_root: PathBuf,
     sink: Arc<DetectionSink>,
+    expected_tenant: Option<&str>,
 ) {
     if updater::key::SNAPSHOT_PUBLIC_KEY.is_none() {
         tracing::info!("ml threshold sync: off, this build embeds no snapshot key");
         return;
+    }
+
+    let expected_tenant = expected_tenant.map(str::to_owned);
+    if expected_tenant.is_none() {
+        tracing::info!(
+            "ml threshold sync: no enrolled tenant recorded, manifests are not pinned to a tenant"
+        );
     }
 
     // Immediately apply any verified, non-expired cached threshold on startup.
@@ -484,6 +529,7 @@ pub fn spawn_if_enabled(
             &content_root,
             family,
             version,
+            expected_tenant.as_deref(),
             crate::clock::unix_now_secs(),
         )
     });
@@ -503,6 +549,7 @@ pub fn spawn_if_enabled(
                             &content_root,
                             family,
                             version,
+                            expected_tenant.as_deref(),
                             crate::clock::unix_now_secs(),
                         )
                     });
@@ -531,6 +578,7 @@ pub fn spawn_if_enabled(
                         &content_root,
                         model_family,
                         model_version,
+                        expected_tenant.as_deref(),
                         crate::clock::unix_now_secs(),
                         &mut active_calibrated_at,
                     ) {
@@ -639,7 +687,7 @@ mod tests {
         };
 
         // First poll applies and persists.
-        let outcome = poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW).unwrap();
+        let outcome = poll_threshold_once(&source, dir.path(), FAMILY, VERSION, None, NOW).unwrap();
         assert_eq!(
             outcome,
             ThresholdOutcome::Applied {
@@ -651,19 +699,20 @@ mod tests {
         );
 
         // Cached manifest reloads cleanly on startup.
-        let cached = load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 60).unwrap();
+        let cached =
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 60).unwrap();
         assert_eq!(cached.threshold, -0.0412);
 
         // Same timestamp -> UpToDate.
         assert_eq!(
-            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW + 10).unwrap(),
+            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, None, NOW + 10).unwrap(),
             ThresholdOutcome::UpToDate
         );
 
         // Older timestamp -> OlderOffer.
         *source.manifest.borrow_mut() = Some(signed_manifest(NOW - 10, -0.05));
         assert_eq!(
-            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW + 10).unwrap(),
+            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, None, NOW + 10).unwrap(),
             ThresholdOutcome::OlderOffer {
                 offered: NOW - 10,
                 current: NOW,
@@ -674,9 +723,11 @@ mod tests {
         let mut tampered = signed_manifest(NOW + 100, -0.05);
         tampered.threshold = -0.09;
         *source.manifest.borrow_mut() = Some(tampered);
-        assert!(poll_threshold_once(&source, dir.path(), FAMILY, VERSION, NOW + 100).is_err());
+        assert!(
+            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, None, NOW + 100).is_err()
+        );
         let still_cached =
-            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 100).unwrap();
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 100).unwrap();
         assert_eq!(still_cached.threshold, -0.0412);
     }
 
@@ -729,7 +780,7 @@ mod tests {
         let mut active = None;
 
         // Initial apply persists manifest and tracks active_calibrated_at.
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW, &mut active);
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, None, NOW, &mut active);
         assert!(matches!(
             act,
             SyncAction::Apply {
@@ -747,6 +798,7 @@ mod tests {
             dir.path(),
             FAMILY,
             VERSION,
+            None,
             before_expiry,
             &mut active,
         );
@@ -760,6 +812,7 @@ mod tests {
             dir.path(),
             FAMILY,
             VERSION,
+            None,
             after_expiry,
             &mut active,
         );
@@ -773,6 +826,7 @@ mod tests {
             dir.path(),
             FAMILY,
             VERSION,
+            None,
             after_expiry + 60,
             &mut active,
         );
@@ -782,7 +836,15 @@ mod tests {
         // Fresh manifest published later recovers cleanly.
         let fresh_ts = after_expiry + 120;
         *source.manifest.borrow_mut() = Some(signed_manifest(fresh_ts, -0.025));
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, fresh_ts, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            fresh_ts,
+            &mut active,
+        );
         assert!(matches!(
             act,
             SyncAction::Apply {
@@ -804,35 +866,75 @@ mod tests {
         let mut active = None;
 
         // Apply site threshold first.
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW, &mut active);
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, None, NOW, &mut active);
         assert!(matches!(act, SyncAction::Apply { .. }));
         assert!(threshold_manifest_path(dir.path()).exists());
 
         // Admin resets override on server -> HTTP 404 (None).
         *source.manifest.borrow_mut() = None;
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 60, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            NOW + 60,
+            &mut active,
+        );
         assert!(matches!(act, SyncAction::ResetToDefault { .. }));
         assert_eq!(active, None);
         assert!(!threshold_manifest_path(dir.path()).exists());
 
         // Subsequent 404 is a no-op (Keep).
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 120, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            NOW + 120,
+            &mut active,
+        );
         assert_eq!(act, SyncAction::Keep);
 
         // Anti-rollback: replaying the same or older manifest after a 404 must be rejected.
         *source.manifest.borrow_mut() = Some(signed_manifest(NOW, -0.0412));
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 180, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            NOW + 180,
+            &mut active,
+        );
         assert_eq!(act, SyncAction::Keep);
         assert_eq!(active, None);
 
         *source.manifest.borrow_mut() = Some(signed_manifest(NOW - 30, -0.0499));
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 180, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            NOW + 180,
+            &mut active,
+        );
         assert_eq!(act, SyncAction::Keep);
         assert_eq!(active, None);
 
         // A strictly newer manifest after a 404 still applies cleanly.
         *source.manifest.borrow_mut() = Some(signed_manifest(NOW + 240, -0.031));
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 240, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            NOW + 240,
+            &mut active,
+        );
         assert!(matches!(
             act,
             SyncAction::Apply { calibrated_at, .. } if calibrated_at == NOW + 240
@@ -849,7 +951,7 @@ mod tests {
         };
         let mut active = None;
 
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW, &mut active);
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, None, NOW, &mut active);
         assert!(matches!(act, SyncAction::Apply { .. }));
 
         // Server still serves the same manifest (`UpToDate`), now past 14-day TTL -> resets!
@@ -859,6 +961,7 @@ mod tests {
             dir.path(),
             FAMILY,
             VERSION,
+            None,
             after_expiry,
             &mut active,
         );
@@ -877,33 +980,55 @@ mod tests {
         let mut active = None;
 
         // Apply at NOW -> watermark is (NOW, revoked=false); startup reload accepts NOW.
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW, &mut active);
+        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, None, NOW, &mut active);
         assert!(matches!(act, SyncAction::Apply { .. }));
-        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 30).is_some());
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 30).is_some()
+        );
 
         // Overwrite cached manifest on disk with an older validly signed manifest -> rejected.
         let older_bytes = serde_json::to_vec(&signed_manifest(NOW - 60, -0.05)).unwrap();
         std::fs::write(threshold_manifest_path(dir.path()), &older_bytes).unwrap();
-        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 30).is_none());
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 30).is_none()
+        );
 
         // Restore NOW and trigger a 404 reset -> watermark becomes (NOW, revoked=true).
         let now_bytes = serde_json::to_vec(&signed_manifest(NOW, -0.0412)).unwrap();
         std::fs::write(threshold_manifest_path(dir.path()), &now_bytes).unwrap();
         *source.manifest.borrow_mut() = None;
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 60, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            NOW + 60,
+            &mut active,
+        );
         assert!(matches!(act, SyncAction::ResetToDefault { .. }));
         assert!(!threshold_manifest_path(dir.path()).exists());
 
         // Replaying the exact revoked manifest back onto disk before restart -> rejected.
         std::fs::write(threshold_manifest_path(dir.path()), &now_bytes).unwrap();
-        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 90).is_none());
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 90).is_none()
+        );
 
         // A strictly newer manifest applied afterwards clears revoked and reloads cleanly.
         *source.manifest.borrow_mut() = Some(signed_manifest(NOW + 120, -0.031));
-        let act = sync_threshold_step(&source, dir.path(), FAMILY, VERSION, NOW + 120, &mut active);
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            None,
+            NOW + 120,
+            &mut active,
+        );
         assert!(matches!(act, SyncAction::Apply { .. }));
         let reloaded =
-            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 150).unwrap();
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 150).unwrap();
         assert_eq!(reloaded.calibrated_at, NOW + 120);
         assert_eq!(reloaded.threshold, -0.031);
 
@@ -913,8 +1038,124 @@ mod tests {
             NOW + 120
         );
         std::fs::write(threshold_watermark_path(dir.path()), legacy_wm).unwrap();
-        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 150).is_some());
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 150).is_some()
+        );
         std::fs::write(threshold_manifest_path(dir.path()), &now_bytes).unwrap();
-        assert!(load_verified_cached_manifest(dir.path(), FAMILY, VERSION, NOW + 150).is_none());
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 150).is_none()
+        );
+    }
+
+    // ── Tenant pinning (`expected_tenant`) ─────────────────────────────────
+
+    const TENANT: &str = "tenant-test";
+
+    fn fake_source(manifest: SiteCalibrationManifest) -> FakeSource {
+        FakeSource {
+            uploaded: RefCell::new(Vec::new()),
+            manifest: RefCell::new(Some(manifest)),
+        }
+    }
+
+    #[test]
+    fn matching_tenant_is_accepted_on_fetch_and_on_cached_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fake_source(signed_manifest(NOW, -0.0412));
+
+        let outcome =
+            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, Some(TENANT), NOW).unwrap();
+        assert!(matches!(outcome, ThresholdOutcome::Applied { .. }));
+
+        let cached =
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, Some(TENANT), NOW + 60)
+                .expect("a manifest for this tenant loads from the cache");
+        assert_eq!(cached.tenant_id.as_deref(), Some(TENANT));
+    }
+
+    #[test]
+    fn mismatched_tenant_is_rejected_on_fetch_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fake_source(signed_manifest(NOW, -0.0412));
+
+        let err = poll_threshold_once(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            Some("tenant-other"),
+            NOW,
+        )
+        .expect_err("a manifest minted for another tenant must not apply");
+        assert!(format!("{err:#}").contains("tenant"), "{err:#}");
+        assert!(!threshold_manifest_path(dir.path()).exists());
+        assert!(!threshold_watermark_path(dir.path()).exists());
+
+        // Through the sync step: the threshold in force is kept, nothing is persisted.
+        let mut active = None;
+        let act = sync_threshold_step(
+            &source,
+            dir.path(),
+            FAMILY,
+            VERSION,
+            Some("tenant-other"),
+            NOW,
+            &mut active,
+        );
+        assert_eq!(act, SyncAction::Keep);
+        assert_eq!(active, None);
+        assert!(!threshold_manifest_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn mismatched_tenant_is_rejected_on_cached_load() {
+        let dir = tempfile::tempdir().unwrap();
+        // Cached while the host was unpinned (or pinned to the matching tenant).
+        let source = fake_source(signed_manifest(NOW, -0.0412));
+        poll_threshold_once(&source, dir.path(), FAMILY, VERSION, Some(TENANT), NOW).unwrap();
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, Some(TENANT), NOW + 60)
+                .is_some()
+        );
+
+        assert!(
+            load_verified_cached_manifest(
+                dir.path(),
+                FAMILY,
+                VERSION,
+                Some("tenant-other"),
+                NOW + 60
+            )
+            .is_none(),
+            "a cached manifest for another tenant must not be applied at startup"
+        );
+    }
+
+    #[test]
+    fn no_known_tenant_keeps_the_behaviour_before_the_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fake_source(signed_manifest(NOW, -0.0412));
+
+        // Live fetch: accepted whatever tenant the manifest names.
+        let outcome = poll_threshold_once(&source, dir.path(), FAMILY, VERSION, None, NOW).unwrap();
+        assert!(matches!(outcome, ThresholdOutcome::Applied { .. }));
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 60).is_some()
+        );
+
+        // A legacy v1 manifest (no tenant in it) from a server that predates the field.
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = signed_manifest(NOW, -0.0412);
+        manifest.schema_version = updater::ml_threshold::ML_THRESHOLD_LEGACY_SCHEMA_VERSION;
+        manifest.tenant_id = None;
+        manifest.sign(&updater::key::test_snapshot_key_pair());
+        let source = fake_source(manifest);
+        assert!(matches!(
+            poll_threshold_once(&source, dir.path(), FAMILY, VERSION, None, NOW).unwrap(),
+            ThresholdOutcome::Applied { .. }
+        ));
+        assert!(
+            load_verified_cached_manifest(dir.path(), FAMILY, VERSION, None, NOW + 60).is_some()
+        );
     }
 }
