@@ -7,6 +7,7 @@
 /// in preference order (newest primary first, older versions and legacy fallback after).
 #[cfg(target_os = "linux")]
 pub(crate) const MODEL_CANDIDATES: &[(&str, &str)] = &[
+    ("correlation-gbm-linux", "0.3.0"),
     ("correlation-gbm-linux", "0.2.0"),
     ("correlation-gbm-linux", "0.1.0"),
     ("correlation-iforest-linux", "0.1.0"),

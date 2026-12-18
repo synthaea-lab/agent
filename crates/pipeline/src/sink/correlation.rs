@@ -511,6 +511,7 @@ mod attribution_filter_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let candidates = &[
+            ("correlation-gbm-linux", "0.3.0"),
             ("correlation-gbm-linux", "0.2.0"),
             ("correlation-gbm-linux", "0.1.0"),
             ("correlation-iforest-linux", "0.1.0"),
@@ -539,5 +540,13 @@ mod attribution_filter_tests {
         let (family, version, found) = super::locate_model_dir_candidates(&[root], candidates);
         assert_eq!((family, version), ("correlation-gbm-linux", "0.2.0"));
         assert_eq!(found, gbm_v2);
+
+        // GBM 0.3.0 added -> prefers GBM 0.3.0 over GBM 0.2.0.
+        let gbm_v3 = root.join("correlation-gbm-linux").join("0.3.0");
+        std::fs::create_dir_all(&gbm_v3).unwrap();
+        std::fs::write(gbm_v3.join("model.onnx"), b"stub").unwrap();
+        let (family, version, found) = super::locate_model_dir_candidates(&[root], candidates);
+        assert_eq!((family, version), ("correlation-gbm-linux", "0.3.0"));
+        assert_eq!(found, gbm_v3);
     }
 }
