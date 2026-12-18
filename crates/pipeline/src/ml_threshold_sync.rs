@@ -439,8 +439,33 @@ fn jittered(interval: Duration) -> Duration {
     interval.mul_f64(0.9 + 0.2 * fraction)
 }
 
+fn apply_cached_threshold_for(
+    sink: &DetectionSink,
+    content_root: &Path,
+    model_family: &str,
+    model_version: &str,
+    now_secs: u64,
+) -> Option<u64> {
+    let cached =
+        load_verified_cached_manifest(content_root, model_family, model_version, now_secs)?;
+    #[allow(clippy::cast_possible_truncation)]
+    let threshold_f32 = cached.threshold as f32;
+    if sink.apply_ml_site_threshold_for(model_family, model_version, threshold_f32) {
+        tracing::info!(
+            model_family,
+            model_version,
+            calibrated_at = cached.calibrated_at,
+            threshold = cached.threshold,
+            "ml threshold sync: applied cached verified site threshold"
+        );
+        return Some(cached.calibrated_at);
+    }
+    None
+}
+
 /// Starts the per-site ML threshold sync thread when a `snapshot` verification key is
-/// embedded and the sink has an ML correlation scorer loaded.
+/// embedded. Follows live [`DetectionSink::ml_model_identity`] across `reload_content`
+/// swaps (including when a scorer is loaded after startup).
 pub fn spawn_if_enabled(
     client: Arc<TransportClient>,
     content_root: PathBuf,
@@ -450,30 +475,18 @@ pub fn spawn_if_enabled(
         tracing::info!("ml threshold sync: off, this build embeds no snapshot key");
         return;
     }
-    let Some((model_family, model_version)) = sink.ml_model_identity() else {
-        tracing::debug!("ml threshold sync: off, no ML correlation scorer loaded");
-        return;
-    };
 
     // Immediately apply any verified, non-expired cached threshold on startup.
-    let mut active_calibrated_at = None;
-    if let Some(cached) = load_verified_cached_manifest(
-        &content_root,
-        model_family,
-        model_version,
-        crate::clock::unix_now_secs(),
-    ) {
-        #[allow(clippy::cast_possible_truncation)]
-        let threshold_f32 = cached.threshold as f32;
-        if sink.apply_ml_site_threshold(threshold_f32) {
-            active_calibrated_at = Some(cached.calibrated_at);
-            tracing::info!(
-                calibrated_at = cached.calibrated_at,
-                threshold = cached.threshold,
-                "ml threshold sync: applied cached verified site threshold at startup"
-            );
-        }
-    }
+    let mut active_identity = sink.ml_model_identity();
+    let mut active_calibrated_at = active_identity.and_then(|(family, version)| {
+        apply_cached_threshold_for(
+            &sink,
+            &content_root,
+            family,
+            version,
+            crate::clock::unix_now_secs(),
+        )
+    });
 
     let interval = poll_interval(std::env::var(POLL_ENV).ok().as_deref());
     let spawned = std::thread::Builder::new()
@@ -481,51 +494,81 @@ pub fn spawn_if_enabled(
         .spawn(move || {
             std::thread::sleep(jittered(Duration::from_secs(30).min(interval)));
             loop {
-                let pending = sink.drain_ml_score_samples(MAX_UPLOAD_BATCH);
-                match upload_pending_scores(&*client, pending, model_family, model_version) {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        tracing::debug!(samples = n, "ml threshold sync: uploaded benign scores");
-                    }
-                    Err(e) => tracing::warn!(
-                        error = %format!("{e:#}"),
-                        "ml threshold sync: benign score upload failed"
-                    ),
+                let current_identity = sink.ml_model_identity();
+                if current_identity != active_identity {
+                    active_identity = current_identity;
+                    active_calibrated_at = active_identity.and_then(|(family, version)| {
+                        apply_cached_threshold_for(
+                            &sink,
+                            &content_root,
+                            family,
+                            version,
+                            crate::clock::unix_now_secs(),
+                        )
+                    });
                 }
 
-                match sync_threshold_step(
-                    &*client,
-                    &content_root,
-                    model_family,
-                    model_version,
-                    crate::clock::unix_now_secs(),
-                    &mut active_calibrated_at,
-                ) {
-                    SyncAction::Apply {
-                        calibrated_at,
-                        threshold,
-                        process_count,
-                        hosts_covered,
-                    } => {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let threshold_f32 = threshold as f32;
-                        sink.apply_ml_site_threshold(threshold_f32);
-                        tracing::info!(
+                if let Some((model_family, model_version)) = active_identity {
+                    let pending = sink.drain_ml_score_samples(MAX_UPLOAD_BATCH);
+                    match upload_pending_scores(&*client, pending, model_family, model_version) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            tracing::debug!(
+                                model_family,
+                                model_version,
+                                samples = n,
+                                "ml threshold sync: uploaded benign scores"
+                            );
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %format!("{e:#}"),
+                            "ml threshold sync: benign score upload failed"
+                        ),
+                    }
+
+                    match sync_threshold_step(
+                        &*client,
+                        &content_root,
+                        model_family,
+                        model_version,
+                        crate::clock::unix_now_secs(),
+                        &mut active_calibrated_at,
+                    ) {
+                        SyncAction::Apply {
                             calibrated_at,
                             threshold,
                             process_count,
                             hosts_covered,
-                            "ml threshold sync: applied new site threshold"
-                        );
+                        } => {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let threshold_f32 = threshold as f32;
+                            if sink.apply_ml_site_threshold_for(
+                                model_family,
+                                model_version,
+                                threshold_f32,
+                            ) {
+                                tracing::info!(
+                                    model_family,
+                                    model_version,
+                                    calibrated_at,
+                                    threshold,
+                                    process_count,
+                                    hosts_covered,
+                                    "ml threshold sync: applied new site threshold"
+                                );
+                            }
+                        }
+                        SyncAction::ResetToDefault { reason } => {
+                            sink.reset_ml_site_threshold();
+                            tracing::warn!(
+                                model_family,
+                                model_version,
+                                reason,
+                                "ml threshold sync: reverted to shipped default threshold"
+                            );
+                        }
+                        SyncAction::Keep => {}
                     }
-                    SyncAction::ResetToDefault { reason } => {
-                        sink.reset_ml_site_threshold();
-                        tracing::warn!(
-                            reason,
-                            "ml threshold sync: reverted to shipped default threshold"
-                        );
-                    }
-                    SyncAction::Keep => {}
                 }
 
                 std::thread::sleep(jittered(interval));

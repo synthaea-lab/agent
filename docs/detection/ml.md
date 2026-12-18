@@ -363,11 +363,13 @@ version it loaded):
   [`DetectionSink`](../../crates/pipeline/src/sink/correlation.rs) to `POST /api/ml/scores`.
 - **Signed threshold hot-reload:** polls `GET /api/ml/threshold`, verifies the Ed25519
   [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs) (`schema_version: 2`
-  with tenant-bound `tenant_id`, accepting legacy v1 without `tenant_id` during rolling upgrades),
-  model match, safety bounds (`[-0.5, 0.25]`), monotonicity, and 14-day TTL, persists
-  `<content_root>/ml/site-threshold.json` atomically alongside an anti-rollback watermark
-  (`site-threshold.watermark`), and hot-reloads the scorer's conformal threshold in place without
-  restarting the agent. On startup, `load_verified_cached_manifest` also checks
+  with tenant-bound `tenant_id`, accepting legacy v1 without `tenant_id` during rolling upgrades;
+  roll out v2-capable agents before enabling v2 signing on the server, since v1-only agents fail
+  closed to the shipped default on v2 manifests), model match, safety bounds (`[-0.5, 0.25]`),
+  monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json` atomically
+  alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the scorer's
+  conformal threshold in place without restarting the agent. On startup and after any
+  `reload_content` model identity change, `load_verified_cached_manifest` also checks
   `site-threshold.watermark` (rejecting older manifests and exact-timestamp replays marked
   `revoked`).
 - **Model hot-reload:** [`DetectionSink::reload_content`](../../crates/pipeline/src/sink/content.rs)

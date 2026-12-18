@@ -247,6 +247,36 @@ impl DetectionSink {
         true
     }
 
+    /// Hot-reloads the active ML correlation scorer's threshold only if the currently loaded
+    /// scorer still matches `(expected_family, expected_version)`, preventing a racing
+    /// `reload_content` from receiving a threshold calibrated for a different model version.
+    pub fn apply_ml_site_threshold_for(
+        &self,
+        expected_family: &str,
+        expected_version: &str,
+        threshold: f32,
+    ) -> bool {
+        let mut guard = self.ml_scorer.lock_recovering();
+        let Some(loaded) = guard.as_mut() else {
+            return false;
+        };
+        if loaded.family != expected_family || loaded.version != expected_version {
+            return false;
+        }
+        let previous = loaded.scorer.threshold();
+        if !loaded.scorer.set_threshold(threshold) {
+            return false;
+        }
+        tracing::info!(
+            model_family = expected_family,
+            model_version = expected_version,
+            previous_threshold = ?previous,
+            new_threshold = threshold,
+            "ML correlation scorer threshold hot-reloaded"
+        );
+        true
+    }
+
     /// Restores the active ML correlation scorer's threshold back to its shipped
     /// `default_threshold` (used when a per-site calibration manifest expires or is
     /// cleared by an administrator). Returns `true` if the threshold changed.
