@@ -14,7 +14,16 @@ use std::{
 use schema::Event;
 use workers::sync::LockExt as _;
 
-use super::{DetectionSink, entity_key, recording::Finding, response::crosses_kill_gate};
+use super::{
+    DetectionSink, content::Load, entity_key, recording::Finding, response::crosses_kill_gate,
+};
+
+/// Active ML correlation scorer bundled with the `(model_family, model_version)` loaded from disk.
+pub(super) struct LoadedMlScorer {
+    pub(super) family: &'static str,
+    pub(super) version: &'static str,
+    pub(super) scorer: ml::CorrelationScorer,
+}
 
 /// Why the ML correlation scorer could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -81,17 +90,17 @@ pub(super) fn locate_model_dir_candidates<'a>(
     (first_family, first_version, first_dir)
 }
 
-/// The ML correlation scorer of this platform and the `(family, version)` that was actually
-/// loaded, or `None` (logged) when it cannot be loaded: the agent then runs on the
-/// hand-calibrated features alone. Where it looks and why: `docs/detection/ml.md`, "Loading
-/// and degraded mode".
-pub(super) fn load_correlation_scorer(
-    model_root: &Path,
-) -> Option<(&'static str, &'static str, ml::CorrelationScorer)> {
+/// Loads the ML correlation scorer of this platform for `reload_content`, distinguishing
+/// an absent registry (`Load::Absent`) from a broken model (`Load::Failed`) so a live
+/// reload never tears down a working scorer on a corrupt file.
+pub(super) fn reload_correlation_scorer(model_root: &Path) -> Load<LoadedMlScorer> {
     let (family, version, model_dir) = locate_model_dir_candidates(
         &[model_root, Path::new("ml/registry")],
         crate::host::MODEL_CANDIDATES,
     );
+    if !model_dir.join("model.onnx").is_file() {
+        return Load::Absent;
+    }
     match try_load_scorer(&model_dir) {
         Ok(scorer) => {
             tracing::info!(
@@ -100,7 +109,11 @@ pub(super) fn load_correlation_scorer(
                 model_dir = %model_dir.display(),
                 "ML correlation scorer loaded"
             );
-            Some((family, version, scorer))
+            Load::Loaded(LoadedMlScorer {
+                family,
+                version,
+                scorer,
+            })
         }
         Err(e) => {
             tracing::warn!(
@@ -110,8 +123,32 @@ pub(super) fn load_correlation_scorer(
                 error = %e,
                 "ML correlation scorer unavailable — agent works without ML"
             );
+            Load::Failed
+        }
+    }
+}
+
+/// The ML correlation scorer of this platform and the `(family, version)` that was actually
+/// loaded, or `None` (logged) when it cannot be loaded: the agent then runs on the
+/// hand-calibrated features alone. Where it looks and why: `docs/detection/ml.md`, "Loading
+/// and degraded mode".
+pub(super) fn load_correlation_scorer(model_root: &Path) -> Option<LoadedMlScorer> {
+    match reload_correlation_scorer(model_root) {
+        Load::Loaded(loaded) => Some(loaded),
+        Load::Absent => {
+            let (family, version, model_dir) = locate_model_dir_candidates(
+                &[model_root, Path::new("ml/registry")],
+                crate::host::MODEL_CANDIDATES,
+            );
+            tracing::warn!(
+                model_family = family,
+                model_version = version,
+                model_dir = %model_dir.display(),
+                "ML correlation scorer unavailable (model.onnx not found) — agent works without ML"
+            );
             None
         }
+        Load::Failed => None,
     }
 }
 
@@ -178,25 +215,28 @@ impl DetectionSink {
     /// or `None` when no ML correlation scorer is loaded.
     #[must_use]
     pub fn ml_model_family(&self) -> Option<&'static str> {
-        self.ml_model_identity.map(|(family, _)| family)
+        self.ml_model_identity().map(|(family, _)| family)
     }
 
     /// Returns the `(model_family, model_version)` actually loaded on this sink,
     /// or `None` when no ML correlation scorer is loaded.
     #[must_use]
     pub fn ml_model_identity(&self) -> Option<(&'static str, &'static str)> {
-        self.ml_model_identity
+        self.ml_scorer
+            .lock_recovering()
+            .as_ref()
+            .map(|loaded| (loaded.family, loaded.version))
     }
 
     /// Hot-reloads the active ML correlation scorer's conformal decision threshold from a
     /// verified per-site calibration manifest. Returns `true` if updated.
     pub fn apply_ml_site_threshold(&self, threshold: f32) -> bool {
         let mut guard = self.ml_scorer.lock_recovering();
-        let Some(scorer) = guard.as_mut() else {
+        let Some(loaded) = guard.as_mut() else {
             return false;
         };
-        let previous = scorer.threshold();
-        if !scorer.set_threshold(threshold) {
+        let previous = loaded.scorer.threshold();
+        if !loaded.scorer.set_threshold(threshold) {
             return false;
         }
         tracing::info!(
@@ -212,16 +252,16 @@ impl DetectionSink {
     /// cleared by an administrator). Returns `true` if the threshold changed.
     pub fn reset_ml_site_threshold(&self) -> bool {
         let mut guard = self.ml_scorer.lock_recovering();
-        let Some(scorer) = guard.as_mut() else {
+        let Some(loaded) = guard.as_mut() else {
             return false;
         };
-        let previous = scorer.threshold();
-        if !scorer.reset_threshold_to_default() {
+        let previous = loaded.scorer.threshold();
+        if !loaded.scorer.reset_threshold_to_default() {
             return false;
         }
         tracing::warn!(
             previous_threshold = ?previous,
-            restored_threshold = ?scorer.default_threshold(),
+            restored_threshold = ?loaded.scorer.default_threshold(),
             "ML correlation scorer threshold reverted to shipped default"
         );
         true
@@ -305,10 +345,10 @@ impl DetectionSink {
 
         let pid = event.meta().pid;
         let generation = event.meta().process_generation;
-        let mut ml_explained: Option<ml::Score> = None;
-        if let Some(ref mut scorer) = *self.ml_scorer.lock_recovering()
+        let mut ml_explained: Option<(&'static str, &'static str, ml::Score)> = None;
+        if let Some(ref mut loaded) = *self.ml_scorer.lock_recovering()
             && self.ml_throttle.lock_recovering().should_score(event)
-            && let Some(raw_score) = ml_raw_score(scorer, &engine, pid, generation)
+            && let Some(raw_score) = ml_raw_score(&loaded.scorer, &engine, pid, generation)
         {
             // Collect per-process min score when no correlator rule alert fired on this event
             // so per-site calibration sees the true benign distribution (including its left tail).
@@ -316,10 +356,10 @@ impl DetectionSink {
                 self.record_benign_ml_score(pid, generation, raw_score);
             }
 
-            if scorer.threshold().is_none_or(|t| raw_score < t) {
+            if loaded.scorer.threshold().is_none_or(|t| raw_score < t) {
                 let evidence = MlEvidence {
                     score: raw_score,
-                    llr: scorer.score_to_llr_calibrated(raw_score),
+                    llr: loaded.scorer.score_to_llr_calibrated(raw_score),
                 };
                 match engine.update_belief_with_ml_and_alert(pid, generation, evidence.llr) {
                     Ok((terms, bayes_alert)) => {
@@ -353,15 +393,15 @@ impl DetectionSink {
                 // detection (at most once per process incarnation) with top-3 anomaly-driving
                 // feature attributions so analyst-facing detections are decoupled from the
                 // `BAYES` auto-kill gate.
-                if scorer.is_additive() {
+                if loaded.scorer.is_additive() {
                     let mut alerted = self.ml_alerted.lock_recovering();
                     if alerted.peek(&(pid, generation)).is_none()
                         && let Ok(Some(mut explained)) =
-                            scorer.score_explained(engine.bus(), pid, generation, 31)
+                            loaded.scorer.score_explained(engine.bus(), pid, generation, 31)
                     {
                         retain_anomalous_attributions(&mut explained.attributions, 3);
                         alerted.insert((pid, generation), ());
-                        ml_explained = Some(explained);
+                        ml_explained = Some((loaded.family, loaded.version, explained));
                     }
                 }
             }
@@ -370,7 +410,7 @@ impl DetectionSink {
         let shield = engine.kill_shield(pid, generation);
         drop(engine); // Unlock correlator before alert emission (log I/O).
 
-        if let Some(explained) = ml_explained {
+        if let Some((family, version, explained)) = ml_explained {
             let entity = entity_key(event.meta());
             let top: Vec<String> = explained
                 .attributions
@@ -383,9 +423,6 @@ impl DetectionSink {
                 explained.value,
                 top.join(", ")
             );
-            let (family, version) = self
-                .ml_model_identity
-                .unwrap_or((crate::host::MODEL_FAMILY, crate::host::MODEL_VERSION));
             let finding = Finding::ml_behavior(
                 &entity,
                 &message,
@@ -548,5 +585,33 @@ mod attribution_filter_tests {
         let (family, version, found) = super::locate_model_dir_candidates(&[root], candidates);
         assert_eq!((family, version), ("correlation-gbm-linux", "0.3.0"));
         assert_eq!(found, gbm_v3);
+    }
+
+    #[test]
+    fn reload_correlation_scorer_distinguishes_absent_loaded_and_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Empty root (no model.onnx) -> Absent (unless cwd has ml/registry, use isolated check
+        // by placing a corrupt model.onnx under the preferred candidate path first).
+        let (primary_family, primary_version) = crate::host::MODEL_CANDIDATES[0];
+        let dir = root.join(primary_family).join(primary_version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.onnx"), b"not a valid onnx model").unwrap();
+        assert!(matches!(
+            super::reload_correlation_scorer(root),
+            crate::sink::content::Load::Failed
+        ));
+
+        // Replace with a real valid ONNX fixture -> Loaded with exact identity.
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../ml/tests/fixtures/additive_gbm_tiny.onnx");
+        std::fs::copy(&fixture, dir.join("model.onnx")).unwrap();
+        match super::reload_correlation_scorer(root) {
+            crate::sink::content::Load::Loaded(loaded) => {
+                assert_eq!((loaded.family, loaded.version), (primary_family, primary_version));
+            }
+            _ => panic!("expected Load::Loaded for valid ONNX model"),
+        }
     }
 }

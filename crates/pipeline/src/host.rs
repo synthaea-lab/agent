@@ -21,11 +21,6 @@ pub(crate) const MODEL_CANDIDATES: &[(&str, &str)] = &[("correlation-iforest-win
 #[cfg(target_os = "macos")]
 pub(crate) const MODEL_CANDIDATES: &[(&str, &str)] = &[("correlation-iforest-macos", "0.1.0")];
 
-/// The primary ML correlation model family of this platform.
-pub(crate) const MODEL_FAMILY: &str = MODEL_CANDIDATES[0].0;
-/// The primary ML correlation model version of this platform.
-pub(crate) const MODEL_VERSION: &str = MODEL_CANDIDATES[0].1;
-
 /// Whether a signature verdict on an exec event means the certificate chain was verified.
 /// Only the Windows sensor verifies it; `codesign` and the Endpoint Security flags call
 /// ad-hoc signatures valid too.

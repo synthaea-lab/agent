@@ -17,8 +17,11 @@ use crate::{
     snapshot::{CLOCK_SKEW_TOLERANCE_SECS, is_expired},
 };
 
-/// Only `schema_version` accepted by this build.
-pub const ML_THRESHOLD_SCHEMA_VERSION: u32 = 1;
+/// Current `schema_version` for tenant-bound per-site ML threshold manifests.
+pub const ML_THRESHOLD_SCHEMA_VERSION: u32 = 2;
+
+/// Legacy `schema_version` accepted during rolling upgrades (no `tenant_id` field).
+pub const ML_THRESHOLD_LEGACY_SCHEMA_VERSION: u32 = 1;
 
 /// Only manifest `kind` accepted for per-site ML threshold manifests.
 pub const KIND_ML_SITE_THRESHOLD: &str = "ml-site-threshold";
@@ -57,6 +60,9 @@ pub struct SiteCalibrationManifest {
     pub schema_version: u32,
     /// Standard Base64 Ed25519 signature over [`Self::canonical_bytes`].
     pub signature: String,
+    /// Tenant this threshold was calibrated for (required on `schema_version == 2`, absent on v1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
     /// Decision-style threshold: scores strictly below this value are anomalous.
     pub threshold: f64,
 }
@@ -95,6 +101,9 @@ impl SiteCalibrationManifest {
         map.insert("process_count".into(), Value::from(self.process_count));
         map.insert("schema_version".into(), Value::from(self.schema_version));
         map.insert("signature".into(), Value::from(""));
+        if let Some(ref tenant_id) = self.tenant_id {
+            map.insert("tenant_id".into(), Value::from(tenant_id.as_str()));
+        }
         map.insert("threshold".into(), json_number_js(self.threshold));
         serde_json::to_vec_pretty(&Value::Object(map))
             .expect("canonical ML threshold manifest is always serializable")
@@ -124,7 +133,9 @@ impl SiteCalibrationManifest {
     ///
     /// Same as [`Self::verify_signature`].
     pub fn verify_signature_with(&self, key: Option<&[u8; 32]>) -> Result<(), UpdaterError> {
-        if self.schema_version != ML_THRESHOLD_SCHEMA_VERSION {
+        if self.schema_version != ML_THRESHOLD_SCHEMA_VERSION
+            && self.schema_version != ML_THRESHOLD_LEGACY_SCHEMA_VERSION
+        {
             return Err(UpdaterError::SchemaVersionUnsupported {
                 found: self.schema_version,
                 expected: ML_THRESHOLD_SCHEMA_VERSION,
@@ -165,6 +176,24 @@ impl SiteCalibrationManifest {
         Ok(())
     }
 
+    /// Ensures a `schema_version == 2` manifest targets `expected_tenant` (anti-cross-tenant replay).
+    /// Legacy v1 manifests carry no `tenant_id` and pass only when accepted during rolling upgrades.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpdaterError::SiteThresholdInvalid`] when a v2 manifest is missing or mismatches
+    /// `expected_tenant`.
+    pub fn check_tenant(&self, expected_tenant: &str) -> Result<(), UpdaterError> {
+        if self.schema_version == ML_THRESHOLD_SCHEMA_VERSION
+            && self.tenant_id.as_deref() != Some(expected_tenant)
+        {
+            return Err(UpdaterError::SiteThresholdInvalid(
+                "manifest tenant_id does not match enrolled tenant",
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks monotonicity against `in_force` and rejects timestamps beyond clock-skew tolerance.
     ///
     /// # Errors
@@ -195,6 +224,20 @@ impl SiteCalibrationManifest {
     }
 
     fn validate_semantics(&self) -> Result<(), UpdaterError> {
+        if self.schema_version == ML_THRESHOLD_SCHEMA_VERSION {
+            match self.tenant_id.as_deref() {
+                Some(t) if !t.is_empty() => {}
+                _ => {
+                    return Err(UpdaterError::SiteThresholdInvalid(
+                        "schema_version 2 manifest requires non-empty tenant_id",
+                    ));
+                }
+            }
+        } else if self.tenant_id.is_some() {
+            return Err(UpdaterError::SiteThresholdInvalid(
+                "legacy schema_version 1 manifest must not carry tenant_id",
+            ));
+        }
         if self.model_family.is_empty() || self.model_version.is_empty() {
             return Err(UpdaterError::SiteThresholdInvalid(
                 "empty model_family or model_version",
@@ -338,10 +381,11 @@ mod tests {
             hosts_covered: 3,
             kind: KIND_ML_SITE_THRESHOLD.into(),
             model_family: "correlation-gbm-linux".into(),
-            model_version: "0.1.0".into(),
+            model_version: "0.3.0".into(),
             process_count: 1200,
             schema_version: ML_THRESHOLD_SCHEMA_VERSION,
             signature: String::new(),
+            tenant_id: Some("tenant-alpha".into()),
             threshold: -0.0412,
         };
         m.sign(&test_snapshot_key_pair());
@@ -360,10 +404,11 @@ mod tests {
             "  \"hosts_covered\": 3,\n",
             "  \"kind\": \"ml-site-threshold\",\n",
             "  \"model_family\": \"correlation-gbm-linux\",\n",
-            "  \"model_version\": \"0.1.0\",\n",
+            "  \"model_version\": \"0.3.0\",\n",
             "  \"process_count\": 1200,\n",
-            "  \"schema_version\": 1,\n",
+            "  \"schema_version\": 2,\n",
             "  \"signature\": \"\",\n",
+            "  \"tenant_id\": \"tenant-alpha\",\n",
             "  \"threshold\": -0.0412\n",
             "}"
         );
@@ -371,10 +416,53 @@ mod tests {
     }
 
     #[test]
+    fn v2_enforces_tenant_id_and_v1_remains_verifiable_for_rolling_upgrades() {
+        let key_pair = test_snapshot_key_pair();
+        let pub_key: [u8; 32] = ring::signature::KeyPair::public_key(&key_pair)
+            .as_ref()
+            .try_into()
+            .unwrap();
+
+        let v2 = sample_manifest(NOW);
+        v2.verify_signature_with(Some(&pub_key)).unwrap();
+        v2.check_tenant("tenant-alpha").unwrap();
+        assert!(v2.check_tenant("tenant-beta").is_err());
+
+        // Tampering with tenant_id invalidates the signature.
+        let mut tampered = v2.clone();
+        tampered.tenant_id = Some("tenant-beta".into());
+        assert!(tampered.verify_signature_with(Some(&pub_key)).is_err());
+
+        // Missing tenant_id on v2 fails closed.
+        let mut missing_tenant = v2;
+        missing_tenant.tenant_id = None;
+        missing_tenant.sign(&key_pair);
+        assert!(missing_tenant.verify_signature_with(Some(&pub_key)).is_err());
+
+        // Legacy v1 manifest (no tenant_id) still verifies cleanly.
+        let mut v1 = SiteCalibrationManifest {
+            benign_baseline_rate: 1000.0,
+            calibrated_at: NOW,
+            fp_budget_per_endpoint_day: 5.0,
+            hosts_covered: 3,
+            kind: KIND_ML_SITE_THRESHOLD.into(),
+            model_family: "correlation-gbm-linux".into(),
+            model_version: "0.2.0".into(),
+            process_count: 1200,
+            schema_version: ML_THRESHOLD_LEGACY_SCHEMA_VERSION,
+            signature: String::new(),
+            tenant_id: None,
+            threshold: -0.025,
+        };
+        v1.sign(&key_pair);
+        v1.verify_signature_with(Some(&pub_key)).unwrap();
+    }
+
+    #[test]
     fn signed_manifest_verifies_and_rejects_tampering() {
         let m = sample_manifest(NOW);
         m.verify_signature().unwrap();
-        m.check_model("correlation-gbm-linux", "0.1.0").unwrap();
+        m.check_model("correlation-gbm-linux", "0.3.0").unwrap();
         m.check_freshness(None, NOW).unwrap();
         m.check_freshness(Some(NOW - 1), NOW).unwrap();
 

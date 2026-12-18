@@ -48,6 +48,7 @@ impl DetectionSink {
         );
 
         let common_set_loaded = load_common_set(&self.content_root);
+        let ml_loaded = super::correlation::reload_correlation_scorer(&self.model_root);
 
         // The replaced engines are dropped after the locks are released: a
         // `ScanQueue` joins its worker on drop, which must not stall capture.
@@ -72,6 +73,7 @@ impl DetectionSink {
         drop(old_yara);
 
         self.swap_common_set(common_set_loaded);
+        self.swap_ml_scorer(ml_loaded);
         self.ioc.reload(&self.content_root);
 
         // Same rules, same posture as the file scanner: absent unloads, broken keeps
@@ -104,6 +106,41 @@ impl DetectionSink {
         };
         drop(slot);
         drop(old);
+    }
+
+    /// Hot-swaps the ML correlation scorer under lock. Preserves any active per-site
+    /// threshold override when `(family, version)` is unchanged, and clears buffered
+    /// score/alert caches when the model identity changes or unloads so scores from
+    /// different model versions never mix. A broken model keeps the previous scorer alive.
+    fn swap_ml_scorer(&self, loaded: Load<super::correlation::LoadedMlScorer>) {
+        let mut slot = self.ml_scorer.lock_recovering();
+        let (old, identity_changed) = match loaded {
+            Load::Loaded(mut next) => {
+                let same_identity = slot
+                    .as_ref()
+                    .is_some_and(|prev| prev.family == next.family && prev.version == next.version);
+                if same_identity
+                    && let Some(prev) = slot.as_ref()
+                    && prev.scorer.threshold() != prev.scorer.default_threshold()
+                    && let Some(active) = prev.scorer.threshold()
+                {
+                    let _ = next.scorer.set_threshold(active);
+                }
+                (slot.replace(next), !same_identity)
+            }
+            Load::Absent => {
+                let had_one = slot.is_some();
+                (slot.take(), had_one)
+            }
+            Load::Failed => (None, false),
+        };
+        drop(slot);
+        drop(old);
+
+        if identity_changed {
+            *self.ml_alerted.lock_recovering() = store::BoundedMap::new(4096);
+            *self.ml_score_samples.lock_recovering() = store::BoundedMap::new(500);
+        }
     }
 
     /// Re-reads only the snapshot file, after the fetch loop wrote a new one: the

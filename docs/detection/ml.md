@@ -362,12 +362,19 @@ version it loaded):
 - **Score upload:** drains bounded batches of benign per-process minimum scores from
   [`DetectionSink`](../../crates/pipeline/src/sink/correlation.rs) to `POST /api/ml/scores`.
 - **Signed threshold hot-reload:** polls `GET /api/ml/threshold`, verifies the Ed25519
-  [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs), model match, safety bounds
-  (`[-0.5, 0.25]`), monotonicity, and 14-day TTL, persists `<content_root>/ml/site-threshold.json`
-  atomically alongside an anti-rollback watermark (`site-threshold.watermark`), and hot-reloads the
-  scorer's conformal threshold in place without restarting the agent. On startup,
-  `load_verified_cached_manifest` also checks `site-threshold.watermark` (rejecting older manifests
-  and exact-timestamp replays marked `revoked`).
+  [`SiteCalibrationManifest`](../../crates/updater/src/ml_threshold.rs) (`schema_version: 2`
+  with tenant-bound `tenant_id`, accepting legacy v1 without `tenant_id` during rolling upgrades),
+  model match, safety bounds (`[-0.5, 0.25]`), monotonicity, and 14-day TTL, persists
+  `<content_root>/ml/site-threshold.json` atomically alongside an anti-rollback watermark
+  (`site-threshold.watermark`), and hot-reloads the scorer's conformal threshold in place without
+  restarting the agent. On startup, `load_verified_cached_manifest` also checks
+  `site-threshold.watermark` (rejecting older manifests and exact-timestamp replays marked
+  `revoked`).
+- **Model hot-reload:** [`DetectionSink::reload_content`](../../crates/pipeline/src/sink/content.rs)
+  also reloads the T2 correlation scorer from `model_root` outside the capture lock (preserving an
+  active per-site threshold when `(model_family, model_version)` is unchanged, clearing score/alert
+  buffers when the model version changes, and keeping the previous scorer running if the new model
+  file is corrupt).
 - **Hot-expiry & admin reset:** if an active site threshold exceeds its 14-day TTL (even while
   offline) or the control plane responds with HTTP 404 (e.g. after an admin reset), the sync loop
   removes `site-threshold.json`, marks `site-threshold.watermark` as `revoked` at that timestamp

@@ -560,6 +560,7 @@ mod tests {
             process_count: 1200,
             schema_version: ML_THRESHOLD_SCHEMA_VERSION,
             signature: String::new(),
+            tenant_id: Some("tenant-test".into()),
             threshold,
         };
         m.sign(&updater::key::test_snapshot_key_pair());
