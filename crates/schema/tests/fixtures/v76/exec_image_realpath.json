@@ -1,0 +1,14 @@
+{
+  "type": "exec",
+  "meta": {
+    "pid": 5151,
+    "ppid": 5100,
+    "user": { "os": "unix", "uid": 1000, "gid": 1000 },
+    "timestamp_ns": 1756900000123456789,
+    "comm": "python"
+  },
+  "image_path": "/home/dev/venv/bin/python",
+  "cmdline": "/home/dev/venv/bin/python -m pip install requests",
+  "argv": ["/home/dev/venv/bin/python", "-m", "pip", "install", "requests"],
+  "image_realpath": "/usr/bin/python3.11"
+}

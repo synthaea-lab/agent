@@ -414,7 +414,7 @@ impl LinuxSensor {
         let mut ring_drop_report = tokio::time::interval(RING_DROP_REPORT_INTERVAL);
 
         tracing::info!(
-            "sensor-linux: listening for exec/open/connect/write/delete/rename/bind/chmod/chown/udp_send/udp_recv/dns_udp/listen/accept/socket_create/setxattr/removexattr/mount/signal/kernel_module/bpf/prctl/ptrace/process_vm_readv/process_vm_writev/memfd_create/identity_change/capset/namespace/rlimit events"
+            "sensor-linux: listening for exec/open/connect/write/delete/rename/bind/chmod/chown/udp_send/udp_recv/dns_udp/listen/accept/socket_create/setxattr/removexattr/mount/signal/kernel_module/bpf/prctl/ptrace/process_vm_readv/process_vm_writev/memfd_create/identity_change/capset/namespace/rlimit/symlink/link events"
         );
 
         let mut containers = ContainerResolver::new();
@@ -536,6 +536,7 @@ impl LinuxSensor {
                 guard = rings.memfd_create.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::MemfdCreateEvent| normalize::memfd_create(e, offset, containers.resolve(e.meta.cgroup_id)))?,
                 guard = rings.identity_change.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::IdentityChangeEvent| normalize::identity_change(e, offset, containers.resolve(e.meta.cgroup_id)))?,
                 guard = rings.capset.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::CapSetEvent| normalize::cap_set(e, offset, containers.resolve(e.meta.cgroup_id)))?,
+                guard = rings.file_link.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::FileLinkEvent| normalize::file_link(e, offset, containers.resolve(e.meta.cgroup_id)))?,
                 guard = rings.namespace.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::NamespaceEvent| normalize::namespace(e, offset, containers.resolve(e.meta.cgroup_id)))?,
                 // A caller in another pid namespace named a pid of its own: dropped (#529).
                 guard = rings.rlimit.readable_mut() => drain_wire(guard, sink, own_pid, |e: &wire::RlimitEvent| {

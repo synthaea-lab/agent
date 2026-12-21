@@ -476,12 +476,180 @@ fn matches_long_option(arg: &str, option: &str, allow_pacman_hookdir_abbrev: boo
         && PACMAN_HOOKDIR_OPTION.starts_with(name)
 }
 
+/// Basenames of the package managers that load plugins (`dnf` and `dnf5`, `dnf-3` where the
+/// Python one is installed under that name, and `yum`).
+const PLUGIN_LOADING_PACKAGE_MANAGERS: &[&str] = &["dnf", "dnf-3", "dnf4", "dnf5", "yum"];
+
+/// The `dnf.conf`/`yum.conf` options that say where plugins and their configuration are read
+/// from. `pluginpath` is a list of directories whose Python modules (dnf, yum) or shared objects
+/// (dnf5) run inside the package manager, as the user who runs it; `pluginconfpath` holds the
+/// per-plugin configuration, among it the commands `post-transaction-actions` and dnf5's
+/// `actions` plugin run.
+const PLUGIN_LOCATION_OPTIONS: &[&str] = &["pluginpath", "pluginconfpath"];
+
+/// The directories a distribution's own plugins are read from, which a command line may name
+/// without it meaning anything (a build tool pointing dnf at the defaults of a chroot is not
+/// one, but the defaults themselves are).
+const DISTRIBUTION_PLUGIN_DIRECTORIES: &[&str] = &[
+    "/etc/dnf/plugins",
+    "/etc/dnf/libdnf5-plugins",
+    "/etc/yum/pluginconf.d",
+    "/usr/lib/yum-plugins",
+    "/usr/share/yum-plugins",
+    "/usr/lib/libdnf5/plugins",
+    "/usr/lib64/libdnf5/plugins",
+    // dnf5's command plugins (`dnf5-plugins` package: `config-manager`, `copr`, ...), root-owned
+    // shared objects next to `libdnf5/plugins`; a live `--setopt=pluginpath=/usr/lib64/dnf5/plugins`
+    // on Fedora 43 raised Medium for the distribution's own directory.
+    "/usr/lib/dnf5/plugins",
+    "/usr/lib64/dnf5/plugins",
+];
+
+/// A plugin directory a dnf/yum command line sets with `--setopt=pluginpath=...` or
+/// `--setopt=pluginconfpath=...`: one directory of the list, not one of the distribution's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLocation {
+    /// `pluginpath` or `pluginconfpath`.
+    pub option: &'static str,
+    /// The directory, as written.
+    pub directory: String,
+}
+
+impl PluginLocation {
+    /// Whether the directory is one an unprivileged user can write into: a staging directory
+    /// (`/tmp`, `/var/tmp`, `/dev/shm`), a home directory, or a relative path (relative to a
+    /// working directory the event does not carry). What a plugin loaded from there runs is
+    /// not the distribution's.
+    #[must_use]
+    pub fn is_user_writable(&self) -> bool {
+        is_user_writable_directory(&self.directory)
+    }
+}
+
+/// Whether `directory` is a place an unprivileged user can put files, read lexically.
+fn is_user_writable_directory(directory: &str) -> bool {
+    if !directory.starts_with('/') || has_parent_component(directory) {
+        return true;
+    }
+    ["/tmp", "/var/tmp", "/dev/shm", "/home", "/root"]
+        .iter()
+        .any(|root| directory == *root || directory.starts_with(&format!("{root}/")))
+}
+
+/// Whether `directory` is a plugin directory of the distribution's own packages: one of
+/// [`DISTRIBUTION_PLUGIN_DIRECTORIES`], or the `dnf-plugins` directory of a Python 3 module tree
+/// (`/usr/lib/python3.14/site-packages/dnf-plugins`).
+fn is_distribution_plugin_directory(directory: &str) -> bool {
+    if has_parent_component(directory) || directory.contains("//") {
+        return false;
+    }
+    let trimmed = directory.trim_end_matches('/');
+    if DISTRIBUTION_PLUGIN_DIRECTORIES.contains(&trimmed) {
+        return true;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("/usr/lib/")
+        .or_else(|| trimmed.strip_prefix("/usr/lib64/"))
+    else {
+        return false;
+    };
+    let Some((python, tree)) = rest.split_once('/') else {
+        return false;
+    };
+    python.starts_with("python3")
+        && ["site-packages/dnf-plugins", "dist-packages/dnf-plugins"].contains(&tree)
+}
+
+/// The value of an option given as `--name=value` or as `--name value`, the second form
+/// consuming the next argument. `None` for any other argument.
+fn long_option_value<'a>(args: &'a [String], index: usize, name: &str) -> Option<&'a str> {
+    let arg = args.get(index)?;
+    if arg == name {
+        return args.get(index + 1).map(String::as_str);
+    }
+    arg.strip_prefix(name)?.strip_prefix('=')
+}
+
+/// The plugin directories the arguments of a dnf or yum run (after the program, case kept) set
+/// with `--setopt=pluginpath=DIR[,DIR]` or `--setopt=pluginconfpath=DIR` (also `--setopt DIR` as
+/// two arguments, a `main.` or repository prefix on the name, and a list of directories), minus
+/// the distribution's own ([`DISTRIBUTION_PLUGIN_DIRECTORIES`]). An empty value, which resets the
+/// option, names none. Used by the `rules` crate's command-line rule and, through
+/// [`argv_names_package_manager_hook`], by its package-install gate: a plugin the caller points
+/// at runs inside the package manager.
+#[must_use]
+pub fn package_manager_plugin_locations(args: &[String]) -> Vec<PluginLocation> {
+    let mut found = Vec::new();
+    for index in 0..args.len() {
+        let Some(setting) = long_option_value(args, index, "--setopt") else {
+            continue;
+        };
+        let Some((name, value)) = setting.split_once('=') else {
+            continue;
+        };
+        let name = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+        let Some(option) = PLUGIN_LOCATION_OPTIONS
+            .iter()
+            .find(|option| **option == name)
+        else {
+            continue;
+        };
+        for directory in value
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|directory| !directory.is_empty())
+        {
+            if !is_distribution_plugin_directory(directory) {
+                found.push(PluginLocation {
+                    option,
+                    directory: directory.to_string(),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The configuration file a dnf or yum run is told to read instead of `dnf.conf`: `-c FILE`,
+/// `-cFILE`, `--config FILE` or `--config=FILE`. A file there can set `pluginpath`,
+/// `pluginconfpath` and `plugins`, so one an unprivileged user can write is a plugin directory of
+/// theirs by another name ([`PluginLocation::is_user_writable`]'s places).
+#[must_use]
+pub fn package_manager_config_file(args: &[String]) -> Option<&str> {
+    (0..args.len()).find_map(|index| {
+        let arg = args[index].as_str();
+        if let Some(file) = long_option_value(args, index, "--config") {
+            return Some(file);
+        }
+        if arg == "-c" {
+            return args.get(index + 1).map(String::as_str);
+        }
+        arg.strip_prefix("-c")
+            .filter(|file| !file.is_empty() && !arg.starts_with("--"))
+    })
+}
+
+/// Whether `directory`, a config file or plugin directory named on a command line, is one an
+/// unprivileged user can write into ([`PluginLocation::is_user_writable`]).
+#[must_use]
+pub fn is_user_writable_path(path: &str) -> bool {
+    is_user_writable_directory(path)
+}
+
+/// Whether `name`, a lowercase program basename, is a package manager that loads plugins.
+#[must_use]
+pub fn is_plugin_loading_package_manager(name: &str) -> bool {
+    PLUGIN_LOADING_PACKAGE_MANAGERS.contains(&name)
+}
+
 /// Whether the exec of the package manager `image` with the arguments `args` (after the
 /// program, case kept) is given a command or hook file to run on the command line: a dpkg
 /// `--pre-invoke`, `--post-invoke` or `--status-logger`, an rpm `--eval`, `--define`,
 /// `--predefine`, `--macros`, `--load`, `--rcfile`, `--pipe`, `-E` or `-D` (including grouped
 /// short flags such as `-vE` or `-qE`), or a pacman `--hookdir` (including `getopt_long`
-/// prefixes `--hook`..`--hookdir`) or `--config`. What such a package manager runs is the
+/// prefixes `--hook`..`--hookdir`) or `--config`, or a dnf, dnf5 or yum told where its plugins
+/// are with `--setopt=pluginpath=` or `--setopt=pluginconfpath=` to a directory that is not the
+/// distribution's ([`package_manager_plugin_locations`]; a `-c`/`--config` file is not one, build
+/// tools pass it for their own chroot). What such a package manager runs is the
 /// caller's, not a package's, so the `rules` crate's persistence gate does not exempt it.
 /// Matched on the image basename, like [`image_is_package_manager`].
 #[must_use]
@@ -491,6 +659,9 @@ pub fn argv_names_package_manager_hook(image: Option<&str>, args: &[String]) -> 
     };
     let lower = path.to_ascii_lowercase();
     let basename = file_name(&lower);
+    if is_plugin_loading_package_manager(basename) {
+        return !package_manager_plugin_locations(args).is_empty();
+    }
     let (long, short): (&[&str], &[u8]) = match basename {
         "dpkg" => (DPKG_HOOK_OPTIONS, &[]),
         "rpm" => (RPM_HOOK_LONG_OPTIONS, RPM_HOOK_SHORT_FLAGS),
@@ -929,8 +1100,9 @@ mod login_session_tests {
 #[cfg(test)]
 mod package_manager_tests {
     use super::{
-        argv_names_package_manager_hook, image_is_apt_front_end, image_is_apt_method,
-        image_is_os_package_installer, image_is_package_manager,
+        PluginLocation, argv_names_package_manager_hook, image_is_apt_front_end,
+        image_is_apt_method, image_is_os_package_installer, image_is_package_manager,
+        package_manager_config_file, package_manager_plugin_locations,
     };
 
     fn args(words: &[&str]) -> Vec<String> {
@@ -1002,6 +1174,179 @@ mod package_manager_tests {
                 !argv_names_package_manager_hook(Some(image), &args(words)),
                 "{words:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dnf_or_yum_pointed_at_a_plugin_directory_is_a_hook() {
+        for (image, words) in [
+            (
+                "/usr/bin/dnf",
+                &["--setopt=pluginpath=/tmp/p", "check-update"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["--setopt", "pluginpath=/tmp/p", "install", "x"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["install", "--setopt=pluginconfpath=/var/tmp/c", "x"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=main.pluginpath=/home/u/p", "upgrade"][..],
+            ),
+            (
+                "/usr/bin/yum",
+                &["--setopt=PluginPath=/dev/shm/p", "update"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["--setopt=pluginpath=/usr/lib/ok,/tmp/p", "up"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["--setopt=pluginpath=relative/dir", "up"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["--setopt=pluginpath=/opt/vendor-plugins", "up"][..],
+            ),
+            // Only the exact system directories are the distribution's: a look-alike, a
+            // sibling, a `..` out of one, a local prefix and a copy under a home are not.
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/usr/lib64/dnf5/plugins-evil", "up"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/usr/lib64/dnf5/plugins/../../../../tmp/p"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/usr/local/lib64/dnf5/plugins", "up"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/home/u/usr/lib64/dnf5/plugins", "up"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/usr/lib64/dnf5/plugins//x", "up"][..],
+            ),
+        ] {
+            assert!(
+                argv_names_package_manager_hook(Some(image), &args(words)),
+                "{image} {words:?}"
+            );
+        }
+        for (image, words) in [
+            ("/usr/bin/dnf", &["install", "-y", "bash"][..]),
+            (
+                "/usr/bin/dnf",
+                &["--setopt=keepcache=1", "install", "bash"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["--setopt=pluginpath=", "install", "bash"][..],
+            ),
+            ("/usr/bin/dnf", &["--setopt=pluginpathx=/tmp/p"][..]),
+            (
+                "/usr/bin/dnf",
+                &["--setopt=pluginpath=/etc/dnf/plugins"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["--setopt=pluginpath=/usr/lib/python3.14/site-packages/dnf-plugins"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginconfpath=/etc/dnf/libdnf5-plugins/"][..],
+            ),
+            // dnf5's own plugin directories (Fedora 43 live test, 2026-12-21).
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/usr/lib64/dnf5/plugins", "up"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/usr/lib/dnf5/plugins/", "up"][..],
+            ),
+            (
+                "/usr/bin/dnf5",
+                &["--setopt=pluginpath=/usr/lib64/libdnf5/plugins,/usr/lib64/dnf5/plugins"][..],
+            ),
+            // A build tool's own configuration file is not a plugin directory.
+            (
+                "/usr/bin/dnf",
+                &["-c", "/tmp/mock-dnf.conf", "install", "bash"][..],
+            ),
+            (
+                "/usr/bin/dnf",
+                &["--config=/tmp/mock-dnf.conf", "install", "bash"][..],
+            ),
+            // Not a plugin-loading package manager.
+            ("/usr/bin/zypper", &["--setopt=pluginpath=/tmp/p"][..]),
+            ("/usr/bin/rpm", &["--setopt=pluginpath=/tmp/p", "-qa"][..]),
+        ] {
+            assert!(
+                !argv_names_package_manager_hook(Some(image), &args(words)),
+                "{image} {words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plugin_locations_of_a_command_line_are_listed_one_by_one() {
+        let locations = package_manager_plugin_locations(&args(&[
+            "--setopt=pluginpath=/etc/dnf/plugins,/tmp/a /home/u/b",
+            "--setopt=updates.pluginconfpath=/tmp/c",
+            "--setopt=pluginpath=",
+        ]));
+        let found: Vec<(&str, &str)> = locations
+            .iter()
+            .map(|l| (l.option, l.directory.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("pluginpath", "/tmp/a"),
+                ("pluginpath", "/home/u/b"),
+                ("pluginconfpath", "/tmp/c"),
+            ]
+        );
+        assert!(locations.iter().all(PluginLocation::is_user_writable));
+        assert!(
+            !PluginLocation {
+                option: "pluginpath",
+                directory: "/opt/vendor".into()
+            }
+            .is_user_writable()
+        );
+    }
+
+    #[test]
+    fn a_dnf_config_file_is_read_in_every_spelling() {
+        for words in [
+            &["-c", "/tmp/x.conf", "up"][..],
+            &["-c/tmp/x.conf", "up"][..],
+            &["--config", "/tmp/x.conf", "up"][..],
+            &["--config=/tmp/x.conf", "up"][..],
+            &["up", "--config=/tmp/x.conf"][..],
+        ] {
+            assert_eq!(
+                package_manager_config_file(&args(words)),
+                Some("/tmp/x.conf"),
+                "{words:?}"
+            );
+        }
+        for words in [
+            &["up", "-C"][..],
+            &["--configx=/tmp/x.conf"][..],
+            &["-y", "install", "cairo"][..],
+            &["-c"][..],
+        ] {
+            assert_eq!(package_manager_config_file(&args(words)), None, "{words:?}");
         }
     }
 

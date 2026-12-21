@@ -1,0 +1,14 @@
+{
+  "type": "file_link",
+  "meta": {
+    "pid": 7005,
+    "ppid": 7000,
+    "user": { "os": "unix", "uid": 1000, "gid": 1000 },
+    "timestamp_ns": 1756900014000000000,
+    "comm": "ln"
+  },
+  "kind": "symlink",
+  "target": "/etc/shadow",
+  "link_path": "/tmp/.x",
+  "executable_path": "/usr/bin/ln"
+}

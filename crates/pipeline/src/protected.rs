@@ -79,11 +79,13 @@ fn absolute_or_given(path: &Path) -> PathBuf {
 }
 
 /// Wraps an inner [`EventSink`]: every event is forwarded unchanged, but a
-/// [`Event::FileOpen`], [`Event::FileDelete`], or [`Event::FileRename`] touching one
-/// of `protected`'s paths from any pid other than this process's own fires a real
+/// [`Event::FileOpen`], [`Event::FileDelete`], [`Event::FileRename`] or [`Event::FileLink`]
+/// touching one of `protected`'s paths from any pid other than this process's own fires a real
 /// alert through `sink`, the same `alerts.ndjson` path a rule/correlator/Sigma
-/// finding uses — a write-intent open, an outright delete, or a rename on either
-/// side (the resource moved away, or some other file swapped in at its path).
+/// finding uses — a write-intent open, an outright delete, a rename on either
+/// side (the resource moved away, or some other file swapped in at its path, an
+/// exchange included), or a link at the path or to it (a second name the guard
+/// would never see written through).
 pub struct ProtectedResourceGuard<S> {
     inner: S,
     own_pid: u32,
@@ -146,11 +148,38 @@ impl<S: EventSink> EventSink for ProtectedResourceGuard<S> {
                     .iter()
                     .any(|p| matches_protected(p, &ren.new_path)))
         {
+            let what = if ren.exchange { "exchanged" } else { "renamed" };
             self.sink.emit(
                 "T1562",
                 &format!(
-                    "pid {} (`{}`) renamed protected agent resource {} -> {}",
+                    "pid {} (`{}`) {what} protected agent resource {} -> {}",
                     ren.meta.pid, ren.meta.comm, ren.old_path, ren.new_path
+                ),
+            );
+        } else if let Event::FileLink(ref link) = event
+            && link.meta.pid != self.own_pid
+            && self.protected.iter().any(|p| {
+                matches_protected(p, &link.link_path)
+                    || link
+                        .resolved_target()
+                        .is_some_and(|target| matches_protected(p, &target))
+            })
+        {
+            // A second name for a protected file is a way past this guard: a write through it
+            // reports the new name, which no protected path matches. A link made at a protected
+            // path replaces the resource with whatever it points at.
+            self.sink.emit(
+                "T1562",
+                &format!(
+                    "pid {} (`{}`) made a {} on a protected agent resource: {} -> {}",
+                    link.meta.pid,
+                    link.meta.comm,
+                    match link.kind {
+                        schema::LinkKind::Symlink => "symlink",
+                        schema::LinkKind::Hardlink => "hard link",
+                    },
+                    link.link_path,
+                    link.target
                 ),
             );
         }
@@ -217,6 +246,7 @@ mod tests {
             },
             old_path: old_path.to_string(),
             new_path: new_path.to_string(),
+            exchange: false,
             executable_path: None,
         })
     }
@@ -502,6 +532,112 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&alerts_dir);
+    }
+
+    fn link_event(pid: u32, kind: schema::LinkKind, target: &str, link_path: &str) -> Event {
+        Event::FileLink(schema::FileLinkEvent {
+            meta: schema::EventMeta {
+                pid,
+                ppid: 1,
+                comm: "ln".to_string(),
+                ..schema::fixtures::meta()
+            },
+            kind,
+            target: target.to_string(),
+            link_path: link_path.to_string(),
+            ..schema::fixtures::file_link()
+        })
+    }
+
+    /// Runs `events` through a guard over the default protected set and returns what reached
+    /// `alerts.ndjson`, under a directory named after `name`.
+    fn guard_alerts(name: &str, events: Vec<Event>) -> String {
+        let alerts_dir =
+            std::env::temp_dir().join(format!("protected-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&alerts_dir).unwrap();
+        let alerts = alerts_dir.join("alerts.ndjson");
+        let events_file = alerts_dir.join("events.jsonl");
+        let guard = ProtectedResourceGuard::new(
+            CountingSink(Arc::new(AtomicUsize::new(0))),
+            protected_paths(&alerts, Some(&events_file), config()),
+            sink_logging_in(&alerts_dir),
+        );
+        for event in events {
+            guard.on_event(event);
+        }
+        let written = std::fs::read_to_string(&alerts).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&alerts_dir);
+        written
+    }
+
+    #[test]
+    fn a_foreign_hard_link_or_symlink_to_a_protected_resource_fires_an_alert() {
+        // A write through the new name reports the new name, which no protected path matches:
+        // the link is the one event that names the protected file.
+        for kind in [schema::LinkKind::Hardlink, schema::LinkKind::Symlink] {
+            let written = guard_alerts(
+                "link-to",
+                vec![link_event(
+                    9999,
+                    kind,
+                    "/etc/synthaea/agent.toml",
+                    "/tmp/agent.toml",
+                )],
+            );
+            assert!(written.contains("T1562"), "{kind:?}: {written}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_link_made_at_a_protected_path_fires_an_alert() {
+        let written = guard_alerts(
+            "link-at",
+            vec![link_event(
+                9999,
+                schema::LinkKind::Symlink,
+                "/tmp/evil.toml",
+                "/etc/synthaea/agent.toml",
+            )],
+        );
+        assert!(written.contains("T1562"), "{written}");
+    }
+
+    #[test]
+    fn a_link_between_unprotected_paths_and_the_agents_own_links_never_alert() {
+        let written = guard_alerts(
+            "link-quiet",
+            vec![
+                link_event(
+                    9999,
+                    schema::LinkKind::Symlink,
+                    "/usr/bin/python3",
+                    "/tmp/py",
+                ),
+                link_event(
+                    std::process::id(),
+                    schema::LinkKind::Symlink,
+                    "/etc/synthaea/agent.toml",
+                    "/tmp/agent.toml",
+                ),
+            ],
+        );
+        assert!(!written.contains("T1562"), "{written}");
+    }
+
+    #[test]
+    fn a_foreign_rename_exchange_of_a_protected_resource_is_reported_as_an_exchange() {
+        let exchange = Event::FileRename(schema::FileRenameEvent {
+            exchange: true,
+            ..match rename_event(9999, "evil", "/tmp/evil.toml", "/etc/synthaea/agent.toml") {
+                Event::FileRename(rename) => rename,
+                _ => unreachable!(),
+            }
+        });
+        let written = guard_alerts("exchange", vec![exchange]);
+        assert!(
+            written.contains("exchanged protected agent resource"),
+            "{written}"
+        );
     }
 
     #[test]

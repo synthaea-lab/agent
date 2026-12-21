@@ -32,7 +32,7 @@ pub(super) const CANARY_RULE_ID: &str = "DECEPTION-CANARY";
 type CanaryKey = (PathBuf, u32, Option<u64>);
 
 /// Whether a repeat of this touch may be absorbed by the cooldown. Only a read open may: a
-/// delete, a rename or a write-intent open ([`rules::has_write_intent`], which counts
+/// delete, a rename, a link or a write-intent open ([`rules::has_write_intent`], which counts
 /// `O_TRUNC`: `O_RDONLY | O_TRUNC` empties the file) is the destructive touch an encryptor
 /// makes after reading, and absorbing it behind the first open would hide the one finding an
 /// analyst needs. Those always raise a detection (bounded by the number of canaries).
@@ -181,6 +181,7 @@ impl CanaryGate {
                 | Event::FileOpen(_)
                 | Event::FileDelete(_)
                 | Event::FileRename(_)
+                | Event::FileLink(_)
                 | Event::FileSetTime(_)
                 | Event::RawVolumeOpen(_)
         ) {
@@ -375,7 +376,7 @@ impl CanaryGate {
         } else {
             TouchOutcome::Raise {
                 message: format!(
-                    "canary file touched: {} ({:?}) by pid {} ({})",
+                    "canary file touched: {} ({}) by pid {} ({})",
                     hit.canary.path.display(),
                     hit.touch,
                     hit.pid,

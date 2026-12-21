@@ -2,7 +2,7 @@
 //! service, account, systemd unit or launch item being created.
 
 use schema::{
-    BpfEvent, FLAG_PERSISTENCE_ACCOUNT_ARTIFACT, FLAG_PERSISTENCE_ARTIFACT,
+    BpfEvent, ExecEvent, FLAG_PERSISTENCE_ACCOUNT_ARTIFACT, FLAG_PERSISTENCE_ARTIFACT,
     FLAG_PERSISTENCE_BTM_ARTIFACT, FLAG_PERSISTENCE_SYSTEMD_ARTIFACT,
     FLAG_PERSISTENCE_TASK_ACTION_UNKNOWN, FLAG_PERSISTENCE_TASK_ARTIFACT,
     FLAG_PERSISTENCE_TASK_UPDATE_ARTIFACT, FileOpenEvent, FileRenameEvent, KernelModuleAction,
@@ -150,7 +150,95 @@ const PERSISTENCE_PATH_PATTERNS: &[(&str, &str)] = &[
     // pacman's alpm hook directories: `/etc/pacman.d/hooks/` and `/usr/share/libalpm/hooks/`.
     (INSTALLER_PACKAGES, "/etc/pacman.d/hooks/"),
     (INSTALLER_PACKAGES, "/libalpm/hooks/"),
+    // dnf, dnf5 and yum plugins, which run inside the package manager as root on every
+    // transaction (the nightly `dnf-makecache` and `dnf-automatic` timers included). Their
+    // configuration: dnf's `/etc/dnf/plugins/` (also the `post-transaction-actions.d/` whose
+    // `.action` files name a command per transaction), dnf5's `/etc/dnf/libdnf5-plugins/`
+    // (the `actions.d/` of its `actions` plugin) and yum's `/etc/yum/pluginconf.d/` and
+    // `/etc/yum/post-actions/`; the main files, which hold `pluginpath`, `pluginconfpath` and
+    // `plugins`: `/etc/dnf/dnf.conf`, `/etc/dnf/libdnf5.conf.d/` and `/etc/yum.conf`. And the code
+    // they load: the Python modules of `…/site-packages/dnf-plugins/` and yum's
+    // `/usr/lib/yum-plugins/`, the shared objects of dnf5's `…/libdnf5/plugins/` and
+    // `…/dnf5/plugins/`. A package's own plugin files are written under rpm's lineage, which
+    // `RuleState` exempts, like the APT and rpm entries above; an administrator's edit of
+    // `dnf.conf` (a proxy, a mirror option) is reported, like an edit of `/etc/apt/apt.conf`.
+    (INSTALLER_PACKAGES, "/etc/dnf/plugins/"),
+    (INSTALLER_PACKAGES, "/etc/dnf/libdnf5-plugins/"),
+    (INSTALLER_PACKAGES, "/etc/dnf/libdnf5.conf.d/"),
+    (INSTALLER_PACKAGES, "/etc/dnf/dnf.conf"),
+    (INSTALLER_PACKAGES, "/etc/yum/pluginconf.d/"),
+    (INSTALLER_PACKAGES, "/etc/yum/post-actions/"),
+    (INSTALLER_PACKAGES, "/etc/yum.conf"),
+    (INSTALLER_PACKAGES, "/dnf-plugins/"),
+    (INSTALLER_PACKAGES, "/yum-plugins/"),
+    (INSTALLER_PACKAGES, "/libdnf5/plugins/"),
+    (INSTALLER_PACKAGES, "/dnf5/plugins/"),
 ];
+
+/// A dnf, dnf5 or yum run told where its plugins are (`--setopt=pluginpath=DIR`,
+/// `--setopt=pluginconfpath=DIR`), or to read a configuration file an unprivileged user can write
+/// (`-c /tmp/x.conf`, which can set the same options). Every Python module or shared object in
+/// the directory runs inside the package manager, as the user who runs it, which is root for an
+/// install or an update: code execution through a trusted, signed binary that writes nothing a
+/// path rule reads (T1546.016, like the plugin configuration files of `PERSISTENCE_PATH_PATTERNS`).
+///
+/// The program is read from the exec image (`dnf5`, `yum`), or, for the Python `dnf` and `yum`
+/// scripts, from the first argument the interpreter runs (`python3 /usr/bin/dnf …`). A directory
+/// of the distribution's own plugins (`policy::package_manager_plugin_locations` leaves them out) and
+/// an empty value are not reported; a directory an unprivileged user can write into, or a relative
+/// one, is High, any other is Medium (a build tool's private tree, a vendor's plugin directory).
+/// The configuration file is judged only by where it is: its content is not visible. Reported
+/// whoever runs it: the option is no use to an unprivileged user, so who uses it is the signal.
+#[must_use]
+pub(crate) fn check_package_manager_plugin_location(event: &ExecEvent) -> Option<Alert> {
+    let (manager, args) = plugin_loading_invocation(event)?;
+    let locations = policy::package_manager_plugin_locations(&args);
+    let config = policy::package_manager_config_file(&args)
+        .filter(|file| policy::is_user_writable_path(file));
+    let (severity, what) = if let Some(location) = locations.iter().find(|l| l.is_user_writable()) {
+        (
+            Severity::High,
+            format!("{}={}", location.option, location.directory),
+        )
+    } else if let Some(location) = locations.first() {
+        (
+            Severity::Medium,
+            format!("{}={}", location.option, location.directory),
+        )
+    } else {
+        (Severity::High, format!("a configuration file {}", config?))
+    };
+    Some(Alert {
+        technique: INSTALLER_PACKAGES,
+        severity,
+        message: format!(
+            "pid={} comm={}: {manager} run with a plugin location of the caller's choosing \
+             ({what}): what it holds runs inside the package manager: {}",
+            event.meta.pid, event.meta.comm, event.cmdline,
+        ),
+    })
+}
+
+/// The plugin-loading package manager an exec runs and its arguments (after the program, case
+/// kept): the image itself, or the script a Python interpreter is given (`/usr/bin/dnf-3` is a
+/// Python script, so its exec image is `python3`).
+fn plugin_loading_invocation(event: &ExecEvent) -> Option<(String, Vec<String>)> {
+    let program = crate::recon::program(event);
+    let args = crate::recon::args_cased(event);
+    if policy::is_plugin_loading_package_manager(&program) {
+        return Some((program, args));
+    }
+    if !program.starts_with("python") {
+        return None;
+    }
+    let script = args.iter().position(|arg| !arg.starts_with('-'))?;
+    let name = args[script]
+        .rsplit('/')
+        .next()
+        .unwrap_or(&args[script])
+        .to_ascii_lowercase();
+    policy::is_plugin_loading_package_manager(&name).then(|| (name, args[script + 1..].to_vec()))
+}
 
 const DYNAMIC_LINKER_HIJACKING: &str = "T1574.006";
 const PLUGGABLE_AUTHENTICATION_MODULES: &str = "T1556.003";
@@ -197,7 +285,7 @@ fn at_job_location(path: &str, unresolved: bool) -> Option<Option<(&'static str,
     })
 }
 
-const COMPROMISE_HOST_SOFTWARE_BINARY: &str = "T1554";
+pub(super) const COMPROMISE_HOST_SOFTWARE_BINARY: &str = "T1554";
 
 /// The directories of the programs the distribution ships, as path segments, with the form an
 /// alert shows. An intruder with root trojans a binary every user or service runs (`sshd`,
@@ -348,7 +436,7 @@ fn persistence_write_alert(
 /// Matches `path`, or `path + "/"` when `path` has no trailing slash so write-intent opens
 /// (such as `O_TMPFILE`) or renames targeting a watched directory itself (`/etc/cron.d`,
 /// `/etc/systemd/system`) are caught even though directory patterns end with `/`.
-fn persistence_location_or_dir(path: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn persistence_location_or_dir(path: &str) -> Option<(&'static str, &'static str)> {
     persistence_location(path).or_else(|| {
         (!path.ends_with('/'))
             .then(|| persistence_location(&format!("{path}/")))
@@ -1040,6 +1128,7 @@ mod persistence_lexical_path_tests {
             meta: meta(),
             old_path: "/tmp/staged".to_string(),
             new_path: "/etc/foo/../cron.d/evil".to_string(),
+            exchange: false,
             executable_path: None,
         };
         let alert = check_persistence_rename(&rename).expect("obfuscated rename must alert");
@@ -1050,6 +1139,7 @@ mod persistence_lexical_path_tests {
             meta: meta(),
             old_path: "/tmp/etc/cron.d/evil".to_string(),
             new_path: "/etc/cron.d/evil".to_string(),
+            exchange: false,
             executable_path: None,
         };
         assert!(
@@ -1074,6 +1164,7 @@ mod persistence_lexical_path_tests {
                 meta: meta(),
                 old_path: old_path.to_string(),
                 new_path: new_path.to_string(),
+                exchange: false,
                 executable_path: None,
             };
             assert!(
@@ -1087,6 +1178,7 @@ mod persistence_lexical_path_tests {
             meta: meta(),
             old_path: "/etc/cron.d/.job.tmp".to_string(),
             new_path: "/etc/cron.d/job".to_string(),
+            exchange: false,
             executable_path: None,
         };
         assert!(check_persistence_rename(&atomic_save).is_none());
@@ -1154,6 +1246,7 @@ mod persistence_lexical_path_tests {
             meta: meta(),
             old_path: "/tmp/staged".to_string(),
             new_path: padded.clone(),
+            exchange: false,
             executable_path: None,
         };
         let alert =

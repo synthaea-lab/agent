@@ -625,6 +625,113 @@ fn shadow_utils_stamping_other_files_or_untrusted_image_still_alerts() {
     );
 }
 
+// ── update-alternatives run by hand (Debian 13 and Ubuntu 26.04 live tests, 2026-12-21) ──
+//
+// `update-alternatives --install` stamps `/etc/alternatives/<name>` and the public link
+// (`/usr/local/bin/<name>`) through `utimensat`, outside any package manager's lineage. `comm` is
+// the kernel's 15-byte cut of the name.
+
+const ALTERNATIVES_COMM: &str = "update-alternat";
+const ALTERNATIVES: &str = "/usr/bin/update-alternatives";
+
+#[test]
+fn update_alternatives_stamping_its_links_is_silent() {
+    for image in [
+        ALTERNATIVES,
+        "/bin/update-alternatives",
+        "/usr/sbin/update-alternatives",
+        "/sbin/update-alternatives",
+    ] {
+        for path in [
+            "/etc/alternatives/ebg-test",
+            "/usr/local/bin/ebg-test",
+            "/usr/local/sbin/ebg-test",
+            "/usr/bin/ebg-test",
+            "/usr/sbin/ebg-test",
+            "/usr/share/man/man1/ebg-test.1.gz",
+            "/usr/share/man/fr/man1/ebg-test.1.gz",
+            "/usr/local/share/man/man1/ebg-test.1.gz",
+        ] {
+            assert!(
+                set_time_on_after_exec(ALTERNATIVES_COMM, image, path).is_empty(),
+                "{image} -> {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn update_alternatives_stamping_anything_else_still_alerts() {
+    // Not a link the tool manages: a log, a credential, a persistence file, a staging path, the
+    // directories themselves, a nested path below a binary directory, and a `..` that leaves one.
+    for path in [
+        "/var/log/auth.log",
+        "/etc/shadow",
+        "/etc/passwd",
+        "/etc/cron.d/job",
+        "/etc/systemd/system/x.service",
+        "/tmp/ebg-test",
+        "/etc/alternatives/",
+        "/etc/alternatives",
+        "/etc/alternatives/sub/ebg-test",
+        "/usr/bin/",
+        "/usr/bin/sub/ebg-test",
+        "/usr/bin/../../etc/shadow",
+        "/etc/alternatives/../shadow",
+        "/etc/alternatives/./ebg-test",
+        "/usr/local//bin/ebg-test",
+        "/usr/share/man/../../../etc/shadow",
+        "/usr/share/man/",
+        "/usr/share/man/man1/",
+        "/opt/bin/ebg-test",
+        "/home/u/.local/bin/ebg-test",
+        "/root/.bashrc",
+    ] {
+        assert_eq!(
+            set_time_on_after_exec(ALTERNATIVES_COMM, ALTERNATIVES, path).len(),
+            1,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_process_posing_as_update_alternatives_still_alerts_on_its_links() {
+    // A copy exec'd from /tmp or a local prefix, the system python3 or touch renamed with
+    // PR_SET_NAME, a `..` in the image path, and a basename that only starts like the real one.
+    for image in [
+        "/tmp/update-alternatives",
+        "/usr/../tmp/update-alternatives",
+        "/usr/local/bin/update-alternatives",
+        "/opt/x/update-alternatives",
+        "/usr/bin/python3",
+        "/usr/bin/touch",
+        "/usr/bin/update-alternatives-x",
+    ] {
+        for path in ["/etc/alternatives/ebg-test", "/usr/local/bin/ebg-test"] {
+            assert_eq!(
+                set_time_on_after_exec(ALTERNATIVES_COMM, image, path).len(),
+                1,
+                "{image} -> {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn update_alternatives_with_no_known_image_fails_closed() {
+    // The settled path: with no exec and no seed, `on_file_set_time` would hold the event back
+    // for an exec that may still be in flight.
+    let mut event = linux_event(ALTERNATIVES_COMM);
+    event.path = "/etc/alternatives/ebg-test".into();
+    assert_eq!(
+        crate::RuleState::new()
+            .on_file_set_time_settled(&event)
+            .len(),
+        1
+    );
+}
+
 // ── children of a package manager and Debian's initramfs builder (lab, 2026-12-03) ──
 //
 // A dpkg upgrade that rebuilt the initramfs on Debian 12 raised T1070.006 ×838: `tar` extracting

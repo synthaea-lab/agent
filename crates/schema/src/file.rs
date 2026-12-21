@@ -139,7 +139,9 @@ pub struct FileWriteEvent {
     pub fd: u32,
     /// The caller's requested byte count (`write(2)`'s `count` argument), read at
     /// syscall entry — not the syscall's return value, so a short write or a
-    /// failed call still reports the requested size.
+    /// failed call still reports the requested size. On Linux `pwrite64(2)` reports its
+    /// `count` the same way, and `writev(2)`, `pwritev(2)` and `pwritev2(2)` the sum of the
+    /// first 16 vector lengths (a lower bound for a longer vector).
     pub bytes_requested: u64,
 }
 
@@ -165,6 +167,16 @@ pub struct FileRenameEvent {
     pub old_path: String,
     /// Path after the rename.
     pub new_path: String,
+    /// `renameat2(2)` with `RENAME_EXCHANGE`: the two paths were **swapped**, not moved. What was
+    /// at `old_path` is now at `new_path` and what was at `new_path` is now at `old_path`, so
+    /// both paths are destinations: a rule that reads `new_path` alone as "where the file
+    /// landed" misses the second move (a payload staged in `/tmp` swapped over
+    /// `/etc/cron.d/x` shows `old_path = /tmp/x`, and the file now in `/tmp/x` is the cron
+    /// job it replaced). [`Self::swapped`] is the second move seen as an ordinary rename.
+    /// `false` on every other rename, on every other platform, and in an event written before
+    /// schema v76, which is why it is not serialized when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exchange: bool,
     /// The renaming process's own executable path (#459 part 1) — `None`
     /// when the sensor couldn't resolve it (see [`SCHEMA_VERSION`]'s v31
     /// changelog entry for the per-platform reasoning). Lets an
@@ -173,6 +185,90 @@ pub struct FileRenameEvent {
     /// of trusting `comm` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable_path: Option<String>,
+}
+
+impl FileRenameEvent {
+    /// The other half of a `RENAME_EXCHANGE` ([`Self::exchange`]), as the ordinary rename it
+    /// amounts to: the content of `new_path` moved to `old_path`. The paths are swapped and
+    /// `exchange` is cleared, so a rule written for a plain rename judges it unchanged. For an
+    /// event that is not an exchange it is the same swap, and is meaningless: callers test
+    /// [`Self::exchange`] first.
+    #[must_use]
+    pub fn swapped(&self) -> Self {
+        Self {
+            meta: self.meta.clone(),
+            old_path: self.new_path.clone(),
+            new_path: self.old_path.clone(),
+            exchange: false,
+            executable_path: self.executable_path.clone(),
+        }
+    }
+}
+
+/// Whether a link made a symbolic or a hard link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// `symlink(2)`/`symlinkat(2)`: a name holding a path string, resolved when it is followed.
+    Symlink,
+    /// `link(2)`/`linkat(2)`: a second name for the same inode.
+    Hardlink,
+}
+
+/// A new name for a file (Linux): `symlink(2)`, `symlinkat(2)`, `link(2)`, `linkat(2)`.
+///
+/// The way around every rule that reads the path a process opened: an `open` of `/tmp/x` reports
+/// `/tmp/x` and never the `/etc/shadow` behind it, so a credential read through a link is
+/// invisible to the open-based rules, and the sensor drops reads under `/tmp` altogether. The
+/// link's creation is the one event that names both ends. It is also how a persistence file or a
+/// system binary is made to be a file the attacker controls without ever writing to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLinkEvent {
+    /// The acting process; see [`EventMeta`].
+    pub meta: EventMeta,
+    /// Symbolic or hard link.
+    pub kind: LinkKind,
+    /// What the link refers to. For a symlink, the string stored in it, as written: it may be
+    /// relative, and then it is relative to the directory of `link_path`, not to the caller's
+    /// working directory (see [`Self::resolved_target`]). For a hard link, the existing file,
+    /// absolute when the sensor could resolve it.
+    pub target: String,
+    /// The new name, absolute when the sensor could resolve it.
+    pub link_path: String,
+    /// The creating process's own executable path, as on [`FileRenameEvent::executable_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+}
+
+impl FileLinkEvent {
+    /// The absolute path the link refers to, when it can be told from the event alone: an
+    /// absolute `target` as it is, a relative symlink `target` joined to the directory of
+    /// `link_path` (which is how the kernel resolves it). `None` for a relative target whose
+    /// link path is not absolute either (the sensor could not resolve the caller's directory),
+    /// and for a relative hard link target, which is relative to a directory the event does not
+    /// carry. The result is not normalised: `..` segments and `//` stay for the caller's
+    /// lexical pass.
+    #[must_use]
+    pub fn resolved_target(&self) -> Option<String> {
+        if self.target.starts_with('/') {
+            return Some(self.target.clone());
+        }
+        if self.kind != LinkKind::Symlink || self.target.is_empty() {
+            return None;
+        }
+        let below_root = self.link_path.strip_prefix('/')?;
+        // A link directly under `/` has the root as its directory.
+        Some(match below_root.rsplit_once('/') {
+            Some((dir, _name)) => format!("/{dir}/{}", self.target),
+            None => format!("/{}", self.target),
+        })
+    }
+}
+
+/// Serde helper: `skip_serializing_if` for a plain `bool`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Explicit `FileBasicInformation` timestamp request observed by the Windows minifilter.

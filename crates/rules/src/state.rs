@@ -1586,7 +1586,24 @@ impl RuleState {
     /// detection (deduplicated against GNU `mv`'s `RENAME_NOREPLACE` + `renameat2(0)` pair),
     /// MOTW / browser download tracking, control drop-ins, and mass-rename ransomware
     /// detection (T1486, issue #262 + #82's write-volume corroboration).
+    ///
+    /// A `RENAME_EXCHANGE` ([`FileRenameEvent::exchange`]) is two moves: what was at `old_path`
+    /// is now at `new_path` and the other way round. The landing rules (persistence path,
+    /// download mark, control drop-in) judge both, the second as the ordinary rename
+    /// [`FileRenameEvent::swapped`] gives; the mass-rename counters see the one call once.
     pub fn on_file_rename(&mut self, event: &FileRenameEvent) -> Vec<Alert> {
+        let mut alerts = self.on_rename_landing(event);
+        if event.exchange {
+            alerts.extend(self.on_rename_landing(&event.swapped()));
+        }
+        alerts.extend(self.impact.on_file_rename(event, &self.pid_image_path));
+        self.note_t1486(&event.meta, &mut alerts);
+        alerts
+    }
+
+    /// The rules of [`Self::on_file_rename`] that ask where a file landed: `new_path` is read as
+    /// the destination.
+    fn on_rename_landing(&mut self, event: &FileRenameEvent) -> Vec<Alert> {
         let mut alerts = Vec::new();
         if let Some(alert) = crate::stateless::check_persistence_rename(event) {
             let key = (
@@ -1611,8 +1628,28 @@ impl RuleState {
         self.downloads
             .on_browser_download_rename(event, &self.pid_image_path);
         self.control_dropins.on_file_rename(event);
-        alerts.extend(self.impact.on_file_rename(event, &self.pid_image_path));
-        self.note_t1486(&event.meta, &mut alerts);
+        alerts
+    }
+
+    /// To be called for every `FileLinkEvent` in the stream (schema v76): the stateless rules
+    /// ([`crate::evaluate_file_link`], a link to a credential file, a staging link to a
+    /// persistence file) and a link made into a persistence location or a system binary
+    /// directory with a target an unprivileged user wrote
+    /// ([`check_link_into_persistence`](crate::stateless::check_link_into_persistence)),
+    /// suppressed when the creator is a package manager or runs under one, exactly as
+    /// [`Self::check_persistence_write`] does for a write to the same place: dpkg and rpm make
+    /// links there on every upgrade, and a maintainer script (`dpkg → sh → update-alternatives`)
+    /// makes them from inside its tree.
+    pub fn on_file_link(&mut self, event: &schema::FileLinkEvent) -> Vec<Alert> {
+        let mut alerts = crate::stateless::evaluate_file_link(event);
+        if let Some(alert) = crate::stateless::check_link_into_persistence(event)
+            && !self.persistence_write_from_package_install((
+                event.meta.pid,
+                event.meta.process_generation,
+            ))
+        {
+            alerts.push(alert);
+        }
         alerts
     }
 

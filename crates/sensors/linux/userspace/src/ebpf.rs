@@ -27,7 +27,23 @@ pub const RAW_TRACEPOINTS: &[(&str, &str)] = &[
     ("raw_signal_generate", "signal_generate"),
     // `prlimit64(2)` on the same processes (#529): its own program, see [`PRLIMIT_PROGRAM`].
     (PRLIMIT_PROGRAM, "sys_enter"),
+    // `symlink`, `symlinkat`, `link` and `linkat`: its own program, see [`LINK_PROGRAM`].
+    (LINK_PROGRAM, "sys_enter"),
+    // `writev`, `pwritev` and `pwritev2`: its own program, see [`WRITEV_PROGRAM`].
+    (WRITEV_PROGRAM, "sys_enter"),
 ];
+
+/// The vectored writes, `writev(2)`, `pwritev(2)` and `pwritev2(2)`: a program of its own on
+/// `sys_enter`, like [`LINK_PROGRAM`], because adding up the `iovec` lengths is a loop of helper
+/// calls the inline router has no verifier budget for. It feeds the `write` ring; `pwrite64(2)`
+/// needs no program of its own (the routers send it to `write`'s handler). Always attached.
+pub const WRITEV_PROGRAM: &str = "raw_writev_enter";
+
+/// The link family, `symlink(2)`, `symlinkat(2)`, `link(2)` and `linkat(2)`: a program of its own
+/// on `sys_enter`, like [`PRLIMIT_PROGRAM`], because the routers cannot take another handler or
+/// another ring (the tail-call router is at the kernel's limit of 64 maps per program, and the
+/// inline one at the verifier's budget on 6.1). Always attached.
+pub const LINK_PROGRAM: &str = "raw_link_enter";
 
 /// `prlimit64(2)` setting a CPU or address-space limit on a security tool (#529): a program of
 /// its own on `sys_enter`, like [`DNS_UDP_PROGRAM`], because the routers cannot take it (the

@@ -194,6 +194,55 @@ const SHADOW_BACKUP_PATHS: &[&str] = &[
     "/etc/subgid-",
 ];
 
+/// Exact installed paths of dpkg's `update-alternatives` (usrmerge and not), which stamps the
+/// links it creates or replaces: `/etc/alternatives/<name>` and the public link itself
+/// (`update-alternatives --install` on Debian 13 and Ubuntu 26.04, lab 2026-12-21: T1070.006 on
+/// `/etc/alternatives/<name>` and `/usr/local/bin/<name>` through `utimensat`). Run from a
+/// maintainer script it is already exempt by lineage; this is the administrator's own run.
+const UPDATE_ALTERNATIVES_PATHS: &[&str] = &[
+    "/usr/bin/update-alternatives",
+    "/bin/update-alternatives",
+    "/usr/sbin/update-alternatives",
+    "/sbin/update-alternatives",
+];
+
+/// Where the alternatives system keeps its links: one segment directly below these directories
+/// (`/etc/alternatives/<name>`, the public link in a binary directory).
+const ALTERNATIVES_LINK_DIRS: &[&str] = &[
+    "/etc/alternatives/",
+    "/usr/local/bin/",
+    "/usr/local/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/bin/",
+    "/sbin/",
+];
+
+/// The manual-page trees, where `--slave` links put a page at any depth (`man1/<name>.1.gz`,
+/// `fr/man1/<name>.1.gz`).
+const ALTERNATIVES_MAN_TREES: &[&str] = &["/usr/share/man/", "/usr/local/share/man/"];
+
+/// Whether `path` is a link `update-alternatives` manages: a single name in
+/// [`ALTERNATIVES_LINK_DIRS`], or a page below [`ALTERNATIVES_MAN_TREES`]. Read lexically, with
+/// `..`, `.` and `//` refused so no component leaves the directory. A log, a credential file
+/// or a persistence file is none of these places, so a time set there still alerts. Safe only
+/// with the image check of [`ImpactState::runs_exact_image`]: neither drop it nor reuse this
+/// matcher alone.
+fn is_alternatives_link_path(path: &str) -> bool {
+    if path.contains("//") || path.split('/').any(|c| c == ".." || c == ".") {
+        return false;
+    }
+    let below_a_directory = ALTERNATIVES_LINK_DIRS.iter().any(|dir| {
+        path.strip_prefix(dir)
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    });
+    below_a_directory
+        || ALTERNATIVES_MAN_TREES.iter().any(|tree| {
+            path.strip_prefix(tree)
+                .is_some_and(|page| !page.is_empty() && !page.ends_with('/'))
+        })
+}
+
 /// Whether a time change by `crontab` is on its scratch file, `crontab.<random>` directly under a
 /// `tmp` directory (`/tmp`). Read on the last two segments: the hook rebuilds the path from dentries, so where `/tmp`
 /// is a mount of its own (a tmpfs on Fedora) the path is `/crontab.<random>`. The caller also
@@ -707,11 +756,16 @@ impl ImpactState {
         // installed binary path and exact backup path only.
         let shadow_utils_backup = SHADOW_BACKUP_PATHS.contains(&event.path.as_str())
             && Self::runs_exact_image(&event.meta, images, SHADOW_UTILS_PATHS);
+        // `update-alternatives` stamps the links it manages (see `UPDATE_ALTERNATIVES_PATHS`).
+        // Exact installed binary path and link locations only.
+        let alternatives_link = is_alternatives_link_path(&event.path)
+            && Self::runs_exact_image(&event.meta, images, UPDATE_ALTERNATIVES_PATHS);
         if package_manager
             || own_scratch_file
             || timesyncd_clock
             || logrotate_archive
             || shadow_utils_backup
+            || alternatives_link
             || is_systemd_timer_stamp(event)
             || is_systemd_units_load_stamp(event)
         {
@@ -776,8 +830,9 @@ impl ImpactState {
     /// never on an unlink) — despite an earlier version of this doc's claim to
     /// catch a "writes-new-then-unlinks" shape, no unlink telemetry feeds this
     /// at all (review finding, #496). `bytes_written` comes from
-    /// `FileWriteEvent::bytes_requested`, which `sensor-linux-ebpf`'s
-    /// `sys_enter_write` hook records for every `write(2)` regardless of what
+    /// `FileWriteEvent::bytes_requested`, which `sensor-linux-ebpf`'s `sys_enter_write` and
+    /// `sys_enter_writev` hooks record for every `write(2)`, `pwrite64(2)`, `writev(2)`,
+    /// `pwritev(2)` and `pwritev2(2)` regardless of what
     /// the fd refers to — a regular file, a socket, a pipe — so a chatty
     /// network/IPC-heavy process's write volume counts the same as real disk
     /// writes toward this total. Both caveats are honest gaps, not yet closed.

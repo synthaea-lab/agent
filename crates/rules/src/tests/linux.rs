@@ -4565,6 +4565,57 @@ fn burst_write_and_rename_fires_with_realistic_small_writes() {
 }
 
 #[test]
+fn burst_write_and_rename_fires_with_vectored_writes_that_sum_many_iovecs() {
+    // The Linux sensor reports `pwrite64`, `writev`, `pwritev` and `pwritev2` as the same
+    // `FileWrite` as `write`, a vectored call with the sum of its first 16 vector lengths. An
+    // encryptor that flushes 16 chunks of 512 KiB per `writev` (8 MiB a call) crosses the 100 MiB
+    // threshold in 13 calls, and before those were routed its write volume stayed empty, so the
+    // rename burst alone never corroborated.
+    let mut state = RuleState::new();
+    let per_call: u64 = 16 * 512 * 1024;
+    for i in 0..13u32 {
+        state.on_file_write(&file_write_event_full(
+            7107,
+            "evil",
+            per_call,
+            u64::from(i) * 1_000_000,
+        ));
+    }
+    let mut alerts = Vec::new();
+    for i in 0..RANSOMWARE_RENAME_THRESHOLD {
+        alerts.extend(state.on_file_rename(&file_rename_event_full(
+            7107,
+            "evil",
+            &format!("/home/u/src{i}.docx"),
+            &format!("/home/u/dst{i}.docx"),
+            20_000_000 + u64::from(i) * 100_000_000,
+        )));
+    }
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].technique, "T1486");
+}
+
+#[test]
+fn burst_write_volume_saturates_on_a_vectored_sum_at_the_top_of_the_range() {
+    // A vectored write sums lengths the kernel would refuse past `isize::MAX`; the probe saturates
+    // at `u64::MAX`, which must neither wrap the sliding sum nor panic it.
+    let mut state = RuleState::new();
+    state.on_file_write(&file_write_event_full(7108, "evil", u64::MAX, 0));
+    state.on_file_write(&file_write_event_full(7108, "evil", u64::MAX, 1_000_000));
+    let mut alerts = Vec::new();
+    for i in 0..RANSOMWARE_RENAME_THRESHOLD {
+        alerts.extend(state.on_file_rename(&file_rename_event_full(
+            7108,
+            "evil",
+            &format!("/home/u/src{i}.docx"),
+            &format!("/home/u/dst{i}.docx"),
+            2_000_000 + u64::from(i) * 100_000_000,
+        )));
+    }
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+}
+
+#[test]
 fn burst_write_and_rename_excludes_package_manager_temp_rename() {
     // Regression for #496: a package upgrade staging heavy writes under
     // `foo.dpkg-new` then renaming each one onto `foo` cleared both of this

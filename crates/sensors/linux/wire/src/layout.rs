@@ -20,7 +20,7 @@ use core::mem::{align_of, offset_of, size_of};
 use crate::*;
 
 /// The [`WIRE_VERSION`] this table was last checked against. Bump both together.
-const PINNED_WIRE_VERSION: u32 = 33;
+const PINNED_WIRE_VERSION: u32 = 34;
 
 const _: () = assert!(
     PINNED_WIRE_VERSION == WIRE_VERSION,
@@ -130,9 +130,25 @@ pin_layout!(FileRenameEvent {
     old_path_len: 320,
     new_path: 322,
     new_path_len: 578,
-    reserved: 580,
+    flags: 580,
     old_dfd: 584,
     new_dfd: 588,
+});
+
+pin_layout!(FileLinkEvent {
+    size: 600,
+    align: 8,
+    meta: 0,
+    target: 64,
+    target_len: 320,
+    link_path: 322,
+    link_path_len: 578,
+    kind: 580,
+    reserved: 581,
+    flags: 584,
+    target_dfd: 588,
+    link_dfd: 592,
+    reserved2: 596,
 });
 
 pin_layout!(FileChmodEvent {

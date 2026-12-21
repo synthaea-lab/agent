@@ -1,0 +1,14 @@
+{
+  "type": "file_rename",
+  "meta": {
+    "pid": 7004,
+    "ppid": 7000,
+    "user": { "os": "unix", "uid": 0, "gid": 0 },
+    "timestamp_ns": 1756900013000000000,
+    "comm": "mv"
+  },
+  "old_path": "/etc/cron.d/backup",
+  "new_path": "/tmp/payload",
+  "exchange": true,
+  "executable_path": "/usr/bin/mv"
+}

@@ -1,0 +1,20 @@
+{
+  "type": "rlimit",
+  "meta": {
+    "pid": 7002,
+    "ppid": 1,
+    "user": {
+      "os": "unix",
+      "uid": 0,
+      "gid": 0
+    },
+    "timestamp_ns": 1756900000123456789,
+    "comm": "python3"
+  },
+  "target_pid": 612,
+  "resource": 0,
+  "soft": 1,
+  "hard": 1,
+  "target_image_path": "/usr/sbin/auditd",
+  "target_unit": "auditd"
+}

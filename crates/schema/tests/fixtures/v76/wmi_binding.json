@@ -1,0 +1,16 @@
+{
+  "type": "wmi_binding",
+  "meta": {
+    "pid": 3472,
+    "ppid": 0,
+    "user": { "os": "windows", "sid": "S-1-5-18", "integrity_level": 16384 },
+    "timestamp_ns": 1796990036000000000,
+    "comm": "svchost.exe"
+  },
+  "namespace": "//./root/subscription",
+  "filter_name": "Updater",
+  "consumer_class": "CommandLineEventConsumer",
+  "consumer_name": "Updater",
+  "filter_query": "SELECT * FROM __InstanceModificationEvent WITHIN 60 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System'",
+  "consumer_action": "C:\\Users\\Public\\update.exe"
+}

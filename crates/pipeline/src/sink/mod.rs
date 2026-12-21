@@ -735,6 +735,13 @@ impl DetectionSink {
         self.rule_alerts(wrapped, |state| state.on_file_rename(event));
     }
 
+    /// `FileLink` events (Linux, schema v76): a link to a credential file, a staging link to a
+    /// persistence file, and a persistence path or system binary that links to a file a user
+    /// wrote (package-install lineage excepted), see `RuleState::on_file_link`.
+    fn detect_file_link(&self, wrapped: &Event, event: &schema::FileLinkEvent) {
+        self.rule_alerts(wrapped, |state| state.on_file_link(event));
+    }
+
     /// `FileWrite` events: no alert on their own — tracks per-pid write volume for
     /// the ransomware write-volume corroboration signal (T1486, issue #82),
     /// consumed on the next `FileRename`.
@@ -968,6 +975,7 @@ impl EventSink for DetectionSink {
             Event::FileQuarantine(e) => self.detect_file_quarantine(e),
             Event::BitsJob(e) => self.detect_bits_job(e),
             Event::FileRename(e) => self.detect_file_rename(&event, e),
+            Event::FileLink(e) => self.detect_file_link(&event, e),
             Event::FileSetTime(e) => {
                 self.rule_alerts(&event, |state| state.on_file_set_time(e));
             }

@@ -1,8 +1,9 @@
 //! File records: opens, writes, renames, metadata changes and mounts.
 
 use schema::{
-    ContainerContext, Event, FileChmodEvent, FileChownEvent, FileDeleteEvent, FileOpenEvent,
-    FileRemovexattrEvent, FileRenameEvent, FileSetxattrEvent, FileWriteEvent, MountEvent,
+    ContainerContext, Event, FileChmodEvent, FileChownEvent, FileDeleteEvent, FileLinkEvent,
+    FileOpenEvent, FileRemovexattrEvent, FileRenameEvent, FileSetxattrEvent, FileWriteEvent,
+    LinkKind, MountEvent,
 };
 use sensor_linux_wire as wire;
 
@@ -104,7 +105,8 @@ fn probe_cwd(event: &wire::FileOpenEvent) -> Option<String> {
 }
 
 /// Maps a `wire::FileWriteEvent` to `Event::FileWrite`. `bytes_requested` is the `count` passed to
-/// `write(2)`, not the bytes actually written. `boot_epoch_offset_ns` and `container` as in [`file_open`].
+/// `write(2)` or `pwrite64(2)`, or the sum of the first vector lengths of `writev(2)`, `pwritev(2)`
+/// and `pwritev2(2)`, not the bytes actually written: the event does not say which call it was. `boot_epoch_offset_ns` and `container` as in [`file_open`].
 #[must_use]
 pub fn file_write(
     event: &wire::FileWriteEvent,
@@ -158,8 +160,53 @@ pub fn file_rename(
         meta: meta(&event.meta, boot_epoch_offset_ns, container),
         old_path: resolve_dirfd_path(pid, event.old_dfd, &old_raw[..old_end]),
         new_path: resolve_dirfd_path(pid, event.new_dfd, &new_raw[..new_end]),
+        exchange: wire::is_rename_exchange(event.flags),
         executable_path: exe_path_for_pid(pid),
     })
+}
+
+/// Maps a `wire::FileLinkEvent` to `Event::FileLink`. `link_path` is made absolute like a
+/// rename's paths (#515). A hard link's `target` is too, against `target_dfd`. A symlink's
+/// `target` is left exactly as the caller wrote it: the kernel resolves it from the link's own
+/// directory when the link is followed, by whichever process follows it, so neither the creator's
+/// working directory nor its `/proc/<pid>` aliases say anything about it
+/// ([`schema::FileLinkEvent::resolved_target`] joins it to the link's directory when the rules ask).
+/// `executable_path` is read from `/proc`, so this is not pure. `boot_epoch_offset_ns` and
+/// `container` as in [`file_open`].
+#[must_use]
+pub fn file_link(
+    event: &wire::FileLinkEvent,
+    boot_epoch_offset_ns: u64,
+    container: Option<ContainerContext>,
+) -> Event {
+    let target_raw = nul_terminated(&event.target, event.target_len);
+    let link_raw = nul_terminated(&event.link_path, event.link_path_len);
+    let pid = event.meta.pid;
+    let (kind, target) = if event.kind == wire::LINK_KIND_HARDLINK {
+        (
+            LinkKind::Hardlink,
+            resolve_dirfd_path(pid, event.target_dfd, target_raw),
+        )
+    } else {
+        (
+            LinkKind::Symlink,
+            String::from_utf8_lossy(target_raw).into_owned(),
+        )
+    };
+    Event::FileLink(FileLinkEvent {
+        meta: meta(&event.meta, boot_epoch_offset_ns, container),
+        kind,
+        target,
+        link_path: resolve_dirfd_path(pid, event.link_dfd, link_raw),
+        executable_path: exe_path_for_pid(pid),
+    })
+}
+
+/// The bytes of a probe's path buffer up to its length and its first NUL.
+fn nul_terminated(buf: &[u8; wire::MAX_PATH_LEN], len: u16) -> &[u8] {
+    let raw = &buf[..usize::from(len).min(wire::MAX_PATH_LEN)];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    &raw[..end]
 }
 
 /// `AT_FDCWD`: "relative to the current directory", what `rename(2)` implies and what
@@ -622,6 +669,21 @@ mod tests {
         assert_eq!(e.meta.comm, "tar");
     }
 
+    /// A vectored write sums lengths that can pass 4 GiB: the event keeps the 64-bit total, so
+    /// the ransomware write-volume signal is not capped by the width of one `count`.
+    #[test]
+    fn file_write_keeps_a_vectored_sum_past_the_u32_range() {
+        let event = wire::FileWriteEvent {
+            meta: wire_meta(b"enc"),
+            fd: 9,
+            bytes_requested: 3 * (u64::from(u32::MAX) + 1),
+        };
+        let Event::FileWrite(e) = file_write(&event, 0, None) else {
+            panic!("wrong variant")
+        };
+        assert_eq!(e.bytes_requested, 3 * (u64::from(u32::MAX) + 1));
+    }
+
     #[test]
     fn file_delete_trims_nul_padding() {
         let mut path = [0u8; wire::MAX_PATH_LEN];
@@ -652,7 +714,7 @@ mod tests {
             old_path_len: old_raw.len() as u16,
             new_path,
             new_path_len: new_raw.len() as u16,
-            reserved: 0,
+            flags: 0,
             old_dfd: AT_FDCWD,
             new_dfd: AT_FDCWD,
         };
@@ -680,7 +742,7 @@ mod tests {
             old_path_len: old_raw.len() as u16,
             new_path,
             new_path_len: new_raw.len() as u16,
-            reserved: 0,
+            flags: 0,
             old_dfd: AT_FDCWD,
             new_dfd: AT_FDCWD,
         };
@@ -934,7 +996,7 @@ mod tests {
             old_path_len: old.len() as u16,
             new_path,
             new_path_len: new.len() as u16,
-            reserved: 0,
+            flags: 0,
             old_dfd,
             new_dfd,
         };
@@ -942,6 +1004,50 @@ mod tests {
             panic!("wrong variant")
         };
         e
+    }
+
+    fn rename_flags_event(flags: u16) -> wire::FileRenameEvent {
+        let mut old_path = [0u8; wire::MAX_PATH_LEN];
+        old_path[..7].copy_from_slice(b"/tmp/a\0");
+        let mut new_path = [0u8; wire::MAX_PATH_LEN];
+        new_path[..18].copy_from_slice(b"/etc/cron.d/clean\0");
+        wire::FileRenameEvent {
+            meta: wire_meta(b"mv"),
+            old_path,
+            old_path_len: 7,
+            new_path,
+            new_path_len: 18,
+            flags,
+            old_dfd: AT_FDCWD,
+            new_dfd: AT_FDCWD,
+        }
+    }
+
+    #[test]
+    fn a_renameat2_exchange_reaches_the_schema_event_as_an_exchange() {
+        let flags = wire::renameat2_event_flags(u64::from(wire::RENAME_EXCHANGE));
+        let Event::FileRename(e) = file_rename(&rename_flags_event(flags), 0, None) else {
+            panic!("wrong variant")
+        };
+        assert!(e.exchange);
+        assert_eq!(
+            (e.old_path.as_str(), e.new_path.as_str()),
+            ("/tmp/a", "/etc/cron.d/clean")
+        );
+    }
+
+    #[test]
+    fn a_plain_rename_or_a_noreplace_rename_is_not_an_exchange() {
+        for flags in [
+            0,
+            wire::RENAME_NOREPLACE as u16,
+            wire::RENAME_WHITEOUT as u16,
+        ] {
+            let Event::FileRename(e) = file_rename(&rename_flags_event(flags), 0, None) else {
+                panic!("wrong variant")
+            };
+            assert!(!e.exchange, "flags {flags:#x} is not an exchange");
+        }
     }
 
     #[test]
@@ -1288,5 +1394,128 @@ mod tests {
             "/proc/self/cwd/job"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn path_buf(path: &[u8]) -> ([u8; wire::MAX_PATH_LEN], u16) {
+        let mut buf = [0u8; wire::MAX_PATH_LEN];
+        buf[..path.len()].copy_from_slice(path);
+        (buf, path.len() as u16)
+    }
+
+    fn link_event(
+        kind: u8,
+        target: &[u8],
+        target_dfd: i32,
+        link: &[u8],
+        link_dfd: i32,
+    ) -> wire::FileLinkEvent {
+        let (target, target_len) = path_buf(target);
+        let (link_path, link_path_len) = path_buf(link);
+        wire::FileLinkEvent {
+            meta: wire_meta(b"ln"),
+            target,
+            target_len,
+            link_path,
+            link_path_len,
+            kind,
+            reserved: [0; 3],
+            flags: 0,
+            target_dfd,
+            link_dfd,
+            reserved2: 0,
+        }
+    }
+
+    fn normalized_link(event: &wire::FileLinkEvent) -> FileLinkEvent {
+        let Event::FileLink(e) = file_link(event, 0, None) else {
+            panic!("wrong variant")
+        };
+        e
+    }
+
+    #[test]
+    fn a_symlink_keeps_its_target_exactly_as_written_and_names_the_link() {
+        let e = normalized_link(&link_event(
+            wire::LINK_KIND_SYMLINK,
+            b"/etc/shadow",
+            AT_FDCWD,
+            b"/tmp/.x",
+            AT_FDCWD,
+        ));
+        assert_eq!(e.kind, LinkKind::Symlink);
+        assert_eq!(e.target, "/etc/shadow");
+        assert_eq!(e.link_path, "/tmp/.x");
+        assert_eq!(e.meta.comm, "ln");
+    }
+
+    #[test]
+    fn a_relative_symlink_target_is_never_resolved_against_the_creators_directory() {
+        // The kernel reads it from the link's own directory, so a guess from the creator's
+        // `/proc/<pid>/cwd` would name a file the link never reaches.
+        let own = std::process::id();
+        let mut event = link_event(
+            wire::LINK_KIND_SYMLINK,
+            b"../shadow",
+            AT_FDCWD,
+            b"/tmp/x/link",
+            AT_FDCWD,
+        );
+        event.meta.pid = own;
+        let e = normalized_link(&event);
+        assert_eq!(e.target, "../shadow");
+        assert_eq!(e.resolved_target().as_deref(), Some("/tmp/x/../shadow"));
+    }
+
+    #[test]
+    fn a_hard_link_reports_both_paths_and_its_kind() {
+        let e = normalized_link(&link_event(
+            wire::LINK_KIND_HARDLINK,
+            b"/etc/shadow",
+            AT_FDCWD,
+            b"/var/tmp/s",
+            AT_FDCWD,
+        ));
+        assert_eq!(e.kind, LinkKind::Hardlink);
+        assert_eq!(e.target, "/etc/shadow");
+        assert_eq!(e.link_path, "/var/tmp/s");
+    }
+
+    #[test]
+    fn a_relative_link_path_whose_process_is_gone_stays_as_the_sensor_reported_it() {
+        let mut event = link_event(
+            wire::LINK_KIND_SYMLINK,
+            b"/etc/shadow",
+            AT_FDCWD,
+            b"x",
+            AT_FDCWD,
+        );
+        event.meta.pid = u32::MAX;
+        assert_eq!(normalized_link(&event).link_path, "x");
+    }
+
+    #[test]
+    fn a_link_with_an_unterminated_or_overlong_length_never_reads_past_the_buffer() {
+        let mut event = link_event(
+            wire::LINK_KIND_SYMLINK,
+            &[b'a'; wire::MAX_PATH_LEN],
+            AT_FDCWD,
+            b"/tmp/l",
+            AT_FDCWD,
+        );
+        event.target_len = u16::MAX;
+        let e = normalized_link(&event);
+        assert_eq!(e.target.len(), wire::MAX_PATH_LEN);
+    }
+
+    #[test]
+    fn an_empty_hard_link_target_from_at_empty_path_stays_empty() {
+        let e = normalized_link(&link_event(
+            wire::LINK_KIND_HARDLINK,
+            b"",
+            3,
+            b"/tmp/l",
+            AT_FDCWD,
+        ));
+        assert_eq!(e.target, "");
+        assert_eq!(e.resolved_target(), None);
     }
 }

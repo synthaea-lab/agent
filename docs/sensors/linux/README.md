@@ -149,5 +149,5 @@ normal on a quiet site).
 - The `file_open` LSM hook observes but never blocks, and emits no event ([lsm](lsm.md)).
 - Ring-buffer overflow is logged from the kernel but not counted, except for signals to security
   tools ([back-pressure](userspace-loader.md#back-pressure-and-loss)).
-- `writev`/`pwrite*`, `recvmsg`, `sendmsg`, fd-only `fchmod`/`fchown`/`fsetxattr` and `tkill`
+- `sendfile`/`splice`/`copy_file_range` writes, `recvmsg`, `sendmsg`, fd-only `fchmod`/`fchown`/`fsetxattr` and `tkill`
   are not hooked ([eBPF probes](ebpf-probes.md#what-is-not-hooked)).

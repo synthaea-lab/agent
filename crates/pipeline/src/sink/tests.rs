@@ -230,6 +230,49 @@ fn a_linux_set_time_waiting_for_its_exec_is_recorded_once_the_clock_moves() {
     assert!(alerts.contains("/var/log/auth.log"), "{alerts}");
 }
 
+/// A link made at a credential file reaches the alert log through the sink, from the `FileLink`
+/// event the Linux sensor emits (schema v76). The read through it would name `/tmp/.x` and never
+/// the shadow file, so this is the only place the credential is seen.
+#[test]
+fn a_symlink_to_the_shadow_file_reaches_the_alert_log() {
+    let dir = tmp("link-credential");
+    let sink = sink_in(&dir);
+    sink.on_event(Event::FileLink(schema::FileLinkEvent {
+        meta: EventMeta {
+            pid: 4100,
+            comm: "ln".into(),
+            ..schema::fixtures::meta()
+        },
+        target: "/etc/shadow".into(),
+        link_path: "/tmp/.x".into(),
+        ..schema::fixtures::file_link()
+    }));
+    let alerts = alerts_in(&dir);
+    assert!(alerts.contains("T1003.008"), "{alerts}");
+    assert!(alerts.contains("/tmp/.x"), "{alerts}");
+}
+
+/// A `RENAME_EXCHANGE` that moves a payload onto a cron job, with the cron path first, reaches
+/// the alert log: only the swapped view of the event names it as a destination.
+#[test]
+fn a_rename_exchange_onto_a_cron_job_reaches_the_alert_log() {
+    let dir = tmp("rename-exchange");
+    let sink = sink_in(&dir);
+    sink.on_event(Event::FileRename(schema::FileRenameEvent {
+        meta: EventMeta {
+            pid: 4200,
+            comm: "mv".into(),
+            ..schema::fixtures::meta()
+        },
+        old_path: "/etc/cron.d/job".into(),
+        new_path: "/tmp/payload".into(),
+        exchange: true,
+        ..schema::fixtures::file_rename()
+    }));
+    let alerts = alerts_in(&dir);
+    assert!(alerts.contains("T1053.003"), "{alerts}");
+}
+
 /// `record_rule_alerts` re-locks `rule_state` for a ransomware alert's damage manifest. A guard
 /// still held by the step that produced the alert would deadlock there (agent#144), so a step
 /// returning a T1486 alert must finish. The channel timeout turns a deadlock into a failure.
@@ -785,6 +828,8 @@ fn another_process_opening_a_canary_raises_a_deception_detection() {
     let alerts = alerts_in(&dir);
     assert!(alerts.contains("T1083"), "{alerts}");
     assert!(alerts.contains("canary file touched"), "{alerts}");
+    assert!(alerts.contains("opened, flags"), "{alerts}");
+    assert!(!alerts.contains("Open {"), "{alerts}");
 }
 
 fn open_event_at(path: &str, pid: u32, timestamp_ns: u64) -> Event {
@@ -816,6 +861,65 @@ fn a_process_reopening_a_canary_raises_one_detection_per_cooldown() {
         t0 + super::canary::CANARY_COOLDOWN_NS + 1,
     ));
     assert_eq!(canary_alert_count(&dir), 2);
+}
+
+/// A link made to a canary reaches the alert log as a canary touch: a read through the new name
+/// reports that name, so the link is the one event that names the canary.
+#[test]
+fn a_symlink_or_hard_link_to_a_canary_raises_a_deception_detection() {
+    for kind in ["symlink", "hardlink"] {
+        let dir = tmp(&format!("canary-link-{kind}"));
+        let (sink, canary) = sink_watching_canary(&dir);
+        let pid = std::process::id() + 1;
+        sink.on_event(event_by(&canary, pid, None, 5, kind));
+        let alerts = alerts_in(&dir);
+        assert!(alerts.contains("canary file touched"), "{kind}: {alerts}");
+        let label = if kind == "symlink" {
+            "symlink"
+        } else {
+            "hard link"
+        };
+        assert!(
+            alerts.contains(&format!("{label} created to it at")),
+            "{kind}: {alerts}"
+        );
+        // The alert says it in words, not as the `Debug` of the touch.
+        assert!(!alerts.contains("LinkTo"), "{kind}: {alerts}");
+        assert!(!alerts.contains("link_path:"), "{kind}: {alerts}");
+        assert!(alerts.contains("/tmp/.loot"), "{kind}: {alerts}");
+    }
+}
+
+/// A repeat link is never absorbed behind the first touch: like a rename, it is not a read.
+#[test]
+fn repeated_links_to_a_canary_are_each_reported() {
+    let dir = tmp("canary-repeat-link");
+    let (sink, canary) = sink_watching_canary(&dir);
+    let pid = std::process::id() + 1;
+    for t in 0..3 {
+        sink.on_event(event_by(&canary, pid, None, 5 + t, "hardlink"));
+    }
+    assert_eq!(canary_alert_count(&dir), 3);
+    assert_eq!(sink.canary.hits_absorbed(), 0);
+}
+
+/// The agent linking its own canary (planting, verifying) is not a finding, and neither is a
+/// link between unrelated paths.
+#[test]
+fn the_agents_own_link_and_an_unrelated_link_to_a_canary_directory_stay_quiet() {
+    let dir = tmp("canary-link-quiet");
+    let (sink, canary) = sink_watching_canary(&dir);
+    sink.on_event(event_by(&canary, std::process::id(), None, 5, "symlink"));
+    sink.on_event(Event::FileLink(schema::FileLinkEvent {
+        target: "/usr/bin/python3".into(),
+        link_path: "/tmp/py".into(),
+        meta: EventMeta {
+            pid: std::process::id() + 1,
+            ..schema::fixtures::meta()
+        },
+        ..schema::fixtures::file_link()
+    }));
+    assert_eq!(canary_alert_count(&dir), 0);
 }
 
 fn event_by(
@@ -855,6 +959,17 @@ fn event_by(
             new_path: format!("{canary}.locked"),
             meta,
             ..schema::fixtures::file_rename()
+        }),
+        "symlink" | "hardlink" => Event::FileLink(schema::FileLinkEvent {
+            kind: if kind == "symlink" {
+                schema::LinkKind::Symlink
+            } else {
+                schema::LinkKind::Hardlink
+            },
+            target: canary.into(),
+            link_path: "/tmp/.loot".into(),
+            meta,
+            ..schema::fixtures::file_link()
         }),
         other => panic!("unknown touch {other}"),
     }

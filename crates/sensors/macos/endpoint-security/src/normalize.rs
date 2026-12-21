@@ -156,6 +156,7 @@ fn rename(meta: &RawMeta, old_path: &str, new_path: &str) -> Event {
         // executable path in every message, unlike Linux's rename
         // tracepoint which needs a /proc read at normalize time (see
         // sensor-linux's exe_path_for_pid doc) — no race, no extra read.
+        exchange: false,
         executable_path: Some(meta.process_path.clone()),
     })
 }
