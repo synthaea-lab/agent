@@ -9,7 +9,9 @@ use aya::maps::Array;
 #[cfg(ebpf_embedded)]
 use schema::sensor::SensorError;
 use sensor_linux_wire::{
-    DISPATCH_CONNECT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64, DISPATCH_SENDTO, DISPATCH_WRITE,
+    DISPATCH_CONNECT, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64,
+    DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDTO, DISPATCH_SYMLINK,
+    DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV,
 };
 
 #[cfg(ebpf_embedded)]
@@ -66,10 +68,18 @@ const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
     (libc::SYS_recvfrom, 44),
     (libc::SYS_socket, 45),
     (libc::SYS_prlimit64, DISPATCH_PRLIMIT64),
+    (libc::SYS_symlink, DISPATCH_SYMLINK),
+    (libc::SYS_symlinkat, DISPATCH_SYMLINKAT),
+    (libc::SYS_link, DISPATCH_LINK),
+    (libc::SYS_linkat, DISPATCH_LINKAT),
+    (libc::SYS_pwrite64, DISPATCH_PWRITE64),
+    (libc::SYS_writev, DISPATCH_WRITEV),
+    (libc::SYS_pwritev, DISPATCH_PWRITEV),
+    (libc::SYS_pwritev2, DISPATCH_PWRITEV2),
 ];
 
 /// Linux's asm-generic syscall numbers used by native AArch64. Legacy syscalls
-/// removed from that ABI (open, unlink, chmod, chown and rename) have no entry;
+/// removed from that ABI (open, unlink, chmod, chown, rename, symlink and link) have no entry;
 /// their `*at` equivalents remain routed to the existing handlers.
 #[cfg(target_arch = "aarch64")]
 const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
@@ -114,6 +124,12 @@ const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
     (207, 44),                 // recvfrom
     (198, 45),                 // socket
     (261, DISPATCH_PRLIMIT64), // prlimit64
+    (36, DISPATCH_SYMLINKAT),  // symlinkat
+    (37, DISPATCH_LINKAT),     // linkat
+    (68, DISPATCH_PWRITE64),   // pwrite64
+    (66, DISPATCH_WRITEV),     // writev
+    (70, DISPATCH_PWRITEV),    // pwritev
+    (287, DISPATCH_PWRITEV2),  // pwritev2
 ];
 
 #[cfg(ebpf_embedded)]
@@ -152,14 +168,18 @@ fn syscall_id_to_i64(syscall_id: libc::c_long) -> i64 {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{DISPATCH_ENTRIES, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64};
+    use super::{
+        DISPATCH_ENTRIES, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64,
+        DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SYMLINK,
+        DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV,
+    };
 
     #[test]
     fn dispatch_actions_are_unique_and_in_range() {
         let mut actions = HashSet::new();
         for &(syscall_id, action) in DISPATCH_ENTRIES {
             assert!((0..1024).contains(&syscall_id));
-            assert!((1..=DISPATCH_PRLIMIT64).contains(&action));
+            assert!((1..=DISPATCH_PWRITEV2).contains(&action));
             assert!(
                 actions.insert(action),
                 "duplicate dispatcher action {action}"
@@ -168,5 +188,43 @@ mod tests {
         assert!(actions.contains(&1));
         assert!(actions.contains(&DISPATCH_OPENAT2));
         assert!(actions.contains(&DISPATCH_PRLIMIT64));
+    }
+
+    /// The link family is routed by what the host ABI has: the four syscalls on x86, only the
+    /// `*at` pair on aarch64 (the legacy two do not exist there). A missing entry is a family of
+    /// links the sensor never sees, and nothing else would say so.
+    #[test]
+    fn the_link_family_is_dispatched_on_every_abi_that_has_it() {
+        let actions: HashSet<u32> = DISPATCH_ENTRIES.iter().map(|&(_, action)| action).collect();
+        assert!(actions.contains(&DISPATCH_SYMLINKAT));
+        assert!(actions.contains(&DISPATCH_LINKAT));
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            assert!(actions.contains(&DISPATCH_SYMLINK));
+            assert!(actions.contains(&DISPATCH_LINK));
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(!actions.contains(&DISPATCH_SYMLINK));
+            assert!(!actions.contains(&DISPATCH_LINK));
+        }
+    }
+
+    /// A process that writes with `pwrite64`, `writev`, `pwritev` or `pwritev2` instead of `write`
+    /// is the same write-volume signal, so each is routed on every ABI, to the number the host's
+    /// `libc` gives it (on aarch64 the table holds literals, which this pins).
+    #[test]
+    fn every_write_family_syscall_is_dispatched_to_its_own_handler() {
+        let action_of = |syscall: libc::c_long| {
+            DISPATCH_ENTRIES
+                .iter()
+                .find(|&&(id, _)| id == syscall)
+                .map(|&(_, action)| action)
+        };
+        assert!(action_of(libc::SYS_write).is_some_and(|a| a == DISPATCH_WRITE));
+        assert_eq!(action_of(libc::SYS_pwrite64), Some(DISPATCH_PWRITE64));
+        assert_eq!(action_of(libc::SYS_writev), Some(DISPATCH_WRITEV));
+        assert_eq!(action_of(libc::SYS_pwritev), Some(DISPATCH_PWRITEV));
+        assert_eq!(action_of(libc::SYS_pwritev2), Some(DISPATCH_PWRITEV2));
     }
 }

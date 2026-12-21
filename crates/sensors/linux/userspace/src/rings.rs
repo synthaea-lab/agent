@@ -48,6 +48,7 @@ pub(crate) struct RingBuffers {
     pub(crate) capset: Ring,
     pub(crate) namespace: Ring,
     pub(crate) rlimit: Ring,
+    pub(crate) file_link: Ring,
 }
 
 impl RingBuffers {
@@ -90,6 +91,7 @@ impl RingBuffers {
             capset: ring("CAPSET_EVENTS")?,
             namespace: ring("NAMESPACE_EVENTS")?,
             rlimit: ring("RLIMIT_EVENTS")?,
+            file_link: ring("FILE_LINK_EVENTS")?,
         })
     }
 }

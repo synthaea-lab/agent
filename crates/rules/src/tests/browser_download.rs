@@ -23,6 +23,7 @@ fn rename(old: &str, new: &str, image: Option<&str>, timestamp_ns: u64) -> FileR
         },
         old_path: old.into(),
         new_path: new.into(),
+        exchange: false,
         executable_path: image.map(Into::into),
     }
 }

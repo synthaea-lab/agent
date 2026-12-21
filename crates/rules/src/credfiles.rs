@@ -2,10 +2,12 @@
 //! open them, and the per-pid alert window of CREDENTIAL-READ ([`CredentialReads::check`]).
 //!
 //! The sensor reports the raw `openat` argument, so only an **absolute** path is classified:
-//! `cd /etc && cat shadow` opens the relative `shadow` and is not seen, and neither is a read
-//! through a symlink (`/tmp/x` → `/etc/shadow`). Both are gaps of the telemetry, not of the
-//! rule. Absolute paths are normalised lexically (`//`, `/./`, `/../`, a `/proc/<pid>/root`
-//! alias) so the cheap evasions of the exact string do not work.
+//! `cd /etc && cat shadow` opens the relative `shadow` and is not seen, and a read through a
+//! symlink (`/tmp/x` → `/etc/shadow`) names the link. The first is a gap of the telemetry, not of
+//! the rule; the second is closed where the link is made, not where it is read
+//! ([`crate::stateless::check_link_credential`] classifies the link's target with
+//! [`classify`]). Absolute paths are normalised lexically (`//`, `/./`, `/../`, a
+//! `/proc/<pid>/root` alias) so the cheap evasions of the exact string do not work.
 
 use schema::{FileOpenEvent, detection::Severity};
 use store::BoundedMap;

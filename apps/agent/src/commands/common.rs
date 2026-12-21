@@ -265,10 +265,24 @@ fn wire_run_pipeline(
             content_dir.to_path_buf(),
             Arc::clone(&sink),
         );
+        // The tenant `cli enroll` recorded pins the site-threshold manifests to it; a host without
+        // one (enrolled before the server returned it) is unpinned.
+        let expected_tenant = match config::tenant::read_tenant_id(&storage.state_dir) {
+            Ok(tenant) => tenant,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %config::tenant::tenant_id_path(&storage.state_dir).display(),
+                    "ml threshold sync: the recorded tenant is unreadable, manifests are not pinned to a tenant"
+                );
+                None
+            }
+        };
         pipeline::ml_threshold_sync::spawn_if_enabled(
             Arc::clone(&handle.client),
             content_dir.to_path_buf(),
             Arc::clone(&sink),
+            expected_tenant.as_deref(),
         );
     }
 

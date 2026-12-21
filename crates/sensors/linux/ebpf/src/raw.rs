@@ -14,9 +14,11 @@ use aya_log_ebpf::{info, warn};
 #[cfg(bpf_target_arch = "aarch64")]
 use sensor_linux_wire::syscall_nr_from_i32;
 use sensor_linux_wire::{
-    DISPATCH_CONNECT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64, DISPATCH_SENDTO, DISPATCH_WRITE,
-    LineageEntry, SIGNAL_SENDER_UNRELIABLE, TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit,
-    exited_process, forked_process, matching_pending_syscall_exit,
+    DISPATCH_CONNECT, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64,
+    DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDTO, DISPATCH_SYMLINK,
+    DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV, LineageEntry, SIGNAL_SENDER_UNRELIABLE,
+    TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, exited_process, forked_process,
+    matching_pending_syscall_exit,
 };
 
 use crate::{
@@ -36,10 +38,11 @@ use crate::{
             sys_enter_chmod, sys_enter_chown, sys_enter_fchmodat, sys_enter_fchownat,
             sys_enter_lchown,
         },
+        link::sys_enter_link,
         open::{sys_enter_open, sys_enter_openat, sys_enter_openat2},
         write_delete_rename::{
             sys_enter_rename, sys_enter_renameat, sys_enter_renameat2, sys_enter_unlink,
-            sys_enter_unlinkat, sys_enter_write,
+            sys_enter_unlinkat, sys_enter_write, sys_enter_writev,
         },
         xattr::{sys_enter_removexattr, sys_enter_setxattr},
     },
@@ -490,7 +493,8 @@ fn sys_enter_dispatch<const TC: bool>(ctx: RawTracePointContext) -> u32 {
         2 => sys_enter_open::<TC>(&ctx, trace_ctx),
         DISPATCH_OPENAT2 => sys_enter_openat2::<TC>(&ctx, trace_ctx),
         DISPATCH_CONNECT => sys_enter_connect(trace_ctx),
-        DISPATCH_WRITE => sys_enter_write(trace_ctx),
+        // `pwrite64(fd, buf, count, pos)` has `write`'s first three arguments.
+        DISPATCH_WRITE | DISPATCH_PWRITE64 => sys_enter_write(trace_ctx),
         5 => sys_enter_unlink::<TC>(&ctx, trace_ctx),
         6 => sys_enter_unlinkat::<TC>(&ctx, trace_ctx),
         7 => sys_enter_rename::<TC>(&ctx, trace_ctx),
@@ -642,6 +646,90 @@ pub fn raw_prlimit_enter(ctx: RawTracePointContext) -> u32 {
     }
 
     sys_enter_prlimit64(TracePointContext::new(record.cast()))
+}
+
+/// `symlink(2)`, `symlinkat(2)`, `link(2)` and `linkat(2)`, a program of its own next to
+/// `raw_sys_enter` for the reasons `raw_prlimit_enter` is one: the routers have neither the map
+/// budget nor the verifier headroom for another handler and its ring. It looks at the same dispatch
+/// table and returns at once for any other syscall, one array lookup, and shares the per-CPU
+/// record with the other programs, which run one after the other on a CPU.
+#[raw_tracepoint(tracepoint = "sys_enter")]
+pub fn raw_link_enter(ctx: RawTracePointContext) -> u32 {
+    let syscall_id = ctx.arg::<i64>(1);
+    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+        return 0;
+    }
+    let action = match SYSCALL_DISPATCH.get(syscall_id as u32) {
+        Some(
+            &action @ (DISPATCH_SYMLINK | DISPATCH_SYMLINKAT | DISPATCH_LINK | DISPATCH_LINKAT),
+        ) => action,
+        _ => return 0,
+    };
+
+    let regs = ctx.arg::<*const u8>(0);
+    let Some(args) = read_syscall_args(regs) else {
+        return 0;
+    };
+    let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
+        return 0;
+    };
+    // SAFETY: as in `raw_prlimit_enter`: a per-CPU value on a non-preemptible path, written whole
+    // before the handler reads it through `TracePointContext`.
+    unsafe {
+        core::ptr::write_bytes(
+            record.cast::<u8>(),
+            0,
+            core::mem::size_of::<SysEnterRecord>(),
+        );
+    }
+    unsafe {
+        (*record).id = to_clong(syscall_id);
+        (*record).args = to_ulong_args(args);
+    }
+
+    sys_enter_link(TracePointContext::new(record.cast()), action)
+}
+
+/// `writev(2)`, `pwritev(2)` and `pwritev2(2)`, a program of its own next to `raw_sys_enter` for the
+/// reasons `raw_link_enter` is one: summing the `iovec` lengths is a loop of helper calls, which the
+/// routers (the inline one at the verifier's budget on 6.1) have no room for. It adds no map: the
+/// handler writes the `write` ring through the same scratch. It looks at the same dispatch table and
+/// returns at once for any other syscall, one array lookup, and shares the per-CPU record with the
+/// other programs, which run one after the other on a CPU. `pwrite64(2)` is not here: it has
+/// `write`'s argument layout and `raw_sys_enter` routes it to `write`'s handler.
+#[raw_tracepoint(tracepoint = "sys_enter")]
+pub fn raw_writev_enter(ctx: RawTracePointContext) -> u32 {
+    let syscall_id = ctx.arg::<i64>(1);
+    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+        return 0;
+    }
+    match SYSCALL_DISPATCH.get(syscall_id as u32) {
+        Some(&(DISPATCH_WRITEV | DISPATCH_PWRITEV | DISPATCH_PWRITEV2)) => {}
+        _ => return 0,
+    }
+
+    let regs = ctx.arg::<*const u8>(0);
+    let Some(args) = read_syscall_args(regs) else {
+        return 0;
+    };
+    let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
+        return 0;
+    };
+    // SAFETY: as in `raw_prlimit_enter`: a per-CPU value on a non-preemptible path, written whole
+    // before the handler reads it through `TracePointContext`.
+    unsafe {
+        core::ptr::write_bytes(
+            record.cast::<u8>(),
+            0,
+            core::mem::size_of::<SysEnterRecord>(),
+        );
+    }
+    unsafe {
+        (*record).id = to_clong(syscall_id);
+        (*record).args = to_ulong_args(args);
+    }
+
+    sys_enter_writev(TracePointContext::new(record.cast()))
 }
 
 #[raw_tracepoint(tracepoint = "sys_exit")]

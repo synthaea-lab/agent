@@ -12,20 +12,20 @@ use schema::{
     AmsiContentEvent, AssemblyLoadEvent, AuthEvent, AuthKind, AuthOutcome, BitsJobEvent,
     BitsJobState, BpfEvent, CapSetEvent, ConnectEvent, DefenderEvent, DefenderEventKind,
     DnsQueryEvent, Event, EventMeta, ExecEvent, FileChmodEvent, FileChownEvent, FileDeleteEvent,
-    FileOpenEvent, FileQuarantineEvent, FileRemovexattrEvent, FileRenameEvent, FileSetTimeEvent,
-    FileSetxattrEvent, FileWriteEvent, GatekeeperVerdictEvent, HttpClientCount, HttpEvidence,
-    HttpRequestEvent, HttpSignature, HttpSummaryEvent, IdentityChangeEvent, IdentityChangeKind,
-    ImageLoadEvent, KerberosDelegationFailureEvent, KerberosDelegationFailureKind,
-    KernelModuleAction, KernelModuleEvent, LdapSearchEvent, ListenPortEvent, LogClearedEvent,
-    MemfdCreateEvent, MountEvent, NamespaceEvent, NamespaceSyscall, NetworkFlowEvent,
-    NtlmAuthEvent, NtlmDirection, POLICY_MECHANISM_SELINUX, PackageChangeEvent, PackageChangeKind,
-    PolicyDenialEvent, PrctlEvent, ProcessAccessEvent, ProcessVmReadEvent, ProcessVmWriteEvent,
-    PtraceEvent, RawVolumeOpenEvent, ReadlineInputEvent, RegistryKey, RegistrySetEvent,
-    RemoteThreadEvent, RlimitEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType,
-    SignalEvent, SmbConnectEvent, SocketAcceptEvent, SocketBindEvent, SocketCreateEvent,
-    SocketListenEvent, TccDecisionEvent, TlsCaptureEvent, TlsDirection, TlsLibraryType,
-    UdpRecvEvent, UdpSendEvent, UnitStopEvent, User, WmiActivityEvent, WmiBindingEvent,
-    XpcConnectEvent,
+    FileLinkEvent, FileOpenEvent, FileQuarantineEvent, FileRemovexattrEvent, FileRenameEvent,
+    FileSetTimeEvent, FileSetxattrEvent, FileWriteEvent, GatekeeperVerdictEvent, HttpClientCount,
+    HttpEvidence, HttpRequestEvent, HttpSignature, HttpSummaryEvent, IdentityChangeEvent,
+    IdentityChangeKind, ImageLoadEvent, KerberosDelegationFailureEvent,
+    KerberosDelegationFailureKind, KernelModuleAction, KernelModuleEvent, LdapSearchEvent,
+    LinkKind, ListenPortEvent, LogClearedEvent, MemfdCreateEvent, MountEvent, NamespaceEvent,
+    NamespaceSyscall, NetworkFlowEvent, NtlmAuthEvent, NtlmDirection, POLICY_MECHANISM_SELINUX,
+    PackageChangeEvent, PackageChangeKind, PolicyDenialEvent, PrctlEvent, ProcessAccessEvent,
+    ProcessVmReadEvent, ProcessVmWriteEvent, PtraceEvent, RawVolumeOpenEvent, ReadlineInputEvent,
+    RegistryKey, RegistrySetEvent, RemoteThreadEvent, RlimitEvent, ScriptBlockEvent, SessionEvent,
+    SessionState, ShellType, SignalEvent, SmbConnectEvent, SocketAcceptEvent, SocketBindEvent,
+    SocketCreateEvent, SocketListenEvent, TccDecisionEvent, TlsCaptureEvent, TlsDirection,
+    TlsLibraryType, UdpRecvEvent, UdpSendEvent, UnitStopEvent, User, WmiActivityEvent,
+    WmiBindingEvent, XpcConnectEvent,
     detection::{Detection, DetectionSource, IocKind, ScoreAttribution, Severity},
 };
 
@@ -1813,9 +1813,120 @@ fn file_rename_golden() {
             },
             old_path: "/home/user/invoice.pdf".into(),
             new_path: "/home/user/invoice.pdf.locked".into(),
+            exchange: false,
             executable_path: Some("/tmp/encryptor".into()),
         }),
         "file_rename",
+    );
+}
+
+#[test]
+fn file_rename_exchange_golden() {
+    // v76: `renameat2(2)` with `RENAME_EXCHANGE`, the payload swapped with a cron job. Both paths
+    // are destinations, which `exchange` is how a rule knows.
+    assert_golden(
+        &Event::FileRename(FileRenameEvent {
+            meta: EventMeta {
+                pid: 7004,
+                ppid: 7000,
+                user: User::Unix { uid: 0, gid: 0 },
+                timestamp_ns: 1_756_900_013_000_000_000,
+                comm: "mv".into(),
+                container: None,
+                process_generation: None,
+                parent_process_generation: None,
+            },
+            old_path: "/etc/cron.d/backup".into(),
+            new_path: "/tmp/payload".into(),
+            exchange: true,
+            executable_path: Some("/usr/bin/mv".into()),
+        }),
+        "file_rename_exchange",
+    );
+}
+
+#[test]
+fn a_rename_that_is_not_an_exchange_does_not_serialize_the_flag() {
+    // The plain rename of v75 and before must come out byte for byte the same: `file_rename.json`
+    // has no `exchange` key, and this is the one test that says why.
+    let serialized = serde_json::to_value(Event::FileRename(FileRenameEvent {
+        meta: EventMeta {
+            pid: 1,
+            ppid: 0,
+            user: User::Unix { uid: 0, gid: 0 },
+            timestamp_ns: 0,
+            comm: "mv".into(),
+            container: None,
+            process_generation: None,
+            parent_process_generation: None,
+        },
+        old_path: "/a".into(),
+        new_path: "/b".into(),
+        exchange: false,
+        executable_path: None,
+    }))
+    .unwrap();
+    assert!(serialized.get("exchange").is_none(), "{serialized}");
+}
+
+#[test]
+fn a_v75_rename_fixture_deserializes_as_not_an_exchange() {
+    let old: Event = serde_json::from_str(include_str!("fixtures/v75/file_rename.json"))
+        .expect("a v75 rename deserializes under the v76 type");
+    let Event::FileRename(rename) = old else {
+        panic!("wrong variant")
+    };
+    assert!(!rename.exchange);
+}
+
+#[test]
+fn file_link_symlink_golden() {
+    // v76: a symlink in /tmp to the shadow file: a read through it names `/tmp/.x`.
+    assert_golden(
+        &Event::FileLink(FileLinkEvent {
+            meta: EventMeta {
+                pid: 7005,
+                ppid: 7000,
+                user: User::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+                timestamp_ns: 1_756_900_014_000_000_000,
+                comm: "ln".into(),
+                container: None,
+                process_generation: None,
+                parent_process_generation: None,
+            },
+            kind: LinkKind::Symlink,
+            target: "/etc/shadow".into(),
+            link_path: "/tmp/.x".into(),
+            executable_path: Some("/usr/bin/ln".into()),
+        }),
+        "file_link_symlink",
+    );
+}
+
+#[test]
+fn file_link_hardlink_golden() {
+    // v76: a hard link of a staged payload into cron's directory, no executable path resolved.
+    assert_golden(
+        &Event::FileLink(FileLinkEvent {
+            meta: EventMeta {
+                pid: 7006,
+                ppid: 7000,
+                user: User::Unix { uid: 0, gid: 0 },
+                timestamp_ns: 1_756_900_015_000_000_000,
+                comm: "ln".into(),
+                container: None,
+                process_generation: None,
+                parent_process_generation: None,
+            },
+            kind: LinkKind::Hardlink,
+            target: "/tmp/payload".into(),
+            link_path: "/etc/cron.d/job".into(),
+            executable_path: None,
+        }),
+        "file_link_hardlink",
     );
 }
 
@@ -3229,6 +3340,7 @@ fn meta_accessor_covers_all_variants() {
             meta: meta.clone(),
             old_path: String::new(),
             new_path: String::new(),
+            exchange: false,
             executable_path: None,
         }),
         Event::FileSetTime(FileSetTimeEvent {

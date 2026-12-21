@@ -90,7 +90,7 @@ pub(crate) use stateless::{
 // crate-internally for the tests under `src/tests/`.
 pub use stateless::{
     evaluate_bpf_operation, evaluate_connect, evaluate_exec, evaluate_file_delete,
-    evaluate_file_open, evaluate_file_rename, evaluate_file_set_time,
+    evaluate_file_link, evaluate_file_open, evaluate_file_rename, evaluate_file_set_time,
     evaluate_kerberos_delegation_failure, evaluate_kernel_module, evaluate_log_cleared,
     evaluate_process_vm_write, evaluate_raw_volume_open, evaluate_signal,
 };

@@ -1,18 +1,23 @@
-//! File write/delete/rename (issue #262)
+//! File write/delete/rename (issue #262). Writes are `write`, `pwrite64` and the vectored
+//! `writev`/`pwritev`/`pwritev2`.
 
 use aya_ebpf::{
-    helpers::{bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_user_str_bytes},
+    helpers::{
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_user,
+        bpf_probe_read_user_str_bytes,
+    },
     macros::{map, raw_tracepoint},
     maps::{PerCpuArray, RingBuf},
     programs::{RawTracePointContext, TracePointContext},
 };
 use sensor_linux_wire::{
-    FileDeleteEvent, FileRenameEvent, FileWriteEvent, file_filter, is_filtered_path,
+    FileDeleteEvent, FileRenameEvent, FileWriteEvent, MAX_IOV_SUMMED, file_filter, iov_total,
+    is_filtered_path, renameat2_event_flags,
 };
 
 use super::{FILE_FILTER_PROGS, stored_path_filtered};
 use crate::{
-    arch::{SyscallRecord, arg_offset},
+    arch::{CULong, SyscallRecord, arg_offset},
     fill_event_meta, into_ret,
     mount_signal::signal::is_agent_own_pid,
 };
@@ -53,6 +58,8 @@ pub(crate) const WRITE_FD_OFFSET: usize = arg_offset(0);
 pub(crate) const WRITE_BUF_OFFSET: usize = arg_offset(1);
 pub(crate) const WRITE_COUNT_OFFSET: usize = arg_offset(2);
 
+/// `write(2)` and `pwrite64(2)`: `pwrite64(fd, buf, count, pos)` keeps `write`'s first three
+/// arguments in place, so one handler reads both and `raw_sys_enter` routes the two ids to it.
 pub fn sys_enter_write(ctx: TracePointContext) -> u32 {
     into_ret(try_sys_enter_write(ctx))
 }
@@ -62,6 +69,58 @@ fn try_sys_enter_write(ctx: TracePointContext) -> Result<u32, u32> {
 
     let count: u64 = unsafe { ctx.read_ulong_arg(WRITE_COUNT_OFFSET).map_err(|_| 1u32)? };
 
+    emit_file_write_event(fd, count)
+}
+
+/// `writev(fd, iov, vlen)`, `pwritev(fd, iov, vlen, pos_l, pos_h)` and `pwritev2(..., flags)`:
+/// the first three arguments are the same, so one handler reads the three. `bytes_requested` is
+/// the sum of the first [`MAX_IOV_SUMMED`] `iov_len`s (a lower bound past that); a read that
+/// fails stops the sum and the event still goes out, so a write is never lost for an unreadable
+/// array. Called from `raw_writev_enter` only: a loop of helper calls does not fit the routers'
+/// verifier budget.
+pub fn sys_enter_writev(ctx: TracePointContext) -> u32 {
+    into_ret(try_sys_enter_writev(ctx))
+}
+
+fn try_sys_enter_writev(ctx: TracePointContext) -> Result<u32, u32> {
+    let fd: u64 = unsafe { ctx.read_ulong_arg(WRITE_FD_OFFSET).map_err(|_| 1u32)? };
+    let iov_ptr: u64 = unsafe { ctx.read_ulong_arg(WRITEV_IOV_OFFSET).map_err(|_| 1u32)? };
+    let vlen: u64 = unsafe { ctx.read_ulong_arg(WRITEV_VLEN_OFFSET).map_err(|_| 1u32)? };
+
+    emit_file_write_event(fd, iovec_total(iov_ptr, vlen))
+}
+
+/// `iov`(24) and `vlen`(32) of `sys_enter_writev` and its positional siblings, which keep `fd`
+/// at 16 like `write` (the standard `syscalls:*` layout, see `sys_enter_openat` in `open.rs`;
+/// the `buf`/`count` pair of `write` sits at the same two slots).
+const WRITEV_IOV_OFFSET: usize = arg_offset(1);
+const WRITEV_VLEN_OFFSET: usize = arg_offset(2);
+
+/// The sum of the `iov_len` of the first [`MAX_IOV_SUMMED`] entries of the `iovec` array at
+/// `iov_ptr` (`vlen` entries). A `struct iovec` is `{ iov_base, iov_len }`, two `unsigned long`s
+/// (16 bytes on `x86_64`/`aarch64`, 8 on i686), so `iov_len` is the second.
+#[inline(always)]
+fn iovec_total(iov_ptr: u64, vlen: u64) -> u64 {
+    let stride = (2 * core::mem::size_of::<CULong>()) as u64;
+    let len_offset = core::mem::size_of::<CULong>() as u64;
+    let mut total = 0u64;
+    // A constant trip count: the verifier bounds the loop by it, not by `vlen`.
+    for i in 0..MAX_IOV_SUMMED as u64 {
+        if i >= vlen {
+            break;
+        }
+        let entry = iov_ptr.wrapping_add(i * stride).wrapping_add(len_offset);
+        // SAFETY: `bpf_probe_read_user` faults safely on a bad user address and returns an error.
+        match unsafe { bpf_probe_read_user(entry as *const CULong) } {
+            Ok(len) => total = iov_total(total, len),
+            Err(_) => break,
+        }
+    }
+    total
+}
+
+/// Emits the `FileWriteEvent` of one write-family call, unless the caller is the agent itself.
+fn emit_file_write_event(fd: u64, count: u64) -> Result<u32, u32> {
     let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
     if is_agent_own_pid(pid) {
         return Ok(0);
@@ -243,6 +302,26 @@ const RENAMEAT2_OLDDFD_OFFSET: usize = arg_offset(0);
 const RENAMEAT2_NEWDFD_OFFSET: usize = arg_offset(2);
 const RENAMEAT2_OLDNAME_PTR_OFFSET: usize = arg_offset(1);
 const RENAMEAT2_NEWNAME_PTR_OFFSET: usize = arg_offset(3);
+/// `flags`, the fifth argument: `RENAME_NOREPLACE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`
+/// (`sensor_linux_wire::RENAME_*`). `RENAME_EXCHANGE` swaps the two paths, so both are
+/// destinations; userspace reads it from [`FileRenameEvent::flags`]. Same record as the
+/// `x86_64`/`aarch64` offsets above (`flags` at 48); i686 inferred like the rest.
+const RENAMEAT2_FLAGS_OFFSET: usize = arg_offset(4);
+
+/// What a `rename`-family handler hands to [`emit_file_rename_event`]. One reference, not six
+/// scalars: the out-of-line variant below is a real BPF-to-BPF call, and BPF passes at most five
+/// arguments in registers (`raw` and the four before `flags` already used them all), so a sixth
+/// does not compile.
+#[derive(Clone, Copy)]
+struct RenameArgs {
+    olddfd: i32,
+    oldname_ptr: u64,
+    newdfd: i32,
+    newname_ptr: u64,
+    /// The `renameat2(2)` flags, already masked to the wire's `u16`; zero for the two syscalls
+    /// that take none.
+    flags: u16,
+}
 
 #[inline(always)]
 pub fn sys_enter_rename<const TC: bool>(raw: &RawTracePointContext, ctx: TracePointContext) -> u32 {
@@ -263,7 +342,16 @@ fn try_sys_enter_rename<const TC: bool>(
             .map_err(|_| 1u32)?
     };
 
-    emit_file_rename_event::<TC>(raw, AT_FDCWD, oldname_ptr, AT_FDCWD, newname_ptr)
+    emit_file_rename_event::<TC>(
+        raw,
+        &RenameArgs {
+            olddfd: AT_FDCWD,
+            oldname_ptr,
+            newdfd: AT_FDCWD,
+            newname_ptr,
+            flags: 0,
+        },
+    )
 }
 
 #[inline(always)]
@@ -299,7 +387,16 @@ fn try_sys_enter_renameat<const TC: bool>(
             .map_err(|_| 1u32)?
     } as i32;
 
-    emit_file_rename_event::<TC>(raw, olddfd, oldname_ptr, newdfd, newname_ptr)
+    emit_file_rename_event::<TC>(
+        raw,
+        &RenameArgs {
+            olddfd,
+            oldname_ptr,
+            newdfd,
+            newname_ptr,
+            flags: 0,
+        },
+    )
 }
 
 #[inline(always)]
@@ -334,24 +431,34 @@ fn try_sys_enter_renameat2<const TC: bool>(
         ctx.read_ulong_arg(RENAMEAT2_NEWDFD_OFFSET)
             .map_err(|_| 1u32)?
     } as i32;
+    // An `unsigned int` in a register whose upper half is unspecified, masked to the three flags
+    // the kernel defines. A read that fails gives no flags and the event still goes out, as a
+    // plain rename (as every `renameat2` did before this field), instead of being dropped.
+    let flags =
+        renameat2_event_flags(unsafe { ctx.read_ulong_arg(RENAMEAT2_FLAGS_OFFSET).unwrap_or(0) });
 
-    emit_file_rename_event::<TC>(raw, olddfd, oldname_ptr, newdfd, newname_ptr)
+    emit_file_rename_event::<TC>(
+        raw,
+        &RenameArgs {
+            olddfd,
+            oldname_ptr,
+            newdfd,
+            newname_ptr,
+            flags,
+        },
+    )
 }
 
 /// Shared by `sys_enter_rename`/`sys_enter_renameat`/`sys_enter_renameat2` above.
 #[inline(always)]
 fn emit_file_rename_event<const TC: bool>(
     raw: &RawTracePointContext,
-
-    olddfd: i32,
-    oldname_ptr: u64,
-    newdfd: i32,
-    newname_ptr: u64,
+    args: &RenameArgs,
 ) -> Result<u32, u32> {
     if TC {
-        build_file_rename_event::<true>(raw, olddfd, oldname_ptr, newdfd, newname_ptr)
+        build_file_rename_event::<true>(raw, args)
     } else {
-        emit_file_rename_event_inline(raw, olddfd, oldname_ptr, newdfd, newname_ptr)
+        emit_file_rename_event_inline(raw, args)
     }
 }
 
@@ -361,25 +468,24 @@ fn emit_file_rename_event<const TC: bool>(
 #[inline(never)]
 fn emit_file_rename_event_inline(
     raw: &RawTracePointContext,
-
-    olddfd: i32,
-    oldname_ptr: u64,
-    newdfd: i32,
-    newname_ptr: u64,
+    args: &RenameArgs,
 ) -> Result<u32, u32> {
-    build_file_rename_event::<false>(raw, olddfd, oldname_ptr, newdfd, newname_ptr)
+    build_file_rename_event::<false>(raw, args)
 }
 
 /// The body of `emit_file_rename_event`, for both routers.
 #[inline(always)]
 fn build_file_rename_event<const TC: bool>(
     raw: &RawTracePointContext,
-
-    olddfd: i32,
-    oldname_ptr: u64,
-    newdfd: i32,
-    newname_ptr: u64,
+    args: &RenameArgs,
 ) -> Result<u32, u32> {
+    let RenameArgs {
+        olddfd,
+        oldname_ptr,
+        newdfd,
+        newname_ptr,
+        flags,
+    } = *args;
     let comm = bpf_get_current_comm().map_err(|_| 1u32)?;
     let uid_gid = aya_ebpf::helpers::bpf_get_current_uid_gid();
 
@@ -394,6 +500,7 @@ fn build_file_rename_event<const TC: bool>(
         );
         (*e).old_dfd = olddfd;
         (*e).new_dfd = newdfd;
+        (*e).flags = flags;
 
         if oldname_ptr != 0
             && let Ok(path) =

@@ -220,6 +220,7 @@ fn rename_stream(old_path: &str, new_path: &str, timestamp_ns: u64) -> schema::F
         },
         old_path: old_path.into(),
         new_path: new_path.into(),
+        exchange: false,
         executable_path: None,
     }
 }

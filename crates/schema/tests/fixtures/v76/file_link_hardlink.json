@@ -1,0 +1,13 @@
+{
+  "type": "file_link",
+  "meta": {
+    "pid": 7006,
+    "ppid": 7000,
+    "user": { "os": "unix", "uid": 0, "gid": 0 },
+    "timestamp_ns": 1756900015000000000,
+    "comm": "ln"
+  },
+  "kind": "hardlink",
+  "target": "/tmp/payload",
+  "link_path": "/etc/cron.d/job"
+}

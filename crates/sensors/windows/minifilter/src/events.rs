@@ -121,6 +121,7 @@ pub fn to_event(message: &Message, volumes: &VolumeMap) -> Option<Event> {
             meta,
             old_path: volumes.normalize(old_path),
             new_path: volumes.normalize(new_path),
+            exchange: false,
             executable_path: None,
         })),
         Body::SetTime {

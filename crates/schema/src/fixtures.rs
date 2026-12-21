@@ -31,18 +31,18 @@ use crate::{
     AmsiContentEvent, AssemblyLoadEvent, AuthEvent, AuthKind, AuthOutcome, BitsJobEvent,
     BitsJobState, BpfEvent, CapSetEvent, ConnectEvent, DefenderEvent, DefenderEventKind,
     DnsQueryEvent, EventMeta, ExecEvent, FileChmodEvent, FileChownEvent, FileDeleteEvent,
-    FileOpenEvent, FileQuarantineEvent, FileRemovexattrEvent, FileRenameEvent, FileSetTimeEvent,
-    FileSetxattrEvent, FileWriteEvent, HttpRequestEvent, HttpSignature, HttpSummaryEvent,
-    IdentityChangeEvent, IdentityChangeKind, ImageLoadEvent, KerberosDelegationFailureEvent,
-    KerberosDelegationFailureKind, KernelModuleAction, KernelModuleEvent, LdapSearchEvent,
-    ListenPortEvent, LogClearedEvent, MemfdCreateEvent, NamespaceEvent, NamespaceSyscall,
-    NetworkFlowEvent, NtlmAuthEvent, NtlmDirection, PackageChangeEvent, PackageChangeKind,
-    PolicyDenialEvent, PrctlEvent, ProcessAccessEvent, ProcessVmReadEvent, ProcessVmWriteEvent,
-    PtraceEvent, RawVolumeOpenEvent, ReadlineInputEvent, RegistryKey, RegistrySetEvent,
-    RemoteThreadEvent, RlimitEvent, ScriptBlockEvent, SessionEvent, SessionState, ShellType,
-    SmbConnectEvent, SocketAcceptEvent, SocketBindEvent, SocketCreateEvent, SocketListenEvent,
-    TlsCaptureEvent, TlsDirection, TlsLibraryType, UdpRecvEvent, UdpSendEvent, User,
-    WmiActivityEvent, WmiBindingEvent,
+    FileLinkEvent, FileOpenEvent, FileQuarantineEvent, FileRemovexattrEvent, FileRenameEvent,
+    FileSetTimeEvent, FileSetxattrEvent, FileWriteEvent, HttpRequestEvent, HttpSignature,
+    HttpSummaryEvent, IdentityChangeEvent, IdentityChangeKind, ImageLoadEvent,
+    KerberosDelegationFailureEvent, KerberosDelegationFailureKind, KernelModuleAction,
+    KernelModuleEvent, LdapSearchEvent, LinkKind, ListenPortEvent, LogClearedEvent,
+    MemfdCreateEvent, NamespaceEvent, NamespaceSyscall, NetworkFlowEvent, NtlmAuthEvent,
+    NtlmDirection, PackageChangeEvent, PackageChangeKind, PolicyDenialEvent, PrctlEvent,
+    ProcessAccessEvent, ProcessVmReadEvent, ProcessVmWriteEvent, PtraceEvent, RawVolumeOpenEvent,
+    ReadlineInputEvent, RegistryKey, RegistrySetEvent, RemoteThreadEvent, RlimitEvent,
+    ScriptBlockEvent, SessionEvent, SessionState, ShellType, SmbConnectEvent, SocketAcceptEvent,
+    SocketBindEvent, SocketCreateEvent, SocketListenEvent, TlsCaptureEvent, TlsDirection,
+    TlsLibraryType, UdpRecvEvent, UdpSendEvent, User, WmiActivityEvent, WmiBindingEvent,
 };
 
 /// The TEST-NET-1 address every address-carrying fixture defaults to.
@@ -442,6 +442,19 @@ pub fn file_rename() -> FileRenameEvent {
         meta: meta(),
         old_path: String::new(),
         new_path: String::new(),
+        exchange: false,
+        executable_path: None,
+    }
+}
+
+/// Neutral [`FileLinkEvent`]: a symlink with empty paths.
+#[must_use]
+pub fn file_link() -> FileLinkEvent {
+    FileLinkEvent {
+        meta: meta(),
+        kind: LinkKind::Symlink,
+        target: String::new(),
+        link_path: String::new(),
         executable_path: None,
     }
 }

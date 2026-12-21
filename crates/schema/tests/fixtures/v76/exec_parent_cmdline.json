@@ -1,0 +1,24 @@
+{
+  "type": "exec",
+  "meta": {
+    "pid": 5120,
+    "ppid": 812,
+    "user": {
+      "os": "unix",
+      "uid": 997,
+      "gid": 997
+    },
+    "timestamp_ns": 1756900009000000000,
+    "comm": "sh"
+  },
+  "image_path": "/usr/bin/dash",
+  "cmdline": "sh -c id",
+  "argv": [
+    "sh",
+    "-c",
+    "id"
+  ],
+  "parent_comm": "java",
+  "parent_image_path": "/usr/lib/jvm/java-17-openjdk-amd64/bin/java",
+  "parent_cmdline": "/usr/lib/jvm/java-17-openjdk-amd64/bin/java -Dcatalina.base=/var/lib/tomcat9 org.apache.catalina.startup.Bootstrap start"
+}

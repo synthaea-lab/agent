@@ -398,7 +398,13 @@ pub mod time;
 /// Bumped 74 → 75 for [`Event::WmiBinding`]: a permanent WMI event subscription made active
 /// (WMI-Activity EID 5861), with the consumer's class and what it runs (T1546.003).
 /// Windows-only.
-pub const SCHEMA_VERSION: u32 = 75;
+///
+/// Bumped 75 → 76 for the Linux file-event gaps of the eBPF audit, in one change: the new
+/// [`Event::FileLink`] (`symlink(2)`, `symlinkat(2)`, `link(2)`, `linkat(2)`: the link a process
+/// makes to read a credential file or to plant a persistence file or a binary through a name it
+/// controls) and [`FileRenameEvent::exchange`] (`renameat2(2)` with `RENAME_EXCHANGE`: both paths
+/// of the swap are destinations). Both are additive: `exchange` is not serialized when false.
+pub const SCHEMA_VERSION: u32 = 76;
 
 mod auth;
 mod event;

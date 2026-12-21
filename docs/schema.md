@@ -99,12 +99,12 @@ only, so a new beacon counter is additive and does not bump the version.
 
 ### Event families
 
-The current version has 62 variants. Grouped by family:
+The current version has 64 variants. Grouped by family:
 
 | Family | Variants | Platforms |
 |---|---|---|
 | Process | `Exec`, `ImageLoad`, `AssemblyLoad`, `RemoteThread`, `ProcessAccess`, `Signal`, `UnitStop` | all, or the platform named in the struct doc |
-| File | `FileOpen`, `FileWrite`, `FileDelete`, `FileRename`, `FileSetTime`, `RawVolumeOpen`, `FileChmod`, `FileChown`, `FileSetxattr`, `FileRemovexattr`, `FileQuarantine` | Linux/macOS/Windows depending on variant |
+| File | `FileOpen`, `FileWrite`, `FileDelete`, `FileRename`, `FileLink`, `FileSetTime`, `RawVolumeOpen`, `FileChmod`, `FileChown`, `FileSetxattr`, `FileRemovexattr`, `FileQuarantine` | Linux/macOS/Windows depending on variant |
 | Network | `Connect`, `DnsQuery`, `UdpSend`, `UdpRecv`, `ListenPort`, `NetworkFlow`, `SocketBind`, `SocketListen`, `SocketAccept`, `SocketCreate`, `SmbConnect`, `TlsCapture` | mostly Linux, `SmbConnect` Windows |
 | Identity and sessions | `Auth`, `Session`, `NtlmAuth`, `KerberosDelegationFailure`, `LdapSearch`, `IdentityChange`, `CapSet` | `Auth` is shared, the rest are platform-specific |
 | Script and command text | `ScriptBlock`, `AmsiContent`, `WmiActivity`, `ReadlineInput` | Windows, `ReadlineInput` Linux |
@@ -247,7 +247,7 @@ rules.
 
 ### The rule
 
-[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 75) is bumped on
+[`SCHEMA_VERSION`](../crates/schema/src/lib.rs) (currently 76) is bumped on
 **every serialization-visible change**, including additive ones. A change is
 visible in three ways:
 

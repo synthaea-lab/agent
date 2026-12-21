@@ -703,11 +703,23 @@ const CORRELATOR_PERSISTENCE_PATTERNS: &[&str] = &[
 const LINUX_WRITE_INTENT_MASK: u32 = 0o1 | 0o2 | 0o100 | 0o1000;
 
 fn is_persistence_write_event(event: &Event) -> Option<&str> {
-    let path = match event {
-        Event::FileOpen(fo) if (fo.flags & LINUX_WRITE_INTENT_MASK) != 0 => fo.path.as_str(),
-        Event::FileRename(fr) => fr.new_path.as_str(),
-        _ => return None,
-    };
+    match event {
+        Event::FileOpen(fo) if (fo.flags & LINUX_WRITE_INTENT_MASK) != 0 => {
+            persistence_path(&fo.path)
+        }
+        // A `RENAME_EXCHANGE` puts each file where the other was: `old_path` is a destination
+        // too, which a plain rename's is not.
+        Event::FileRename(fr) => persistence_path(&fr.new_path).or_else(|| {
+            fr.exchange
+                .then(|| persistence_path(&fr.old_path))
+                .flatten()
+        }),
+        _ => None,
+    }
+}
+
+/// `path` itself when it is in one of [`CORRELATOR_PERSISTENCE_PATTERNS`], read lexically.
+fn persistence_path(path: &str) -> Option<&str> {
     let normalized = normalize_lexical_path(path);
     let candidate = if normalized.starts_with('/') {
         normalized
@@ -970,9 +982,39 @@ mod linux_lot2_correlation_tests {
             meta: meta(602, "bash", 2_000),
             old_path: "/tmp/keys.tmp".to_string(),
             new_path: "/home/alice/.ssh/authorized_keys".to_string(),
+            exchange: false,
             executable_path: None,
         }));
         assert!(rule_external_connect_persistence(602, Some(99), &bus2).is_none());
+    }
+
+    /// An external connection, then `.ssh/authorized_keys` swapped with a staged file by
+    /// `renameat2`, `authorized_keys` as `old_path`: only an exchange puts the staged file there.
+    fn connect_then_swap_authorized_keys(pid: u32, exchange: bool) -> EventBus {
+        let mut bus = EventBus::new(Duration::from_secs(60));
+        bus.push(connect(pid, "bash", "198.51.100.42", 443, 1_000));
+        bus.push(Event::FileRename(FileRenameEvent {
+            meta: meta(pid, "bash", 2_000),
+            old_path: "/home/alice/.ssh/authorized_keys".to_string(),
+            new_path: "/tmp/keys.tmp".to_string(),
+            exchange,
+            executable_path: None,
+        }));
+        bus
+    }
+
+    #[test]
+    fn a_rename_exchange_onto_a_persistence_path_completes_the_network_to_persistence_chain() {
+        let bus = connect_then_swap_authorized_keys(603, true);
+        let alert = rule_external_connect_persistence(603, Some(99), &bus)
+            .expect("the swapped-in file is now authorized_keys");
+        assert!(alert.message.contains("/home/alice/.ssh/authorized_keys"));
+    }
+
+    #[test]
+    fn the_same_rename_without_the_exchange_flag_moves_the_file_away_and_does_not() {
+        let bus = connect_then_swap_authorized_keys(604, false);
+        assert!(rule_external_connect_persistence(604, Some(99), &bus).is_none());
     }
 
     fn exec_event(pid: u32, comm: &str, image_path: &str, ts: u64) -> Event {

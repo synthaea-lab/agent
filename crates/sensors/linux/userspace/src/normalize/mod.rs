@@ -15,7 +15,7 @@ mod process;
 
 pub use self::{
     file::{
-        file_chmod, file_chown, file_delete, file_open, file_removexattr, file_rename,
+        file_chmod, file_chown, file_delete, file_link, file_open, file_removexattr, file_rename,
         file_set_time, file_setxattr, file_write, mount,
     },
     network::{
@@ -32,7 +32,7 @@ pub use self::{
 /// Tripwire: bumping the wire ABI must come here to revisit the mappings below. Raise the
 /// number once every mapping in this module has been checked against the new wire structs.
 /// What each version changed is listed on [`wire::WIRE_VERSION`]; it is not repeated here.
-const _: () = assert!(wire::WIRE_VERSION == 33);
+const _: () = assert!(wire::WIRE_VERSION == 34);
 
 /// Like `wire::comm_str`, but an empty buffer means "not captured" rather than the empty string —
 /// the probe leaves `pcomm` zeroed when the fork-lineage map had no entry.

@@ -102,7 +102,7 @@ use `deny_unknown_fields`, so a typo in a key is an error.
 | `log.dir` | path, required | absolute | read and printed; not yet used to write the agent's log |
 | `log.level` | string, `info` | `trace` / `debug` / `info` / `warn` / `error`, any case | tracing filter |
 | `log.max_mb` | u64, `1024` | > 0 | validated only |
-| `storage.state_dir` | path, required | absolute | release/rotation state, content, inventory, deception |
+| `storage.state_dir` | path, required | absolute | release/rotation state, content, inventory, deception, the enrolled tenant (`tenant_id`, written by `cli enroll`) |
 | `storage.spool_max_mb` | u64, `4096` | > 0 | cap of **each** of the two upload spools ([State and storage](state-and-storage.md#how-the-agent-uses-it)) |
 | `ipc.endpoint` | string, required | named pipe `\\.\pipe\...` on Windows, absolute path elsewhere | `crates/ipc`, `cli` |
 | `resources.worker_threads` | u32, `0` | | validated only |

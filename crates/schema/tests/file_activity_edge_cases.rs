@@ -72,6 +72,7 @@ fn file_rename_special_chars() {
             meta: test_meta("encryptor"),
             old_path: old.into(),
             new_path: new.into(),
+            exchange: false,
             executable_path: None,
         });
 
@@ -113,6 +114,7 @@ fn file_rename_unicode() {
             meta: test_meta("encryptor"),
             old_path: old.into(),
             new_path: new.into(),
+            exchange: false,
             executable_path: None,
         });
 
@@ -218,6 +220,7 @@ fn file_rename_same_path() {
         meta: test_meta("renamer"),
         old_path: path.into(),
         new_path: path.into(),
+        exchange: false,
         executable_path: None,
     });
 
@@ -241,6 +244,7 @@ fn file_rename_cross_filesystem() {
         meta: test_meta("mv"),
         old_path: "/home/user/file.txt".into(),
         new_path: "/tmp/file.txt".into(),
+        exchange: false,
         executable_path: None,
     });
 
@@ -263,6 +267,7 @@ fn file_rename_multiple_extensions() {
         meta: test_meta("encryptor"),
         old_path: "/home/user/invoice.pdf".into(),
         new_path: "/home/user/invoice.pdf.locked.encrypted.ransom".into(),
+        exchange: false,
         executable_path: None,
     });
 

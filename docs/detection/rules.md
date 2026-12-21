@@ -203,7 +203,11 @@ never on `comm`, and were found by the no-false-kills corpus (`benign-apt-update
     [`policy::argv_names_package_manager_hook`](../../crates/policy/src/lib.rs)), recorded at its
     exec. A hook that reaches dpkg, rpm or pacman this way, from an APT hook or a shell, is the
     caller's. Note that container or `mock`-style `rpm -ivh --define …` installs also trigger
-    this check and are no longer exempt when writing package files to persistence paths.
+    this check and are no longer exempt when writing package files to persistence paths. A dnf,
+    dnf5 or yum told where its plugins are (`--setopt=pluginpath=DIR`, `--setopt=pluginconfpath=DIR`,
+    any spelling of the name or the two-argument form, a directory that is not one of the
+    distribution's own) is in the same class; a `-c`/`--config` file is not, build tools pass
+    their own ([`policy::package_manager_plugin_locations`](../../crates/policy/src/lib.rs)).
   - Only genuine distribution OS package installers (`dpkg`, `rpm`, `dnf`, `yum`, `zypper`,
     `pacman`, `apk`) living directly under `/usr/bin/`, `/usr/sbin/`, `/bin/` or `/sbin/`
     ([`policy::image_is_os_package_installer`](../../crates/policy/src/lib.rs)) qualify for
@@ -271,12 +275,97 @@ where a `%(…)` macro runs a shell command whenever rpm, or dnf through librpm,
 and for pacman's hook directories (`/etc/pacman.d/hooks/`, `/usr/share/libalpm/hooks/`): all
 are T1546.016.
 
+#### dnf, dnf5 and yum plugins (T1546.016)
+
+A plugin runs inside the package manager, as root, on every transaction, the unattended ones
+(`dnf-makecache.timer`, `dnf-automatic`) included, and the commands of `post-transaction-actions`
+(dnf, `.action` files) and of dnf5's `actions` plugin (`actions.d/`) run as its children. Three
+things are read:
+
+- **The files.** Plugin configuration: `/etc/dnf/plugins/` (which holds
+  `post-transaction-actions.conf` and `post-transaction-actions.d/`), `/etc/dnf/libdnf5-plugins/`,
+  `/etc/yum/pluginconf.d/` and `/etc/yum/post-actions/`. The main files, which carry `pluginpath`,
+  `pluginconfpath` and `plugins`: `/etc/dnf/dnf.conf`, `/etc/dnf/libdnf5.conf.d/` and
+  `/etc/yum.conf`. The code a plugin directory loads: `…/dnf-plugins/` (Python modules),
+  `…/yum-plugins/`, `…/libdnf5/plugins/` and `…/dnf5/plugins/` (dnf5's shared objects). The
+  `/etc/` entries start at the root (a build or image tree with the same segments is not the
+  place); the code directories match wherever they are, like `/udev/rules.d/`. Renaming a file
+  into one, or making a link there to a file in a staging or home directory
+  ([links](#links-and-rename-exchanges)), is judged like a write. An administrator's own edit of
+  `dnf.conf` (a mirror or proxy option) is reported, like one of `/etc/apt/apt.conf`.
+- **The command line**: [`check_package_manager_plugin_location`](../../crates/rules/src/stateless/persistence.rs),
+  an exec rule. A dnf, dnf5 or yum (the exec image, or the script a Python interpreter is given:
+  `/usr/bin/dnf-3` has `python3` as its image) run with `--setopt=pluginpath=DIR` or
+  `--setopt=pluginconfpath=DIR`, in either spelling, with a `main.` or repository prefix, a
+  case-folded name or a list, is T1546.016. **High** when a directory is one an unprivileged
+  user writes (`/tmp`, `/var/tmp`, `/dev/shm`, `/home`, `/root`) or relative; **Medium** for any
+  other that is not the distribution's own (`/etc/dnf/plugins`, `/etc/dnf/libdnf5-plugins`,
+  `/etc/yum/pluginconf.d`, `/usr/lib/yum-plugins`, `/usr/lib64/libdnf5/plugins`, dnf5's command
+  plugins in `/usr/lib/dnf5/plugins` and `/usr/lib64/dnf5/plugins`, the
+  `dnf-plugins` directory of a Python 3 tree), which, like an empty value, is not reported. A
+  `-c FILE` or `--config FILE` in a staging or home directory is High too: the file can set the
+  same options, and its content is not visible, so it is judged by where it is. Whoever runs it.
+- **The package-install gate**: a dnf, dnf5 or yum run that way is not a package install, so what
+  runs under it is no longer exempt ([above](#linux-persistence-locations)).
+
+Limits. dnf runs rpm's code in its own process, so a package scriptlet and a plugin's action
+are both children of `dnf`, and the writes of either are exempt by lineage while the command is a
+plain `dnf` (pinned by `a_dnf_transaction_writing_a_plugin_file_is_silent_because_librpm_runs_in_dnf`):
+a malicious package installs through the same path as a package, as for rpm and dpkg above, and
+only the plugin files and the command line are watched. `pluginpath` set in a configuration file
+is seen only as the write to that file; one set by an environment variable or a library call
+(`libdnf` from a script) is not seen. `/etc/dnf/dnf5-plugins/` and dnf-automatic's
+`automatic.conf`, whose emitters run a command, are not watched. A plugin loaded from a path in
+`/opt` that a package manager under `/usr/local/bin` reads is outside the image gate's trusted
+directories. Not run in the lab: rules and tests only, no Fedora or Rocky run.
+
 A write-intent open or a rename whose path fills the Linux eBPF 255-byte path buffer
 (`MAX_PATH_LEN - 1`) with repetitive padding segments (`/./`, `//`, `/..`, `/proc/`, at least 8
 sequences and at least 32 bytes of lexical shrinkage) raises **T1036** (`Severity::High`),
 closing padding-truncation evasion (`is_padded_truncated_path` in
 [`persistence.rs`](../../crates/rules/src/stateless/persistence.rs)) without false-positiving on
 legitimate deep paths.
+
+### Links and rename exchanges
+
+Two ways around a path rule, both on Linux (schema v76).
+
+**A link names the file under another path.** An `open` of `/tmp/x` reports `/tmp/x`, never the
+`/etc/shadow` it points at, and the sensor drops a read under `/tmp`, `/var/tmp` and `/dev/shm`
+before it reaches a ring, so CREDENTIAL-READ cannot see a read through a link. A write through a link
+lands on a persistence file or a binary the persistence rule never saw named. The one event that holds
+both ends is the link's creation, so the sensor reports `symlink(2)`, `symlinkat(2)`, `link(2)` and
+`linkat(2)` as a [`FileLinkEvent`](../../crates/schema/src/file.rs) and three rules read it
+([`stateless/links.rs`](../../crates/rules/src/stateless/links.rs)). The target is read lexically, like a
+persistence path: a relative symlink target is joined to the link's own directory, as the kernel does,
+and never to the creator's working directory. The alert shows the target folded (`/tmp/../etc/shadow`
+is `/etc/shadow`) and, when that differs, the target as it was written (`(written as ../etc/shadow)`).
+
+| Rule | Raised when | Technique, severity |
+| --- | --- | --- |
+| Link to a credential file | the target is a file CREDENTIAL-READ classifies. A shadow file always; any other credential file (SSH key, cloud or registry credentials, browser store) only when the link is in a staging (`/tmp`, `/var/tmp`, `/dev/shm`) or web (`/var/www`, `/srv`) directory, or its creator's image is outside the system directories | the credential's own (T1003.008, T1552.004, T1552.001, T1555, T1539); High in a staging or web directory, Medium elsewhere |
+| Staging link to a persistence file | a link in a staging directory points at a persistence location (cron, a unit, a shell profile, `authorized_keys`, `ld.so.preload`). Not a system binary directory, which every virtualenv links to | the location's technique, Medium (the file is not changed yet) |
+| Persistence path or binary that links to a user's file | the new name is a persistence location or a system binary directory and the target is in a staging directory, or in a home directory while the link is not (a dotfile manager's `~/.bashrc` → `~/dotfiles/bashrc` is not reported) | the location's technique (T1554 for `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`), High; suppressed under a package manager's lineage, like a write to the same place |
+
+What stays quiet on purpose: `systemctl enable` (a link to a unit under `/usr/lib/systemd/system`),
+`update-alternatives` (a link into `/etc/alternatives`), a package's own links, the account tools'
+backup of a shadow file (`/etc/shadow-`, a name of the same kind) and a link to a system binary from
+`/tmp`. A link whose absolute path the sensor could not resolve is not guessed at. Not caught: a link to a
+credential file made by a system binary outside a staging or web directory (the shadow file excepted), a
+link whose target is itself a link (nothing is followed), a hard link to a relative path the sensor
+could not anchor, `linkat` of an `O_TMPFILE` descriptor (no special handling), and a link made before
+the agent started. The correlator's network-to-persistence chain does not count a link.
+
+**A `RENAME_EXCHANGE` moves both ways.** `renameat2(2)` with that flag swaps the two paths atomically,
+so the content that was at `old_path` is at `new_path` and the other way round. A rule that reads
+`new_path` as where the file landed sees one of the two moves. `FileRenameEvent::exchange` carries the
+flag, and `RuleState::on_file_rename` judges the landing rules (persistence path, download mark,
+control drop-in) on the event and on `FileRenameEvent::swapped`, the second move as the ordinary rename
+it amounts to: a payload swapped over `/etc/cron.d/job` raises the persistence alert whichever path the
+caller put first (before, only the order that put the cron path second did, and never the exchange
+whose cron path was first). The mass-rename counters (T1486) take the call once, the sink's
+protected-resource guard names an exchange as one, and the correlator's network-to-persistence chain
+reads both paths of an exchange.
 
 ### Linux account-service false positive
 

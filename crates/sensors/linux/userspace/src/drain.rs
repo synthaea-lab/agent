@@ -93,6 +93,7 @@ wire_records!(
     FileWriteEvent,
     FileDeleteEvent,
     FileRenameEvent,
+    FileLinkEvent,
     SocketBindEvent,
     FileChmodEvent,
     FileSetTimeEvent,

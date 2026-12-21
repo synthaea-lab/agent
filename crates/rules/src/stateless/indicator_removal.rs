@@ -153,7 +153,8 @@ pub fn evaluate_log_cleared(event: &schema::LogClearedEvent) -> Vec<Alert> {
 /// recorded lineage, and the `cp -p` of Debian's initramfs builder ([`is_initramfs_builder`]). So is systemd (pid 1)
 /// stamping a persistent timer under `/var/lib/systemd/timers/` (#353), or recording its units-load
 /// time in `/run/systemd/systemd-units-load` at each `daemon-reload`, and so is `systemd-timesyncd`
-/// (by its image) saving `/var/lib/systemd/timesync/clock` at each sync. Everything else stays
+/// (by its image) saving `/var/lib/systemd/timesync/clock` at each sync, and `update-alternatives`
+/// (by its image) stamping the links it manages when an administrator runs it by hand. Everything else stays
 /// Low for the reason above (`touch -d`, `cp -p`, `tar x`, `rsync -t` are ordinary too). Telling a build tool's
 /// `touch` from a targeted stomp needs the parent or a per-process count, which the event does
 /// not carry: not guessed here.

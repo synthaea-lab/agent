@@ -122,7 +122,15 @@ per-type dispatch. It returns the touches to report; `DetectionSink` records the
 each to the ransomware join.
 
 1. [`Tripwires::matches`](../../crates/deception/src/tripwire.rs) looks the event up: a
-   `FileOpen` (with its flags), a `FileDelete`, or a `FileRename` from or onto a canary path.
+   `FileOpen` (with its flags), a `FileDelete`, a `FileRename` from or onto a canary path, or a
+   `FileLink` (Linux, schema v76) to a canary or made at its path. A read or a write through a
+   link reports the link's name, which no canary matches, and a hard link keeps the content
+   alive after the canary is deleted, so the link's creation is the one event that names the
+   canary. The link's target is read as the kernel resolves it (a relative symlink target is
+   relative to the link's directory) and collapsed lexically (`.`, `..`, `//`); a target the
+   event cannot resolve matches by name like any relative path. The touch is `LinkTo` or
+   `LinkAt`, and, like a rename, is never absorbed by the read cooldown. The alert says it in
+   words (`symlink created to it at /tmp/.loot`, `opened, flags 0x41`), never as the `Debug` of the touch.
    Keys are case-folded with separators unified, on every platform. A relative path (the Linux
    sensor reports `openat` names as the caller passed them, so `cd dir && cat name` arrives as
    a bare name) falls back to a match on the file name. Canary names end in random hex, so a
@@ -203,7 +211,8 @@ hold, never kills, because its pid may already belong to another process.
   never overwriting, refresh restoring only missing canaries, `remove` sparing foreign content,
   mtime placement.
 - [`tripwire.rs`](../../crates/deception/src/tripwire.rs) tests: exact, case-folded and
-  relative-name matches, ambiguous names, rename in both directions.
+  relative-name matches, ambiguous names, rename in both directions, links to a canary and at its
+  path (relative and dotted targets, unresolved hard link names).
 - [`allow.rs`](../../crates/deception/src/allow.rs) tests: the allow-list rules and the exec
   table, against a faked process lookup.
 - [`apps/agent/src/deception.rs`](../../apps/agent/src/deception.rs) tests: seed handling, the `/proc`

@@ -326,7 +326,24 @@ pub const fn syscall_nr_from_i32(syscall_nr: i32) -> Option<u32> {
 ///   whose tgid is in `SIGNAL_WATCH_TOOLS`. Before this, only the exec of the `prlimit` binary
 ///   was read, so a renamed copy or a direct call was not seen. New ring buffer `RLIMIT_EVENTS`
 ///   and drop slot [`ring::RLIMIT`].
-pub const WIRE_VERSION: u32 = 33;
+/// - v34: `FileRenameEvent::reserved` becomes `flags`, the `renameat2(2)` flags (zero for
+///   `rename(2)` and `renameat(2)`, which take none). The slot, its size and its offset are
+///   unchanged and a probe that does not fill it still writes zero, so a v33 reader sees no
+///   difference. `RENAME_EXCHANGE` ([`RENAME_EXCHANGE`]) swaps the two paths atomically: the
+///   content that was at `old_path` is now at `new_path` **and the other way round**. Reading
+///   such an event as a plain rename shows one move and hides the other, so a file staged in
+///   `/tmp` could be swapped over `/etc/cron.d/x` or a binary without the second path ever
+///   being seen as a destination. Also adds the link family: `FileLinkEvent` (`symlink(2)`,
+///   `symlinkat(2)`, `link(2)`, `linkat(2)`) with its ring buffer `FILE_LINK_EVENTS`, drop slot
+///   [`ring::FILE_LINK`], handled by a program of its own ([`DISPATCH_SYMLINK`] to
+///   [`DISPATCH_LINKAT`]) filtered on the new name. A symlink under `/tmp` pointing at
+///   `/etc/shadow` is the way around a rule that reads the path a process opened, since an
+///   `open` of the link reports the link's name and never the target. The same version also
+///   routes `pwrite64(2)`, `writev(2)`, `pwritev(2)` and `pwritev2(2)` into the existing
+///   [`FileWriteEvent`] and its ring ([`DISPATCH_PWRITE64`] to [`DISPATCH_PWRITEV2`]): the record
+///   is unchanged, only more syscalls fill it, so a ransomware that writes with them no longer
+///   leaves the write-volume signal empty.
+pub const WIRE_VERSION: u32 = 34;
 
 /// Size of a kernel `comm` buffer (`TASK_COMM_LEN`): 15 bytes of process name plus the NUL.
 pub const TASK_COMM_LEN: usize = 16;
@@ -413,9 +430,11 @@ pub mod ring {
     pub const NAMESPACE: u32 = 32;
     /// Slot of `RLIMIT_EVENTS`.
     pub const RLIMIT: u32 = 33;
+    /// Slot of `FILE_LINK_EVENTS`.
+    pub const FILE_LINK: u32 = 34;
 
     /// Entries of `RING_DROPS`.
-    pub const COUNT: u32 = 34;
+    pub const COUNT: u32 = 35;
 
     /// The ring of each slot, as userspace names it in the drop summary; index = slot.
     pub const NAMES: [&str; COUNT as usize] = [
@@ -453,6 +472,7 @@ pub mod ring {
         "capset",
         "namespace",
         "rlimit",
+        "file_link",
     ];
 
     /// The slots whose total grew past `seen`, with the growth and the new total; `seen` takes the
@@ -536,6 +556,7 @@ pub mod ring {
                 (CAPSET, "capset"),
                 (NAMESPACE, "namespace"),
                 (RLIMIT, "rlimit"),
+                (FILE_LINK, "file_link"),
             ];
             assert_eq!(slots.len(), COUNT as usize);
             let mut seen = [false; COUNT as usize];
@@ -679,6 +700,43 @@ pub const DISPATCH_OPENAT2: u32 = 46;
 /// for the same reason as [`DISPATCH_OPENAT2`]: the number after the last positional handler (46)
 /// was already taken by it.
 pub const DISPATCH_PRLIMIT64: u32 = 47;
+/// Handlers of the link family: `symlink(2)`, `symlinkat(2)`, `link(2)` and `linkat(2)`. A program of
+/// its own (`raw_link_enter`) reads them, as `raw_prlimit_enter` reads `prlimit64(2)`: the routers
+/// are at the verifier's and the map count's limits. One id per syscall because the argument
+/// layouts differ; numbered after [`DISPATCH_PRLIMIT64`].
+pub const DISPATCH_SYMLINK: u32 = 48;
+/// See [`DISPATCH_SYMLINK`].
+pub const DISPATCH_SYMLINKAT: u32 = 49;
+/// See [`DISPATCH_SYMLINK`].
+pub const DISPATCH_LINK: u32 = 50;
+/// See [`DISPATCH_SYMLINK`].
+pub const DISPATCH_LINKAT: u32 = 51;
+/// Handlers of the positional and vectored writes: `pwrite64(2)`, `writev(2)`, `pwritev(2)` and
+/// `pwritev2(2)`. They feed the same [`FileWriteEvent`] and ring as `write(2)` ([`DISPATCH_WRITE`]),
+/// so the volume signals (ransomware write volume) see a process that writes with them too.
+/// `pwrite64` has `write`'s argument layout and is routed to its handler by `raw_sys_enter`; the
+/// other three carry an `iovec` array and are read by a program of their own
+/// (`raw_writev_enter`), which sums the lengths in a bounded loop the routers have no verifier
+/// budget for. One id per syscall, numbered after [`DISPATCH_LINKAT`].
+pub const DISPATCH_PWRITE64: u32 = 52;
+/// See [`DISPATCH_PWRITE64`].
+pub const DISPATCH_WRITEV: u32 = 53;
+/// See [`DISPATCH_PWRITE64`].
+pub const DISPATCH_PWRITEV: u32 = 54;
+/// See [`DISPATCH_PWRITE64`].
+pub const DISPATCH_PWRITEV2: u32 = 55;
+/// How many `iovec` entries of a `writev`-family call the probe adds up. The loop is a constant
+/// bound for the verifier; a call with more entries is reported with the sum of the first
+/// [`MAX_IOV_SUMMED`] (a lower bound of what was requested). Typical callers (`printf` family
+/// flushes, `sendfile`-less copy loops, language runtimes) pass a handful.
+pub const MAX_IOV_SUMMED: usize = 16;
+
+/// `bytes_requested` of a vectored write: the sum of the `iov_len` of the entries read, saturating.
+/// Shared by the probe and the tests so the rule that a sum cannot wrap lives in one place.
+#[must_use]
+pub const fn iov_total(sum: u64, iov_len: u64) -> u64 {
+    sum.saturating_add(iov_len)
+}
 /// Budget for TLS plaintext capture (first N bytes). Chosen to fit comfortably
 /// in a ring-buffer event with metadata while staying under 512 bytes total.
 pub const MAX_TLS_CAPTURE: usize = 256;
@@ -1040,12 +1098,13 @@ pub fn openat2_event_flags(how_flags: Option<u64>) -> i64 {
     }
 }
 
-/// File write (`syscalls:sys_enter_write`/`sys_enter_pwrite64`). No path: `write(2)`
+/// File write (`syscalls:sys_enter_write`, `pwrite64`, `writev`, `pwritev`, `pwritev2`). No path: `write(2)`
 /// takes a file descriptor, and this sensor resolves no fd→path mapping (see the
 /// `WIRE_VERSION` v6 changelog above) — a volume/frequency signal for burst-write
 /// detection (ransomware, mass tampering), not a per-write path trail.
 /// `bytes_requested` is the caller's `count` argument, read at syscall entry — the
-/// actual bytes written (the syscall's return value) is not observed here.
+/// actual bytes written (the syscall's return value) is not observed here. For the vectored
+/// calls it is the sum of the first [`MAX_IOV_SUMMED`] `iov_len`s.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FileWriteEvent {
@@ -1091,13 +1150,90 @@ pub struct FileRenameEvent {
     pub new_path: [u8; MAX_PATH_LEN],
     /// Valid bytes in `new_path`.
     pub new_path_len: u16,
-    /// Explicit padding so the `i32`s below are 4-aligned without implicit padding
-    /// bytes. Always zero.
-    pub reserved: u16,
+    /// The `renameat2(2)` flags, masked to the three the kernel defines
+    /// ([`RENAME_NOREPLACE`], [`RENAME_EXCHANGE`], [`RENAME_WHITEOUT`]); zero for `rename(2)` and
+    /// `renameat(2)`, which take none. Takes the slot of the explicit padding the `i32`s below
+    /// needed (wire v34), so the layout is unchanged.
+    pub flags: u16,
     /// Directory fd `old_path` is relative to; `AT_FDCWD` (-100) for the working directory.
     pub old_dfd: i32,
     /// Directory fd `new_path` is relative to; `AT_FDCWD` (-100) for the working directory.
     pub new_dfd: i32,
+}
+
+/// `renameat2(2)` flag: fail rather than replace an existing `new_path`.
+pub const RENAME_NOREPLACE: u32 = 1;
+/// `renameat2(2)` flag: swap the two paths atomically, both must exist. The content that was at
+/// `old_path` is at `new_path` afterwards and the content of `new_path` is at `old_path`.
+pub const RENAME_EXCHANGE: u32 = 2;
+/// `renameat2(2)` flag: leave a whiteout at `old_path` (overlay and union filesystems).
+pub const RENAME_WHITEOUT: u32 = 4;
+
+/// The [`FileRenameEvent::flags`] of a `renameat2(2)` call, from its raw `flags` argument: only
+/// the three defined bits are kept, so an unknown bit the kernel would refuse with `EINVAL`
+/// cannot reach the ring and the value always fits the `u16` slot. The argument is an `unsigned
+/// int` in a 64-bit register whose upper half is unspecified, which the mask drops too.
+#[must_use]
+pub const fn renameat2_event_flags(raw: u64) -> u16 {
+    (raw & (RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) as u64) as u16
+}
+
+/// Whether `flags` (a [`FileRenameEvent::flags`]) carry [`RENAME_EXCHANGE`].
+#[must_use]
+pub const fn is_rename_exchange(flags: u16) -> bool {
+    flags as u32 & RENAME_EXCHANGE != 0
+}
+
+/// [`FileLinkEvent::kind`]: `symlink(2)` and `symlinkat(2)`.
+pub const LINK_KIND_SYMLINK: u8 = 0;
+/// [`FileLinkEvent::kind`]: `link(2)` and `linkat(2)`, a hard link.
+pub const LINK_KIND_HARDLINK: u8 = 1;
+
+/// `linkat(2)` flag: follow a symbolic link in `oldpath` (what `link(2)` does not do on Linux
+/// unless the filesystem says so). The `O_TMPFILE` idiom links `/proc/self/fd/<n>` with it.
+pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
+/// `linkat(2)` flag: `oldpath` may be empty, naming the file `olddirfd` itself.
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+/// A new name for a file: `symlink(2)`/`symlinkat(2)` (`syscalls:sys_enter_symlink*`) or
+/// `link(2)`/`linkat(2)` (`syscalls:sys_enter_link*`). The read-through-a-link bypass: an `open`
+/// of `/tmp/x` reports `/tmp/x`, never the `/etc/shadow` it points at, and the path filter drops a
+/// read under `/tmp` anyway, so the link's creation is the only place the target is named.
+///
+/// `target` is what the link points at: for a symlink the string stored in it, raw, resolved
+/// against nothing (the kernel resolves it from the link's own directory when the link is
+/// followed); for a hard link the existing file's path, relative to `target_dfd` like any
+/// `*at` path. `link_path` is the new name, relative to `link_dfd`. Both are raw caller strings,
+/// resolved by the userspace normalizer as for a rename (#515).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileLinkEvent {
+    /// The process creating the link.
+    pub meta: EventMeta,
+    /// What the link points at (symlink contents, or the hard link's existing file), raw,
+    /// NUL-padded, cut at `MAX_PATH_LEN`.
+    pub target: [u8; MAX_PATH_LEN],
+    /// Valid bytes in `target`.
+    pub target_len: u16,
+    /// The new name, raw, NUL-padded, cut at `MAX_PATH_LEN`.
+    pub link_path: [u8; MAX_PATH_LEN],
+    /// Valid bytes in `link_path`.
+    pub link_path_len: u16,
+    /// [`LINK_KIND_SYMLINK`] or [`LINK_KIND_HARDLINK`].
+    pub kind: u8,
+    /// Explicit padding so the fields below are 4-aligned without implicit padding bytes.
+    /// Always zero.
+    pub reserved: [u8; 3],
+    /// The `linkat(2)` flags ([`AT_SYMLINK_FOLLOW`], [`AT_EMPTY_PATH`]); zero for the others.
+    pub flags: u32,
+    /// Directory fd `target` is relative to: `linkat`'s `olddirfd`, `AT_FDCWD` (-100) for `link`
+    /// and for a symlink, whose target string is never relative to a directory fd.
+    pub target_dfd: i32,
+    /// Directory fd `link_path` is relative to: `symlinkat`'s `newdirfd` or `linkat`'s
+    /// `newdirfd`; `AT_FDCWD` (-100) for `symlink` and `link`.
+    pub link_dfd: i32,
+    /// Explicit tail padding to the 8-byte alignment of `meta`. Always zero.
+    pub reserved2: u32,
 }
 
 /// File permission change (`syscalls:sys_enter_chmod`/`sys_enter_fchmodat`, issue #262
@@ -1855,6 +1991,75 @@ mod openat2_flags_tests {
         let flags = openat2_event_flags(None);
         assert_eq!(flags, i64::from(FILE_OPEN_FLAGS_UNREAD));
         assert!(flags & 0x007F_FFFF == 0, "marker overlaps a real open flag");
+    }
+}
+
+#[cfg(test)]
+mod rename_flags_tests {
+    use super::*;
+
+    #[test]
+    fn a_rename_exchange_survives_the_mask_and_is_recognised() {
+        let flags = renameat2_event_flags(u64::from(RENAME_EXCHANGE));
+        assert_eq!(flags, 2);
+        assert!(is_rename_exchange(flags));
+    }
+
+    #[test]
+    fn the_other_defined_flags_are_kept_and_are_not_an_exchange() {
+        let noreplace = renameat2_event_flags(u64::from(RENAME_NOREPLACE));
+        assert_eq!(noreplace, 1);
+        assert!(!is_rename_exchange(noreplace));
+        let whiteout = renameat2_event_flags(u64::from(RENAME_WHITEOUT));
+        assert_eq!(whiteout, 4);
+        assert!(!is_rename_exchange(whiteout));
+        assert!(!is_rename_exchange(0));
+    }
+
+    #[test]
+    fn the_upper_half_of_the_register_and_unknown_bits_never_reach_the_event() {
+        // `flags` is an `unsigned int`: bits 32..63 of the register are unspecified, and an
+        // unknown low bit would make the kernel refuse the call, so neither is reported.
+        let raw = 0xdead_beef_0000_0000 | u64::from(RENAME_EXCHANGE) | 0x8;
+        assert_eq!(renameat2_event_flags(raw), 2);
+        assert_eq!(renameat2_event_flags(0xffff_ffff_0000_0000), 0);
+    }
+
+    #[test]
+    fn the_dispatch_ids_of_the_link_family_are_distinct_and_follow_prlimit() {
+        let ids = [
+            DISPATCH_SYMLINK,
+            DISPATCH_SYMLINKAT,
+            DISPATCH_LINK,
+            DISPATCH_LINKAT,
+        ];
+        assert_eq!(ids[0], DISPATCH_PRLIMIT64 + 1);
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!ids[..i].contains(id), "dispatch id {id} used twice");
+        }
+    }
+
+    #[test]
+    fn the_dispatch_ids_of_the_write_family_are_distinct_and_follow_the_links() {
+        let ids = [
+            DISPATCH_PWRITE64,
+            DISPATCH_WRITEV,
+            DISPATCH_PWRITEV,
+            DISPATCH_PWRITEV2,
+        ];
+        assert_eq!(ids[0], DISPATCH_LINKAT + 1);
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!ids[..i].contains(id), "dispatch id {id} used twice");
+            assert_ne!(*id, DISPATCH_WRITE);
+        }
+    }
+
+    #[test]
+    fn a_vectored_write_sum_saturates_instead_of_wrapping() {
+        assert_eq!(iov_total(0, 4096), 4096);
+        assert_eq!(iov_total(4096, 4096), 8192);
+        // A length the kernel would refuse (EINVAL) must not wrap the sum to a small number.
+        assert_eq!(iov_total(u64::MAX - 1, 10), u64::MAX);
     }
 }
 

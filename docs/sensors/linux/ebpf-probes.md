@@ -17,12 +17,14 @@ the rest of the repository is Apache-2.0.
 | `raw_sched_process_fork` | raw tracepoint | `sched_process_fork` | Writes the child's `PROC_LINEAGE` entry |
 | `raw_sched_process_exit` | raw tracepoint | `sched_process_exit` | Removes the entry |
 | `raw_sched_process_exec` | raw tracepoint | `sched_process_exec` | Emits the exec record: argv windows and the allowlisted environment entries |
-| `raw_sys_enter_tc` | raw tracepoint | `sys_enter` | Routes 45 syscalls to their handlers; the file handlers tail-call their filter program. Attached by default ([two routers](#two-routers-tail-calls-by-default)) |
+| `raw_sys_enter_tc` | raw tracepoint | `sys_enter` | Routes 46 syscalls to their handlers (`pwrite64` shares `write`'s); the file handlers tail-call their filter program. Attached by default ([two routers](#two-routers-tail-calls-by-default)) |
 | `raw_sys_enter` | raw tracepoint | `sys_enter` | The same router with the file filters inline. Attached only when `raw_sys_enter_tc` or a filter program cannot be used |
 | `raw_file_{open,delete,rename,chmod,chown,setxattr,removexattr}_filter` | raw tracepoint | none (loaded, never attached) | Path filter and ring output of one file event kind, reached through `FILE_FILTER_PROGS` |
 | `raw_sys_exit` | raw tracepoint | `sys_exit` | Completes the five syscalls that need a return value |
 | `raw_dns_udp_enter` | raw tracepoint | `sys_enter` | UDP/53 query capture, attached only on request |
 | `raw_prlimit_enter` | raw tracepoint | `sys_enter` | `prlimit64` setting a CPU or address-space limit on a listed security tool ([#529](https://github.com/synthaea-lab/agent/issues/529)) |
+| `raw_link_enter` | raw tracepoint | `sys_enter` | `symlink`, `symlinkat`, `link`, `linkat`: a new name for a file, the way a path rule is read around (wire v34) |
+| `raw_writev_enter` | raw tracepoint | `sys_enter` | `writev`, `pwritev`, `pwritev2`: the write-volume event, with the sum of the first 16 `iovec` lengths (wire v34) |
 | `raw_signal_generate` | raw tracepoint | `signal_generate` | Signals to listed security tools |
 | `file_open` | LSM | `file_open` | Observation-only hit counter ([lsm](lsm.md)) |
 | `inode_setattr` | LSM | `inode_setattr` | Caller-chosen timestamps ([lsm](lsm.md)) |
@@ -87,8 +89,14 @@ The handler ids are plain integers shared by three places: the `match` in `raw_s
 The three ids the DNS capture reacts to are named constants in the wire crate
 ([`DISPATCH_CONNECT`, `DISPATCH_WRITE`, `DISPATCH_SENDTO`](../../../crates/sensors/linux/wire/src/lib.rs)),
 so renumbering them is a compile error. `raw_prlimit_enter` reacts to one id, also a named constant,
-[`DISPATCH_PRLIMIT64`](../../../crates/sensors/linux/wire/src/lib.rs); no router routes it. The others are checked by the unit test
-`dispatch_actions_are_unique_and_in_range`.
+[`DISPATCH_PRLIMIT64`](../../../crates/sensors/linux/wire/src/lib.rs); no router routes it. `raw_link_enter`
+reacts to four, `DISPATCH_SYMLINK`, `DISPATCH_SYMLINKAT`, `DISPATCH_LINK` and `DISPATCH_LINKAT` (the
+arguments of the four syscalls differ, so each has an id); aarch64 has no `symlink` or `link` and
+routes only the `*at` pair. `raw_writev_enter` reacts to three, `DISPATCH_WRITEV`, `DISPATCH_PWRITEV` and
+`DISPATCH_PWRITEV2`; `DISPATCH_PWRITE64` is routed by `raw_sys_enter` to `write`'s handler, since
+`pwrite64(fd, buf, count, pos)` keeps `write`'s first three arguments in place. The others are checked by
+the unit test `dispatch_actions_are_unique_and_in_range`, and the write family by
+`every_write_family_syscall_is_dispatched_to_its_own_handler`.
 
 ### Two routers: tail calls by default
 
@@ -257,8 +265,11 @@ reaches the descriptor's target; reading one stays dropped. Only a segment that 
 or `..` counts: hidden names such as `/tmp/.X11-unix/X0` stay filtered.
 
 What the filter still cannot see:
-- a symlink under a filtered prefix. Any user can plant one under `/tmp`, `/var/tmp` or
-  `/dev/shm`, and a read through it is dropped.
+- a read through a symlink under a filtered prefix. Any user can plant one under `/tmp`, `/var/tmp` or
+  `/dev/shm`, and a read through it is dropped. The link's creation is reported, as a `FileLinkEvent`
+  (the target of a credential link, [rules](../../detection/rules.md#links-and-rename-exchanges)), but a
+  read of a link made before the agent started, or by a process whose `symlink` the ring dropped, is
+  still invisible.
 - a read of an evdev node through its `/dev/input/by-id/` or `by-path/` link: only the
   `/dev/input/event<N>` spelling passes, and the kernel resolves the link after the probe.
 - a read through a procfs descriptor alias (`/proc/self/fd/3/x`, `/proc/<pid>/fd/3/x`), or through
@@ -333,6 +344,18 @@ These rules are not style; each one was a verifier rejection on a supported kern
   `raw_sys_enter_tc`, already at the kernel's 64 maps per program, return `E2BIG`, and added
   about 110,000 verified instructions to `raw_sys_enter` (6.6). Alone it is 920 instructions on
   6.6 and on 6.1 (Debian 12) and leaves both routers unchanged; every other syscall leaves it after one array lookup.
+  The link family (`raw_link_enter`) is separate for the same reasons: it needs a ring and a scratch map of
+  its own, and `raw_sys_enter_tc` has no map to spare. It filters on the new name only, as a mutation (a
+  link under `/dev` is dropped, the thousands `udev` makes at boot; one under `/tmp`, `/var/tmp` or
+  `/dev/shm` never is). Not yet measured on a kernel: its instruction count on 5.14, 6.1 and 7.2 is to be
+  taken with `verify_probes`, like the others above.
+  The vectored writes (`raw_writev_enter`) are a program of their own because summing the `iovec`
+  lengths is a loop of `bpf_probe_read_user` calls, which the inline router has no verifier budget
+  for. It adds no map (the `write` ring and scratch already exist). Built with the pinned nightly it is 441
+  BPF instructions (`tools/check-ebpf-symbols.py --sizes`, `x86_64` and `aarch64` alike); the one extra
+  `match` arm that sends `pwrite64` to `write`'s handler costs `raw_sys_enter` one instruction and
+  `raw_sys_enter_tc` three (1,376 to 1,377 and 4,638 to 4,641). The verified-instruction count on a
+  kernel (5.14, 6.1, 7.2) is not measured.
 - **LSM return values must be provably in `[-4095, 0]`.** See [lsm](lsm.md#file_open).
 
 ## What each syscall route captures
@@ -340,9 +363,10 @@ These rules are not style; each one was a verifier rejection on a supported kern
 | Event | Syscalls | Captured | Notes |
 | --- | --- | --- | --- |
 | `FileOpenEvent` | `openat`, `openat2`, `open` | raw path, raw flags, `dfd`, the working directory of a relative `AT_FDCWD` open (`cwd`) | The kernel does not resolve the path; `dfd` (`AT_FDCWD` for `open`) says what a relative one is relative to. For `AT_FDCWD` the probe stores the working directory at the open ([below](#working-directory-of-a-relative-open)); for a directory fd the userspace normalizer resolves it from `/proc` (a process that has exited keeps the raw path). `open` is needed for musl/busybox. `openat2` (5.6+) shares `openat`'s handler, reading its flags from the caller's `struct open_how` (#349); an unreadable `open_how` still emits, with flags unknown. Flags are masked in userspace |
-| `FileWriteEvent` | `write` | fd, requested count | No path (no fd → path resolution). `pwrite64`/`writev` are not routed |
+| `FileWriteEvent` | `write`, `pwrite64`, `writev`, `pwritev`, `pwritev2` | fd, requested count | No path (no fd → path resolution). The vectored calls report the sum of the first 16 `iov_len`s, saturating (a lower bound for a longer array); an unreadable array reports what was summed so far, and the event still goes out. `pwrite64` is read by `write`'s handler. All five feed the same ring, so the write-volume signal of the ransomware rule counts them alike |
 | `FileDeleteEvent` | `unlink`, `unlinkat` | raw path | |
-| `FileRenameEvent` | `rename`, `renameat`, `renameat2` | both raw paths, both dir fds | Userspace resolves relative paths |
+| `FileRenameEvent` | `rename`, `renameat`, `renameat2` | both raw paths, both dir fds, the `renameat2` flags (wire v34) | Userspace resolves relative paths. `RENAME_EXCHANGE` swaps the two paths: both are destinations, and the schema event says so (`exchange`) |
+| `FileLinkEvent` | `symlink`, `symlinkat`, `link`, `linkat` | the target (a symlink's string, or the hard link's existing file), the new name, both dir fds, the `linkat` flags | Userspace resolves the new name and a hard link's target; a symlink's target is kept as written (the kernel reads it from the link's directory). The way around a path rule: an `open` of `/tmp/x` reports `/tmp/x`, not what it points at |
 | `FileChmodEvent` / `FileChownEvent` | `chmod`, `fchmodat` / `chown`, `lchown`, `fchownat` | raw path, mode / uid, gid | |
 | `FileSetxattrEvent` / `FileRemovexattrEvent` | `setxattr` / `removexattr` | raw path, xattr name (not value) | |
 | `ConnectEvent`, `SocketBindEvent`, `UdpSendEvent` | `connect`, `bind`, `sendto` | address, port, fd, requested size | |
@@ -410,7 +434,9 @@ so an unknown-flags open is never dropped as a read. open and openat are unchang
 
 Stated so a reader does not assume coverage:
 
-- `pwrite64`, `writev`, `pwritev`: no path either way, but the write-volume signal misses them.
+- Writes that reach the file without a write syscall: `mmap` stores, `sendfile`, `splice`, `copy_file_range`
+  and `io_uring` submissions are not in the write-volume signal. `write`, `pwrite64`, `writev`, `pwritev`
+  and `pwritev2` are.
 - `recvmsg`, `sendmsg`, `sendmmsg`: UDP receive/send and DNS sent through them are not seen.
 - fd-only variants `fchmod`, `fchown`, `fsetxattr`, `lsetxattr`, and `move_mount`.
 - `tkill` toward the agent (a thread id has nothing to compare with the watched pid); tools are

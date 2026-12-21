@@ -11,6 +11,7 @@ mod impact;
 mod impair_defenses;
 mod indicator_removal;
 mod initial_access;
+mod links;
 mod persistence;
 mod privilege_escalation;
 
@@ -36,11 +37,14 @@ pub(crate) use indicator_removal::{
 };
 pub use indicator_removal::{evaluate_file_set_time, evaluate_log_cleared};
 pub(crate) use initial_access::check_service_write_outside_datadir;
+pub(crate) use links::{
+    check_link_credential, check_link_into_persistence, check_link_to_persistence,
+};
 pub(crate) use persistence::{
     check_account_creation_persistence, check_btm_launch_item_persistence,
-    check_persistence_rename, check_persistence_write, check_scheduled_task_persistence,
-    check_scheduled_task_update_persistence, check_service_install_persistence,
-    check_systemd_service_persistence,
+    check_package_manager_plugin_location, check_persistence_rename, check_persistence_write,
+    check_scheduled_task_persistence, check_scheduled_task_update_persistence,
+    check_service_install_persistence, check_systemd_service_persistence,
 };
 pub use persistence::{evaluate_bpf_operation, evaluate_kernel_module};
 pub(crate) use privilege_escalation::{
@@ -66,6 +70,7 @@ pub fn evaluate_exec(event: &ExecEvent) -> Vec<Alert> {
         .chain(check_masquerading(event))
         .chain(check_space_after_filename(event))
         .chain(check_recovery_inhibit(event))
+        .chain(check_package_manager_plugin_location(event))
         .chain(check_log_clear_exec(event))
         .chain(check_event_logging_disable_exec(event))
         .chain(crate::osascript::check_osascript_password_prompt(event))
@@ -111,6 +116,19 @@ pub fn evaluate_file_delete(event: &schema::FileDeleteEvent) -> Vec<Alert> {
 #[must_use]
 pub fn evaluate_file_rename(event: &schema::FileRenameEvent) -> Vec<Alert> {
     check_persistence_rename(event).into_iter().collect()
+}
+
+/// Evaluates all stateless rules applicable to a `FileLinkEvent` (schema v76): a link to a
+/// credential file, and a link in a staging directory to a persistence file. A link made into a
+/// persistence location or a system binary directory is not among them: like a write to one
+/// ([`check_persistence_write`]), it is gated on the creator's package-manager lineage, which
+/// only [`crate::RuleState::on_file_link`] can resolve.
+#[must_use]
+pub fn evaluate_file_link(event: &schema::FileLinkEvent) -> Vec<Alert> {
+    check_link_credential(event)
+        .into_iter()
+        .chain(check_link_to_persistence(event))
+        .collect()
 }
 
 /// Evaluates all stateless rules applicable to a `SignalEvent`.
