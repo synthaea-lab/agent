@@ -250,7 +250,12 @@ impl FileLinkEvent {
     /// lexical pass.
     #[must_use]
     pub fn resolved_target(&self) -> Option<String> {
-        if self.target.starts_with('/') {
+        let bytes = self.target.as_bytes();
+        let is_drive_abs = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\');
+        if self.target.starts_with('/') || is_drive_abs || self.target.starts_with("\\\\") {
             return Some(self.target.clone());
         }
         if self.kind != LinkKind::Symlink || self.target.is_empty() {

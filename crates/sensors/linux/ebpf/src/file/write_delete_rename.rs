@@ -112,7 +112,7 @@ fn iovec_total(iov_ptr: u64, vlen: u64) -> u64 {
         let entry = iov_ptr.wrapping_add(i * stride).wrapping_add(len_offset);
         // SAFETY: `bpf_probe_read_user` faults safely on a bad user address and returns an error.
         match unsafe { bpf_probe_read_user(entry as *const CULong) } {
-            Ok(len) => total = iov_total(total, u64::from(len)),
+            Ok(len) => total = iov_total(total, len),
             Err(_) => break,
         }
     }
