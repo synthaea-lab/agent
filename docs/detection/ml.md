@@ -228,9 +228,9 @@ models when emitting `ML_BEHAVIOR` detections. Isolation Forest T2 models still 
 ### Loading and degraded mode
 
 At construction, [`load_correlation_scorer`](../../crates/pipeline/src/sink/correlation.rs) searches
-`MODEL_CANDIDATES` in preference order: on Linux, `correlation-gbm-linux/0.3.0/model.onnx`, then
-`correlation-gbm-linux/0.2.0/model.onnx`, `correlation-gbm-linux/0.1.0/model.onnx`, and legacy
-`correlation-iforest-linux/0.1.0/model.onnx`;
+`MODEL_CANDIDATES` in preference order: on Linux, `correlation-gbm-linux/0.4.0/model.onnx`, then
+`correlation-gbm-linux/0.3.0/model.onnx`, `correlation-gbm-linux/0.2.0/model.onnx`,
+`correlation-gbm-linux/0.1.0/model.onnx`, and legacy `correlation-iforest-linux/0.1.0/model.onnx`;
 on Windows/macOS, `correlation-iforest-{windows,macos}/0.1.0/model.onnx`. Each candidate is checked
 under `<state_dir>/ml/registry` (`model_root`), then under `ml/registry` relative to the working
 directory (for a source checkout). The `model_metadata.json` next to it is optional. On any
@@ -316,8 +316,8 @@ What the cap rests on (agent#465, `correlation-iforest-linux` 0.1.0, 2026-12-07)
 - `agent replay --events <capture> --model-root <registry>` reproduces the effect offline.
 
 Supervised T2 v2 models (`correlation-gbm-linux`, 31 features, calibrated on worst-site
-per-process minimum benign scores) are registered in the `ml` repo (`0.3.0` preferred over `0.2.0`
-and `0.1.0` on Linux in [`host.rs`](../../crates/pipeline/src/host.rs), with fallback to
+per-process minimum benign scores) are registered in the `ml` repo (`0.4.0` preferred over `0.3.0`,
+`0.2.0`, and `0.1.0` on Linux in [`host.rs`](../../crates/pipeline/src/host.rs), with fallback to
 `correlation-iforest-linux` `0.1.0`).
 The `+0.5` cap on the `BAYES` ML term remains unchanged pending validation on non-Sigma / non-root
 attacks; additive models instead surface standalone signals through the non-killing `ML_BEHAVIOR`
@@ -357,7 +357,7 @@ When a `snapshot` Ed25519 key is embedded and a T2 correlation scorer is loaded,
 (every 6 hours by default, overridable via `SYNTHAEA_ML_THRESHOLD_POLL_SECS`) scoped to the
 actually loaded `(model_family, model_version)`
 ([`DetectionSink::ml_model_identity`](../../crates/pipeline/src/sink/correlation.rs) — on Linux,
-`correlation-gbm-linux` `0.3.0` is preferred over `0.2.0`, `0.1.0`, and the `correlation-iforest-linux`
+`correlation-gbm-linux` `0.4.0` is preferred over `0.3.0`, `0.2.0`, `0.1.0`, and the `correlation-iforest-linux`
 `0.1.0` fallback, so a host always uploads scores and fetches thresholds for the exact model
 version it loaded):
 
