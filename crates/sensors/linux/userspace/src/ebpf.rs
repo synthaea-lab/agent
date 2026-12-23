@@ -340,6 +340,16 @@ fn load_embedded(tamper_pin: Option<&std::path::Path>) -> Result<aya::Ebpf, Sens
         .override_global("TASK_COMM_OFFSET", &offsets.task_comm, true)
         .override_global("BINPRM_FILENAME_OFFSET", &offsets.binprm_filename, true)
         .override_global("SYSCALL_ARG_OFFSETS", &offsets.syscall_args, true)
+        .override_global(
+            "SYSCALL_COMPAT_ARG_OFFSETS",
+            &offsets.compat_syscall_args,
+            true,
+        )
+        .override_global(
+            "TASK_THREAD_STATUS_OFFSET",
+            &offsets.task_thread_status,
+            true,
+        )
         .override_global("SYSCALL_NR_OFFSET", &offsets.syscall_nr, true);
     if let Some(values) = &setattr {
         enable_gated(&mut loader, &INODE_SETATTR, values);

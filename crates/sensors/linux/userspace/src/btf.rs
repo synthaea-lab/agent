@@ -85,6 +85,10 @@ pub(crate) struct SchedulerFieldOffsets {
     pub(crate) task_comm: u32,
     pub(crate) binprm_filename: u32,
     pub(crate) syscall_args: [u32; 6],
+    /// `pt_regs.{bx,cx,dx,si,di,bp}` for `int 0x80` i386 compat syscalls on `x86_64`.
+    pub(crate) compat_syscall_args: [u32; 6],
+    /// `task_struct.thread_info + thread_info.status` on `x86_64` (`TS_COMPAT = 0x0002`).
+    pub(crate) task_thread_status: u32,
     pub(crate) syscall_nr: u32,
 }
 
@@ -96,6 +100,8 @@ const SYSCALL_NR_FIELD: &str = "syscallno";
 /// The `pt_regs` members holding syscall arguments 1 to 6, in order.
 #[cfg(target_arch = "x86_64")]
 const SYSCALL_ARG_REGISTERS: [&str; 6] = ["di", "si", "dx", "r10", "r8", "r9"];
+#[cfg(target_arch = "x86_64")]
+const SYSCALL_COMPAT_ARG_REGISTERS: [&str; 6] = ["bx", "cx", "dx", "si", "di", "bp"];
 #[cfg(target_arch = "x86")]
 const SYSCALL_ARG_REGISTERS: [&str; 6] = ["bx", "cx", "dx", "si", "di", "bp"];
 
@@ -114,23 +120,53 @@ fn parse_scheduler_field_offsets(data: &[u8]) -> Result<SchedulerFieldOffsets, B
         signal_live: table.required_member_offset("signal_struct", "live")?,
         task_comm: table.required_member_offset("task_struct", "comm")?,
         binprm_filename: table.required_member_offset("linux_binprm", "filename")?,
-        syscall_args: syscall_arg_offsets(&table)?,
+        syscall_args: syscall_arg_offsets(&table, &SYSCALL_ARG_REGISTERS)?,
+        compat_syscall_args: compat_syscall_arg_offsets(&table)?,
+        task_thread_status: task_thread_status_offset(&table)?,
         syscall_nr: table.required_member_offset("pt_regs", SYSCALL_NR_FIELD)?,
     })
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-fn syscall_arg_offsets(table: &TypeTable<'_>) -> Result<[u32; 6], BtfError> {
+fn syscall_arg_offsets(
+    table: &TypeTable<'_>,
+    registers: &[&'static str; 6],
+) -> Result<[u32; 6], BtfError> {
     let mut offsets = [0; 6];
-    for (offset, register) in offsets.iter_mut().zip(SYSCALL_ARG_REGISTERS) {
+    for (offset, register) in offsets.iter_mut().zip(registers.iter()) {
         *offset = table.required_member_offset("pt_regs", register)?;
     }
     Ok(offsets)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn compat_syscall_arg_offsets(table: &TypeTable<'_>) -> Result<[u32; 6], BtfError> {
+    syscall_arg_offsets(table, &SYSCALL_COMPAT_ARG_REGISTERS)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn compat_syscall_arg_offsets(_table: &TypeTable<'_>) -> Result<[u32; 6], BtfError> {
+    Ok([0; 6])
+}
+
+#[cfg(target_arch = "x86_64")]
+fn task_thread_status_offset(table: &TypeTable<'_>) -> Result<u32, BtfError> {
+    let ti = table.required_member_offset("task_struct", "thread_info")?;
+    let status = table.required_member_offset("thread_info", "status")?;
+    Ok(ti + status)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn task_thread_status_offset(_table: &TypeTable<'_>) -> Result<u32, BtfError> {
+    Ok(0)
+}
+
 /// The arguments are `regs[0]` to `regs[5]` (x0-x5), eight bytes apart.
 #[cfg(target_arch = "aarch64")]
-fn syscall_arg_offsets(table: &TypeTable<'_>) -> Result<[u32; 6], BtfError> {
+fn syscall_arg_offsets(
+    table: &TypeTable<'_>,
+    _registers: &[&str; 6],
+) -> Result<[u32; 6], BtfError> {
     let regs = table.required_member_offset("pt_regs", "regs")?;
     Ok(std::array::from_fn(|index| regs + index as u32 * 8))
 }
@@ -616,6 +652,9 @@ mod tests {
                 (b"r10", 56 * 8),
                 (b"r8", 72 * 8),
                 (b"r9", 64 * 8),
+                (b"bx", 40 * 8),
+                (b"cx", 88 * 8),
+                (b"bp", 32 * 8),
             ],
             (b"orig_ax", 120 * 8),
         );
@@ -635,7 +674,7 @@ mod tests {
         // pt_regs has regs[31], sp, pc, pstate and orig_x0 before syscallno.
         let (registers, syscall_nr): RegisterFixture = (&[(b"regs", 0)], (b"syscallno", 280));
         let mut strings =
-            b"\0task_struct\0pid\0comm\0tgid\0signal\0signal_struct\0live\0linux_binprm\0filename\0pt_regs\0".to_vec();
+            b"\0task_struct\0thread_info\0status\0pid\0comm\0tgid\0signal\0signal_struct\0live\0linux_binprm\0filename\0pt_regs\0".to_vec();
         for (name, _) in registers {
             strings.extend_from_slice(name);
             strings.push(0);
@@ -654,11 +693,12 @@ mod tests {
         push_u32(4);
         push_u32(32);
 
-        // struct task_struct { int pid; int comm; int tgid; int signal; }
+        // struct task_struct { int thread_info; int pid; int comm; int tgid; int signal; }
         push_u32(offset(b"task_struct"));
-        push_u32((BTF_KIND_STRUCT << 24) | 4);
+        push_u32((BTF_KIND_STRUCT << 24) | 5);
         push_u32(32);
         for (name, bit_offset) in [
+            (b"thread_info".as_slice(), 0),
             (b"pid".as_slice(), 24),
             (b"comm".as_slice(), 64),
             (b"tgid".as_slice(), 96),
@@ -668,6 +708,14 @@ mod tests {
             push_u32(1);
             push_u32(bit_offset);
         }
+
+        // struct thread_info { (4 bytes) int status; }
+        push_u32(offset(b"thread_info"));
+        push_u32((BTF_KIND_STRUCT << 24) | 1);
+        push_u32(8);
+        push_u32(offset(b"status"));
+        push_u32(1);
+        push_u32(32);
 
         // struct signal_struct { (4 bytes) int live; }
         push_u32(offset(b"signal_struct"));
@@ -723,6 +771,14 @@ mod tests {
         let expected_syscall_nr = 44;
         #[cfg(target_arch = "aarch64")]
         let expected_syscall_nr = 280;
+        #[cfg(target_arch = "x86_64")]
+        let expected_compat_args = [40, 88, 96, 104, 112, 32];
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected_compat_args = [0; 6];
+        #[cfg(target_arch = "x86_64")]
+        let expected_thread_status = 4;
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected_thread_status = 0;
         assert_eq!(
             parse_scheduler_field_offsets(&minimal_btf(true)).unwrap(),
             SchedulerFieldOffsets {
@@ -733,6 +789,8 @@ mod tests {
                 task_comm: 8,
                 binprm_filename: 10,
                 syscall_args: expected_args,
+                compat_syscall_args: expected_compat_args,
+                task_thread_status: expected_thread_status,
                 syscall_nr: expected_syscall_nr,
             }
         );
