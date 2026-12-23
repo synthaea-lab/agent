@@ -290,7 +290,7 @@ command-line vector the ML scorer uses; the two are never merged into one model.
 | 2 | `has_filewrite` | 0 (no empirical signal yet) |
 | 3 | `time_exec_to_connect_ms` | +1.90 under 2 s, -0.22 above, -0.09 absent |
 | 4 | `time_exec_to_filewrite_ms` | 0 |
-| 5 | `is_suspicious_path` (AppData, `\Temp\`, Downloads, Desktop, `\Public\`, `/tmp/`, `/var/tmp/`, `/dev/shm/`) | +3.60 / -0.20 |
+| 5 | `is_suspicious_path` (a folder named AppData, Downloads or Desktop under either separator, `\Temp\`, `\Public\`, `/tmp/`, `/var/tmp/`, `/dev/shm/`; a folder name only containing one, like `Microsoft.DesktopAppInstaller_…`, does not count) | +3.60 / -0.20 |
 | 6 | `connect_count` | -0.96 (0), +0.41 (<5), +2.22 (<15), +0.87 (15+) |
 | 7 | `distinct_dports` | +0.02 (<=1), -0.54 (<=3), 0 otherwise |
 | 8 | `dest_is_external` | +1.23 / -0.44 |

@@ -157,23 +157,31 @@ fn suspicious_path_feature(events: &[&Event]) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Folders a dropper lands its payload in, lowercase, matched as a whole folder name under
+/// either separator: as a part of a name, `desktop` matched the App Installer's package folder
+/// (`Program Files\WindowsApps\Microsoft.DesktopAppInstaller_…\winget.exe`) and put every
+/// winget run at BAYES 98% (Windows 11 lab, `benign-winget`, 2026-12-07 to 2026-12-23).
+const SUSPICIOUS_FOLDERS: [&str; 3] = ["appdata", "downloads", "desktop"];
+
+/// Pieces of a path matched as written, separators included.
+const SUSPICIOUS_PATH_PIECES: [&str; 5] =
+    ["\\temp\\", "\\public\\", "/tmp/", "/var/tmp/", "/dev/shm/"];
+
 /// Returns true if the path contains a directory considered suspicious
 /// for an execution: where a dropper lands its payload, on Windows and on Linux. The Linux
 /// directories are the ones the lineage features of `crates/ml` list (`SUSPICIOUS_PATHS`).
 fn is_suspicious_image_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [
-        "appdata",
-        "\\temp\\",
-        "downloads",
-        "desktop",
-        "\\public\\",
-        "/tmp/",
-        "/var/tmp/",
-        "/dev/shm/",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
+    let folders = lower
+        .rsplit_once(['\\', '/'])
+        .map_or("", |(folders, _file_name)| folders);
+    let in_suspicious_folder = folders
+        .split(['\\', '/'])
+        .any(|folder| SUSPICIOUS_FOLDERS.contains(&folder));
+    in_suspicious_folder
+        || SUSPICIOUS_PATH_PIECES
+            .iter()
+            .any(|piece| lower.contains(piece))
 }
 
 /// Loopback, unspecified, link-local (`fe80::/10`), unique-local (`fc00::/7`),

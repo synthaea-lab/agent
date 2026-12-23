@@ -175,6 +175,26 @@ fn bv_suspicious_path_is_case_insensitive_for_ascii() {
 }
 
 #[test]
+fn bv_suspicious_path_reads_whole_folder_names_not_parts_of_one() {
+    // benign-winget, Windows 11 lab 2026-12-23: `desktop` inside the App Installer's package
+    // folder name put winget at BAYES 98% on its own downloads.
+    for trusted in [
+        r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.30.319.0_x64__8wekyb3d8bbwe\winget.exe",
+        r"C:\Program Files\DownloadsManager\dm.exe",
+        r"C:\Program Files\AppDataTool\tool.exe",
+    ] {
+        assert_eq!(is_suspicious_path_of(trusted), 0.0, "{trusted}");
+    }
+    for dropped in [
+        r"C:\Users\x\Desktop\invoice.exe",
+        r"C:\Users\x\Downloads\setup.exe",
+        r"C:\Users\x\AppData\Local\a.exe",
+    ] {
+        assert_eq!(is_suspicious_path_of(dropped), 1.0, "{dropped}");
+    }
+}
+
+#[test]
 fn bv_suspicious_path_lowercasing_is_ascii_only() {
     // agent#203 case 3: Rust is the reference (ASCII-only lowercasing); the ml
     // mirror must align (https://github.com/synthaea-lab/ml/issues/51).
