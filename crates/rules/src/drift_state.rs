@@ -351,10 +351,13 @@ fn selinux_type_triple(context: Option<&str>) -> Option<String> {
 /// today, the bare number for anything else rather than guessing a name.
 /// Ports Windows services open on their own, after the agent took its baseline: the services
 /// are delayed- or trigger-started, so on every boot they looked like new listeners. Each
-/// entry was seen in the lab (Windows 11 build 26200, 2026-11-28), owned by `svchost.exe`:
-/// Connected Devices Platform (TCP 5040, UDP 5050) and Delivery Optimization (TCP 7680).
-/// Not a list of every Windows port: one is added when a capture shows it.
+/// entry was seen in the lab (Windows 11 build 26200), owned by `svchost.exe`: Connected
+/// Devices Platform (TCP 5040, UDP 5050) and Delivery Optimization (TCP 7680) on 2026-11-28,
+/// SSDP Discovery (UDP 1900, on each interface's address, loopback and link-local included)
+/// after a reboot on 2026-12-16 and 2026-12-23. Not a list of every Windows port: one is added
+/// when a capture shows it.
 const WINDOWS_SERVICE_PORTS: &[(u8, u16)] = &[
+    (schema::IPPROTO_UDP, 1900),
     (schema::IPPROTO_TCP, 5040),
     (schema::IPPROTO_UDP, 5050),
     (schema::IPPROTO_TCP, 7680),
