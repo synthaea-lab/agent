@@ -725,6 +725,21 @@ pub const DISPATCH_WRITEV: u32 = 53;
 pub const DISPATCH_PWRITEV: u32 = 54;
 /// See [`DISPATCH_PWRITE64`].
 pub const DISPATCH_PWRITEV2: u32 = 55;
+/// Vectored UDP/socket send syscalls (`sendmsg(2)` and `sendmmsg(2)`): routed to a dedicated
+/// `sys_enter` program (`raw_sendmsg_enter`) that reads `msghdr`/`mmsghdr` and feeds
+/// `UDP_SEND_EVENTS`.
+pub const DISPATCH_SENDMSG: u32 = 56;
+/// See [`DISPATCH_SENDMSG`].
+pub const DISPATCH_SENDMMSG: u32 = 57;
+/// Maximum `iovec` entries summed per `sendmsg`/`sendmmsg` call in `raw_sendmsg_enter`.
+pub const MAX_SENDMSG_IOV: usize = 8;
+/// Zero-copy / kernel-copy write syscalls (`sendfile(2)`, `copy_file_range(2)`, `splice(2)`):
+/// routed through `raw_writev_enter` to emit [`FileWriteEvent`] for the output descriptor.
+pub const DISPATCH_SENDFILE: u32 = 58;
+/// See [`DISPATCH_SENDFILE`].
+pub const DISPATCH_COPY_FILE_RANGE: u32 = 59;
+/// See [`DISPATCH_SENDFILE`].
+pub const DISPATCH_SPLICE: u32 = 60;
 /// How many `iovec` entries of a `writev`-family call the probe adds up. The loop is a constant
 /// bound for the verifier; a call with more entries is reported with the sum of the first
 /// [`MAX_IOV_SUMMED`] (a lower bound of what was requested). Typical callers (`printf` family
