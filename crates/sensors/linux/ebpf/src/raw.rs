@@ -3,6 +3,8 @@
 //! blocked by `perf_event_paranoid`. The syscall router reconstructs the
 //! regular syscall tracepoint record expected by the existing event handlers.
 
+#[cfg(bpf_target_arch = "x86_64")]
+use aya_ebpf::helpers::bpf_get_current_task;
 use aya_ebpf::{
     Global,
     helpers::bpf_probe_read_kernel,
@@ -17,8 +19,9 @@ use sensor_linux_wire::{
     DISPATCH_CONNECT, DISPATCH_COPY_FILE_RANGE, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2,
     DISPATCH_PRLIMIT64, DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDFILE,
     DISPATCH_SENDMMSG, DISPATCH_SENDMSG, DISPATCH_SENDTO, DISPATCH_SPLICE, DISPATCH_SYMLINK,
-    DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV, LineageEntry, SIGNAL_SENDER_UNRELIABLE,
-    TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, exited_process, forked_process,
+    DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV, LineageEntry, MAX_SYSCALL_ID,
+    SIGNAL_SENDER_UNRELIABLE, SYSCALL_COMPAT_OFFSET, SYSCALL_DISPATCH_LEN, TASK_COMM_LEN, TaskIds,
+    X32_SYSCALL_BIT, encode_pending_syscall_exit, exited_process, forked_process,
     matching_pending_syscall_exit,
 };
 
@@ -75,16 +78,18 @@ use crate::{
     },
 };
 
-const MAX_SYSCALL_ID: u32 = 1024;
 const EXIT_ACCEPT: u32 = 1;
 const EXIT_ACCEPT4: u32 = 2;
 const EXIT_MEMFD_CREATE: u32 = 3;
 const EXIT_RECVFROM: u32 = 4;
 const EXIT_SOCKET: u32 = 5;
+#[cfg(bpf_target_arch = "x86_64")]
+const TS_COMPAT: u32 = 0x0002;
 
-/// syscall id → handler id. Userspace fills this from libc's architecture ABI.
+/// syscall id → handler id. Userspace fills `[0..MAX_SYSCALL_ID)` from the native ABI and
+/// `[SYSCALL_COMPAT_OFFSET..SYSCALL_DISPATCH_LEN)` from i386 compat (`int 0x80`) on `x86_64`.
 #[map]
-static SYSCALL_DISPATCH: Array<u32> = Array::with_max_entries(MAX_SYSCALL_ID, 0);
+static SYSCALL_DISPATCH: Array<u32> = Array::with_max_entries(SYSCALL_DISPATCH_LEN, 0);
 
 /// Handler tag and syscall number of an in-flight call whose event needs its
 /// return value. Five syscalls use this path: accept, accept4, `memfd_create`,
@@ -128,6 +133,10 @@ static TASK_COMM_OFFSET: Global<u32> = Global::new(0);
 static BINPRM_FILENAME_OFFSET: Global<u32> = Global::new(0);
 #[unsafe(no_mangle)]
 static SYSCALL_ARG_OFFSETS: Global<[u32; 6]> = Global::new([0; 6]);
+#[unsafe(no_mangle)]
+static SYSCALL_COMPAT_ARG_OFFSETS: Global<[u32; 6]> = Global::new([0; 6]);
+#[unsafe(no_mangle)]
+static TASK_THREAD_STATUS_OFFSET: Global<u32> = Global::new(0);
 #[unsafe(no_mangle)]
 static SYSCALL_NR_OFFSET: Global<u32> = Global::new(0);
 /// `task_struct.tgid`, from the kernel's BTF (#1103): `signal_generate` hands over the target
@@ -450,22 +459,56 @@ pub fn raw_sys_enter_tc(ctx: RawTracePointContext) -> u32 {
     sys_enter_dispatch::<true>(ctx)
 }
 
+#[inline(always)]
+fn is_compat_syscall() -> bool {
+    #[cfg(bpf_target_arch = "x86_64")]
+    {
+        let off = TASK_THREAD_STATUS_OFFSET.load();
+        if off == 0 {
+            return false;
+        }
+        let task = unsafe { bpf_get_current_task() as *const u8 };
+        let status = unsafe { bpf_probe_read_kernel(task.add(off as usize).cast::<u32>()) };
+        matches!(status, Ok(s) if (s & TS_COMPAT) != 0)
+    }
+    #[cfg(not(bpf_target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
+fn lookup_syscall_dispatch(raw_id: i64) -> Option<(bool, i64, u32)> {
+    let compat = is_compat_syscall();
+    let syscall_id = if compat {
+        raw_id
+    } else {
+        raw_id & !X32_SYSCALL_BIT
+    };
+    if syscall_id < 0 || syscall_id >= i64::from(MAX_SYSCALL_ID) {
+        return None;
+    }
+    let idx = if compat {
+        SYSCALL_COMPAT_OFFSET + syscall_id as u32
+    } else {
+        syscall_id as u32
+    };
+    let action = *SYSCALL_DISPATCH.get(idx)?;
+    if action == 0 {
+        return None;
+    }
+    Some((compat, syscall_id, action))
+}
+
 /// Both routers' body; `TC` picks how the file handlers filter (#351).
 #[inline(always)]
 fn sys_enter_dispatch<const TC: bool>(ctx: RawTracePointContext) -> u32 {
-    let syscall_id = ctx.arg::<i64>(1);
-    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
-        return 0;
-    }
-    let Some(action) = SYSCALL_DISPATCH.get(syscall_id as u32) else {
+    let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
         return 0;
     };
-    if *action == 0 {
-        return 0;
-    }
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs) else {
+    let Some(args) = read_syscall_args(regs, compat) else {
         return 0;
     };
     let pid_tgid = aya_ebpf::helpers::bpf_get_current_pid_tgid();
@@ -490,7 +533,7 @@ fn sys_enter_dispatch<const TC: bool>(ctx: RawTracePointContext) -> u32 {
     }
 
     let trace_ctx = TracePointContext::new(record.cast());
-    match *action {
+    match action {
         1 => sys_enter_openat::<TC>(&ctx, trace_ctx),
         2 => sys_enter_open::<TC>(&ctx, trace_ctx),
         DISPATCH_OPENAT2 => sys_enter_openat2::<TC>(&ctx, trace_ctx),
@@ -566,16 +609,9 @@ fn sys_enter_dispatch<const TC: bool>(ctx: RawTracePointContext) -> u32 {
 /// per-CPU record.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
-    let syscall_id = ctx.arg::<i64>(1);
-    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
-        return 0;
-    }
-    let Some(action) = SYSCALL_DISPATCH.get(syscall_id as u32) else {
+    let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
         return 0;
     };
-    // The handler ids of `connect`, `write`, `sendto`, `sendmsg` and `sendmmsg`, shared with
-    // `raw_sys_enter` and userspace.
-    let action = *action;
     if action != DISPATCH_CONNECT
         && action != DISPATCH_WRITE
         && action != DISPATCH_SENDTO
@@ -586,7 +622,7 @@ pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
     }
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs) else {
+    let Some(args) = read_syscall_args(regs, compat) else {
         return 0;
     };
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
@@ -624,17 +660,13 @@ pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
 /// after the other on a CPU, so they may share the per-CPU record.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn raw_prlimit_enter(ctx: RawTracePointContext) -> u32 {
-    let syscall_id = ctx.arg::<i64>(1);
-    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+    let Some((compat, syscall_id, DISPATCH_PRLIMIT64)) = lookup_syscall_dispatch(ctx.arg::<i64>(1))
+    else {
         return 0;
-    }
-    match SYSCALL_DISPATCH.get(syscall_id as u32) {
-        Some(&DISPATCH_PRLIMIT64) => {}
-        _ => return 0,
-    }
+    };
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs) else {
+    let Some(args) = read_syscall_args(regs, compat) else {
         return 0;
     };
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
@@ -664,19 +696,18 @@ pub fn raw_prlimit_enter(ctx: RawTracePointContext) -> u32 {
 /// record with the other programs, which run one after the other on a CPU.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn raw_link_enter(ctx: RawTracePointContext) -> u32 {
-    let syscall_id = ctx.arg::<i64>(1);
-    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+    let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
+        return 0;
+    };
+    if !matches!(
+        action,
+        DISPATCH_SYMLINK | DISPATCH_SYMLINKAT | DISPATCH_LINK | DISPATCH_LINKAT
+    ) {
         return 0;
     }
-    let action = match SYSCALL_DISPATCH.get(syscall_id as u32) {
-        Some(
-            &action @ (DISPATCH_SYMLINK | DISPATCH_SYMLINKAT | DISPATCH_LINK | DISPATCH_LINKAT),
-        ) => action,
-        _ => return 0,
-    };
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs) else {
+    let Some(args) = read_syscall_args(regs, compat) else {
         return 0;
     };
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
@@ -708,24 +739,23 @@ pub fn raw_link_enter(ctx: RawTracePointContext) -> u32 {
 /// `write`'s argument layout and `raw_sys_enter` routes it to `write`'s handler.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn raw_writev_enter(ctx: RawTracePointContext) -> u32 {
-    let syscall_id = ctx.arg::<i64>(1);
-    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+    let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
         return 0;
-    }
-    let action = match SYSCALL_DISPATCH.get(syscall_id as u32) {
-        Some(
-            &action @ (DISPATCH_WRITEV
+    };
+    if !matches!(
+        action,
+        DISPATCH_WRITEV
             | DISPATCH_PWRITEV
             | DISPATCH_PWRITEV2
             | DISPATCH_SENDFILE
             | DISPATCH_COPY_FILE_RANGE
-            | DISPATCH_SPLICE),
-        ) => action,
-        _ => return 0,
-    };
+            | DISPATCH_SPLICE
+    ) {
+        return 0;
+    }
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs) else {
+    let Some(args) = read_syscall_args(regs, compat) else {
         return 0;
     };
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
@@ -757,17 +787,15 @@ pub fn raw_writev_enter(ctx: RawTracePointContext) -> u32 {
 /// `iovec` loop stays out of `raw_sys_enter`'s verifier budget.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn raw_sendmsg_enter(ctx: RawTracePointContext) -> u32 {
-    let syscall_id = ctx.arg::<i64>(1);
-    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+    let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
         return 0;
-    }
-    match SYSCALL_DISPATCH.get(syscall_id as u32) {
-        Some(&(DISPATCH_SENDMSG | DISPATCH_SENDMMSG)) => {}
-        _ => return 0,
+    };
+    if action != DISPATCH_SENDMSG && action != DISPATCH_SENDMMSG {
+        return 0;
     }
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs) else {
+    let Some(args) = read_syscall_args(regs, compat) else {
         return 0;
     };
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
@@ -834,19 +862,24 @@ pub fn raw_sys_exit(ctx: RawTracePointContext) -> u32 {
 /// LLVM compiles it as a real BPF-to-BPF call, which pushes `raw_sys_enter`'s combined stack past
 /// the 512 bytes the verifier allows ("combined stack size of 3 calls is 544", kernel 5.15).
 #[inline(always)]
-fn read_syscall_args(regs: *const u8) -> Option<[u64; 6]> {
-    let offsets = SYSCALL_ARG_OFFSETS.load();
+fn read_syscall_args(regs: *const u8, compat: bool) -> Option<[u64; 6]> {
+    let offsets = if compat {
+        SYSCALL_COMPAT_ARG_OFFSETS.load()
+    } else {
+        SYSCALL_ARG_OFFSETS.load()
+    };
+    let mask = if compat { 0xFFFF_FFFF } else { u64::MAX };
     // SAFETY (every read below): `regs` is the kernel's `struct pt_regs *` from the raw
     // tracepoint, never dereferenced here. Each argument slot is read at a loader-set offset
     // through `read_kernel_ulong` (`bpf_probe_read_kernel`), which fails (`?` drops the
     // event) on a bad address instead of faulting.
     Some([
-        unsafe { read_kernel_ulong(regs.add(offsets[0] as usize)) }?,
-        unsafe { read_kernel_ulong(regs.add(offsets[1] as usize)) }?,
-        unsafe { read_kernel_ulong(regs.add(offsets[2] as usize)) }?,
-        unsafe { read_kernel_ulong(regs.add(offsets[3] as usize)) }?,
-        unsafe { read_kernel_ulong(regs.add(offsets[4] as usize)) }?,
-        unsafe { read_kernel_ulong(regs.add(offsets[5] as usize)) }?,
+        unsafe { read_kernel_ulong(regs.add(offsets[0] as usize)) }? & mask,
+        unsafe { read_kernel_ulong(regs.add(offsets[1] as usize)) }? & mask,
+        unsafe { read_kernel_ulong(regs.add(offsets[2] as usize)) }? & mask,
+        unsafe { read_kernel_ulong(regs.add(offsets[3] as usize)) }? & mask,
+        unsafe { read_kernel_ulong(regs.add(offsets[4] as usize)) }? & mask,
+        unsafe { read_kernel_ulong(regs.add(offsets[5] as usize)) }? & mask,
     ])
 }
 
@@ -857,7 +890,12 @@ fn read_syscall_nr(regs: *const u8) -> Option<u32> {
     #[cfg(bpf_target_arch = "x86_64")]
     {
         let value = unsafe { bpf_probe_read_kernel(regs.add(offset).cast::<u64>()) }.ok()?;
-        u32::try_from(value).ok()
+        let masked = if is_compat_syscall() {
+            value
+        } else {
+            value & !(X32_SYSCALL_BIT as u64)
+        };
+        u32::try_from(masked).ok()
     }
     #[cfg(bpf_target_arch = "aarch64")]
     {

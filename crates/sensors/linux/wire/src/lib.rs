@@ -738,6 +738,16 @@ pub const MAX_SENDMSG_IOV: usize = 8;
 pub const DISPATCH_SENDFILE: u32 = 58;
 /// See [`DISPATCH_SENDFILE`].
 pub const DISPATCH_COPY_FILE_RANGE: u32 = 59;
+/// Maximum syscall id in each ABI dispatch slice (`[0..MAX_SYSCALL_ID)` native,
+/// `[MAX_SYSCALL_ID..SYSCALL_DISPATCH_LEN)` i386 compat).
+pub const MAX_SYSCALL_ID: u32 = 1024;
+/// Base index in `SYSCALL_DISPATCH` for i386 compat (`int 0x80`) syscalls on `x86_64`.
+pub const SYSCALL_COMPAT_OFFSET: u32 = MAX_SYSCALL_ID;
+/// Total entries in `SYSCALL_DISPATCH` (native + compat).
+pub const SYSCALL_DISPATCH_LEN: u32 = MAX_SYSCALL_ID * 2;
+/// Bit 30 (`__X32_SYSCALL_BIT`) set on `orig_ax` by x32 ABI syscalls on `x86_64`.
+pub const X32_SYSCALL_BIT: i64 = 0x4000_0000;
+
 /// See [`DISPATCH_SENDFILE`].
 pub const DISPATCH_SPLICE: u32 = 60;
 /// How many `iovec` entries of a `writev`-family call the probe adds up. The loop is a constant

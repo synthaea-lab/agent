@@ -8,6 +8,8 @@
 use aya::maps::Array;
 #[cfg(ebpf_embedded)]
 use schema::sensor::SensorError;
+#[cfg(all(ebpf_embedded, target_arch = "x86_64"))]
+use sensor_linux_wire::SYSCALL_COMPAT_OFFSET;
 use sensor_linux_wire::{
     DISPATCH_CONNECT, DISPATCH_COPY_FILE_RANGE, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2,
     DISPATCH_PRLIMIT64, DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDFILE,
@@ -82,6 +84,81 @@ const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
     (libc::SYS_sendfile, DISPATCH_SENDFILE),
     (libc::SYS_copy_file_range, DISPATCH_COPY_FILE_RANGE),
     (libc::SYS_splice, DISPATCH_SPLICE),
+];
+
+/// i386 compat (`int 0x80`) syscall numbers on `x86_64`, populated into
+/// `SYSCALL_DISPATCH[SYSCALL_COMPAT_OFFSET + nr]` so compat calls cannot bypass
+/// `raw_sys_enter` or the dedicated syscall programs.
+#[cfg(target_arch = "x86_64")]
+const COMPAT_DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
+    (295, 1),                        // openat
+    (5, 2),                          // open
+    (437, DISPATCH_OPENAT2),         // openat2
+    (362, DISPATCH_CONNECT),         // connect
+    (4, DISPATCH_WRITE),             // write
+    (10, 5),                         // unlink
+    (301, 6),                        // unlinkat
+    (38, 7),                         // rename
+    (302, 8),                        // renameat
+    (353, 9),                        // renameat2
+    (361, 10),                       // bind
+    (15, 11),                        // chmod
+    (306, 12),                       // fchmodat
+    (182, 13),                       // chown
+    (212, 13),                       // chown32
+    (16, 14),                        // lchown
+    (198, 14),                       // lchown32
+    (298, 15),                       // fchownat
+    (369, DISPATCH_SENDTO),          // sendto
+    (363, 17),                       // listen
+    (364, 19),                       // accept4
+    (226, 20),                       // setxattr
+    (235, 21),                       // removexattr
+    (21, 22),                        // mount
+    (52, 23),                        // umount2
+    (37, 24),                        // kill
+    (270, 25),                       // tgkill
+    (128, 26),                       // init_module
+    (350, 27),                       // finit_module
+    (129, 28),                       // delete_module
+    (357, 29),                       // bpf
+    (172, 30),                       // prctl
+    (26, 31),                        // ptrace
+    (347, 32),                       // process_vm_readv
+    (348, 33),                       // process_vm_writev
+    (356, 34),                       // memfd_create
+    (23, 35),                        // setuid
+    (213, 35),                       // setuid32
+    (46, 36),                        // setgid
+    (214, 36),                       // setgid32
+    (164, 37),                       // setresuid
+    (208, 37),                       // setresuid32
+    (170, 38),                       // setresgid
+    (210, 38),                       // setresgid32
+    (138, 39),                       // setfsuid
+    (215, 39),                       // setfsuid32
+    (139, 40),                       // setfsgid
+    (216, 40),                       // setfsgid32
+    (185, 41),                       // capset
+    (346, 42),                       // setns
+    (310, 43),                       // unshare
+    (371, 44),                       // recvfrom
+    (359, 45),                       // socket
+    (340, DISPATCH_PRLIMIT64),       // prlimit64
+    (83, DISPATCH_SYMLINK),          // symlink
+    (304, DISPATCH_SYMLINKAT),       // symlinkat
+    (9, DISPATCH_LINK),              // link
+    (303, DISPATCH_LINKAT),          // linkat
+    (181, DISPATCH_PWRITE64),        // pwrite64
+    (146, DISPATCH_WRITEV),          // writev
+    (334, DISPATCH_PWRITEV),         // pwritev
+    (379, DISPATCH_PWRITEV2),        // pwritev2
+    (370, DISPATCH_SENDMSG),         // sendmsg
+    (345, DISPATCH_SENDMMSG),        // sendmmsg
+    (187, DISPATCH_SENDFILE),        // sendfile
+    (239, DISPATCH_SENDFILE),        // sendfile64
+    (377, DISPATCH_COPY_FILE_RANGE), // copy_file_range
+    (313, DISPATCH_SPLICE),          // splice
 ];
 
 /// Linux's asm-generic syscall numbers used by native AArch64. Legacy syscalls
@@ -162,6 +239,20 @@ pub(crate) fn populate_dispatch(ebpf: &mut aya::Ebpf) -> Result<(), SensorError>
             .set(syscall_id as u32, &action, 0)
             .map_err(|e| err(format!("populate SYSCALL_DISPATCH[{syscall_id}]: {e}")))?;
     }
+
+    #[cfg(target_arch = "x86_64")]
+    for &(syscall_id, action) in COMPAT_DISPATCH_ENTRIES {
+        let idx = SYSCALL_COMPAT_OFFSET + syscall_id as u32;
+        if idx >= dispatch.len() {
+            return Err(err(format!(
+                "compat syscall id {syscall_id} does not fit SYSCALL_DISPATCH"
+            )));
+        }
+        dispatch
+            .set(idx, &action, 0)
+            .map_err(|e| err(format!("populate SYSCALL_DISPATCH[{idx}]: {e}")))?;
+    }
+
     Ok(())
 }
 
@@ -180,7 +271,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        DISPATCH_COPY_FILE_RANGE, DISPATCH_ENTRIES, DISPATCH_LINK, DISPATCH_LINKAT,
+        DISPATCH_CONNECT, DISPATCH_COPY_FILE_RANGE, DISPATCH_ENTRIES, DISPATCH_LINK,
+        DISPATCH_LINKAT,
         DISPATCH_OPENAT2, DISPATCH_PRLIMIT64, DISPATCH_PWRITE64, DISPATCH_PWRITEV,
         DISPATCH_PWRITEV2, DISPATCH_SENDFILE, DISPATCH_SENDMMSG, DISPATCH_SENDMSG, DISPATCH_SPLICE,
         DISPATCH_SYMLINK, DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV,
@@ -246,5 +338,22 @@ mod tests {
             Some(DISPATCH_COPY_FILE_RANGE)
         );
         assert_eq!(action_of(libc::SYS_splice), Some(DISPATCH_SPLICE));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn compat_i386_syscalls_cover_core_handlers() {
+        use super::COMPAT_DISPATCH_ENTRIES;
+        let has = |nr: libc::c_long, expected: u32| {
+            COMPAT_DISPATCH_ENTRIES
+                .iter()
+                .any(|&(id, action)| id == nr && action == expected)
+        };
+        assert!(has(4, DISPATCH_WRITE));
+        assert!(has(37, 24)); // kill
+        assert!(has(362, DISPATCH_CONNECT));
+        assert!(has(370, DISPATCH_SENDMSG));
+        assert!(has(239, DISPATCH_SENDFILE));
+        assert!(has(213, 35)); // setuid32
     }
 }
