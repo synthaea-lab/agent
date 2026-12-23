@@ -422,6 +422,7 @@ mod osascript;
 mod package_plugins;
 mod persistence;
 mod policy_denial_windows;
+mod powershell_profile;
 mod privesc;
 mod proc_mem;
 mod process_vm_write;

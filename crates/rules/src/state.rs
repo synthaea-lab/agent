@@ -30,6 +30,7 @@ use crate::{
     lsass::{self, LSASS_ACCESS_ALERT_WINDOW_NS, LSASS_THREAD_ALERT_WINDOW_NS},
     memfd_state::MemfdState,
     network_state::NetworkState,
+    powershell_profile,
     privesc::IdentityRequests,
     proc_mem_state::ProcMemState,
     ptrace_state::PtraceState,
@@ -1439,6 +1440,18 @@ impl RuleState {
         })
     }
 
+    /// POWERSHELL-PROFILE (T1546.013), see [`crate::powershell_profile`]: a profile every later
+    /// PowerShell session runs, written by the same writer once per window, like a Startup
+    /// folder file.
+    fn check_powershell_profile_write(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
+        let Some(write) = powershell_profile::powershell_profile_write(event) else {
+            return Vec::new();
+        };
+        self.alert_autostart_once(&event.meta, write.deduplication_key(), |image| {
+            write.alert(image)
+        })
+    }
+
     /// The autostart alert `alert_for` builds from the writer's image, unless the writer already
     /// had one for `deduplication_key` within [`AUTOSTART_ALERT_WINDOW_NS`].
     fn alert_autostart_once(
@@ -1480,7 +1493,8 @@ impl RuleState {
     /// stream (it needs the writer's image), a write to a persistence location outside
     /// a package manager ([`Self::check_persistence_write`]), a file written in a Windows Startup
     /// folder ([`Self::check_startup_folder_write`]), a pinned shortcut
-    /// ([`Self::check_pinned_shortcut_write`]), and updates the history of
+    /// ([`Self::check_pinned_shortcut_write`]), a PowerShell profile
+    /// ([`Self::check_powershell_profile_write`]), and updates the history of
     /// downloader writes, consumed by [`DownloadState::check_download_then_exec`].
     pub fn on_file_open(&mut self, event: &FileOpenEvent) -> Vec<Alert> {
         self.unit_stops.advance_clock(event.meta.timestamp_ns);
@@ -1517,6 +1531,7 @@ impl RuleState {
         alerts.extend(self.check_persistence_write(event));
         alerts.extend(self.check_startup_folder_write(event));
         alerts.extend(self.check_pinned_shortcut_write(event));
+        alerts.extend(self.check_powershell_profile_write(event));
         alerts
     }
 

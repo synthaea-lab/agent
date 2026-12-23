@@ -32,6 +32,7 @@ mod memfd_state;
 mod network_state;
 mod ntlm;
 mod osascript;
+mod powershell_profile;
 mod privesc;
 mod proc_mem_state;
 mod ptrace_state;
