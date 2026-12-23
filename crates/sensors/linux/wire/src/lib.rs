@@ -750,6 +750,8 @@ pub const X32_SYSCALL_BIT: i64 = 0x4000_0000;
 
 /// See [`DISPATCH_SENDFILE`].
 pub const DISPATCH_SPLICE: u32 = 60;
+/// i386 `socketcall(call, args_ptr)` multiplexer (syscall 102) on `x86_64` compat.
+pub const DISPATCH_SOCKETCALL: u32 = 61;
 /// How many `iovec` entries of a `writev`-family call the probe adds up. The loop is a constant
 /// bound for the verifier; a call with more entries is reported with the sum of the first
 /// [`MAX_IOV_SUMMED`] (a lower bound of what was requested). Typical callers (`printf` family

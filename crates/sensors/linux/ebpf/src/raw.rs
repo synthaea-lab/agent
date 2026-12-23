@@ -4,7 +4,7 @@
 //! regular syscall tracepoint record expected by the existing event handlers.
 
 #[cfg(bpf_target_arch = "x86_64")]
-use aya_ebpf::helpers::bpf_get_current_task;
+use aya_ebpf::helpers::{bpf_get_current_task, bpf_probe_read_user};
 use aya_ebpf::{
     Global,
     helpers::bpf_probe_read_kernel,
@@ -18,11 +18,11 @@ use sensor_linux_wire::syscall_nr_from_i32;
 use sensor_linux_wire::{
     DISPATCH_CONNECT, DISPATCH_COPY_FILE_RANGE, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2,
     DISPATCH_PRLIMIT64, DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDFILE,
-    DISPATCH_SENDMMSG, DISPATCH_SENDMSG, DISPATCH_SENDTO, DISPATCH_SPLICE, DISPATCH_SYMLINK,
-    DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV, LineageEntry, MAX_SYSCALL_ID,
-    SIGNAL_SENDER_UNRELIABLE, SYSCALL_COMPAT_OFFSET, SYSCALL_DISPATCH_LEN, TASK_COMM_LEN, TaskIds,
-    X32_SYSCALL_BIT, encode_pending_syscall_exit, exited_process, forked_process,
-    matching_pending_syscall_exit,
+    DISPATCH_SENDMMSG, DISPATCH_SENDMSG, DISPATCH_SENDTO, DISPATCH_SOCKETCALL, DISPATCH_SPLICE,
+    DISPATCH_SYMLINK, DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV, LineageEntry,
+    MAX_SYSCALL_ID, SIGNAL_SENDER_UNRELIABLE, SYSCALL_COMPAT_OFFSET, SYSCALL_DISPATCH_LEN,
+    TASK_COMM_LEN, TaskIds, X32_SYSCALL_BIT, encode_pending_syscall_exit, exited_process,
+    forked_process, matching_pending_syscall_exit,
 };
 
 use crate::{
@@ -500,17 +500,64 @@ fn lookup_syscall_dispatch(raw_id: i64) -> Option<(bool, i64, u32)> {
     Some((compat, syscall_id, action))
 }
 
+/// Unpacks i386 `socketcall(call, args_ptr)` (nr 102) into `(action, [u64; 6])` so compat
+/// socket calls via the multiplexer route to the same handlers as direct syscalls.
+#[inline(always)]
+fn unpack_socketcall(args: [u64; 6]) -> Option<(u32, [u64; 6])> {
+    #[cfg(bpf_target_arch = "x86_64")]
+    {
+        let (action, nargs): (u32, usize) = match args[0] as u32 {
+            1 => (45, 3),                 // SYS_SOCKET
+            2 => (10, 3),                 // SYS_BIND
+            3 => (DISPATCH_CONNECT, 3),   // SYS_CONNECT
+            4 => (17, 2),                 // SYS_LISTEN
+            5 => (18, 3),                 // SYS_ACCEPT
+            11 => (DISPATCH_SENDTO, 6),   // SYS_SENDTO
+            12 => (44, 6),                // SYS_RECVFROM
+            16 => (DISPATCH_SENDMSG, 3),  // SYS_SENDMSG
+            18 => (19, 4),                // SYS_ACCEPT4
+            20 => (DISPATCH_SENDMMSG, 4), // SYS_SENDMMSG
+            _ => return None,
+        };
+        let ptr = args[1];
+        if ptr == 0 {
+            return None;
+        }
+        let mut out = [0u64; 6];
+        for i in 0..6 {
+            if i >= nargs {
+                break;
+            }
+            let val = unsafe { bpf_probe_read_user((ptr + (i as u64) * 4) as *const u32) }.ok()?;
+            out[i] = u64::from(val);
+        }
+        Some((action, out))
+    }
+    #[cfg(not(bpf_target_arch = "x86_64"))]
+    {
+        let _ = args;
+        None
+    }
+}
+
 /// Both routers' body; `TC` picks how the file handlers filter (#351).
 #[inline(always)]
 fn sys_enter_dispatch<const TC: bool>(ctx: RawTracePointContext) -> u32 {
-    let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
+    let Some((compat, syscall_id, mut action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
         return 0;
     };
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs, compat) else {
+    let Some(mut args) = read_syscall_args(regs, compat) else {
         return 0;
     };
+    if action == DISPATCH_SOCKETCALL {
+        let Some((unpacked_action, unpacked_args)) = unpack_socketcall(args) else {
+            return 0;
+        };
+        action = unpacked_action;
+        args = unpacked_args;
+    }
     let pid_tgid = aya_ebpf::helpers::bpf_get_current_pid_tgid();
 
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
@@ -609,7 +656,7 @@ fn sys_enter_dispatch<const TC: bool>(ctx: RawTracePointContext) -> u32 {
 /// per-CPU record.
 #[raw_tracepoint(tracepoint = "sys_enter")]
 pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
-    let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
+    let Some((compat, syscall_id, mut action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
         return 0;
     };
     if action != DISPATCH_CONNECT
@@ -617,14 +664,28 @@ pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
         && action != DISPATCH_SENDTO
         && action != DISPATCH_SENDMSG
         && action != DISPATCH_SENDMMSG
+        && action != DISPATCH_SOCKETCALL
     {
         return 0;
     }
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs, compat) else {
+    let Some(mut args) = read_syscall_args(regs, compat) else {
         return 0;
     };
+    if action == DISPATCH_SOCKETCALL {
+        let Some((unpacked_action, unpacked_args)) = unpack_socketcall(args) else {
+            return 0;
+        };
+        if !matches!(
+            unpacked_action,
+            DISPATCH_CONNECT | DISPATCH_SENDTO | DISPATCH_SENDMSG | DISPATCH_SENDMMSG
+        ) {
+            return 0;
+        }
+        action = unpacked_action;
+        args = unpacked_args;
+    }
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
         return 0;
     };
@@ -790,14 +851,23 @@ pub fn raw_sendmsg_enter(ctx: RawTracePointContext) -> u32 {
     let Some((compat, syscall_id, action)) = lookup_syscall_dispatch(ctx.arg::<i64>(1)) else {
         return 0;
     };
-    if action != DISPATCH_SENDMSG && action != DISPATCH_SENDMMSG {
+    if action != DISPATCH_SENDMSG && action != DISPATCH_SENDMMSG && action != DISPATCH_SOCKETCALL {
         return 0;
     }
 
     let regs = ctx.arg::<*const u8>(0);
-    let Some(args) = read_syscall_args(regs, compat) else {
+    let Some(mut args) = read_syscall_args(regs, compat) else {
         return 0;
     };
+    if action == DISPATCH_SOCKETCALL {
+        let Some((unpacked_action, unpacked_args)) = unpack_socketcall(args) else {
+            return 0;
+        };
+        if unpacked_action != DISPATCH_SENDMSG && unpacked_action != DISPATCH_SENDMMSG {
+            return 0;
+        }
+        args = unpacked_args;
+    }
     let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
         return 0;
     };
