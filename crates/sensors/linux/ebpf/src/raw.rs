@@ -524,12 +524,12 @@ fn unpack_socketcall(args: [u64; 6]) -> Option<(u32, [u64; 6])> {
             return None;
         }
         let mut out = [0u64; 6];
-        for i in 0..6 {
+        for (i, slot) in out.iter_mut().enumerate() {
             if i >= nargs {
                 break;
             }
             let val = unsafe { bpf_probe_read_user((ptr + (i as u64) * 4) as *const u32) }.ok()?;
-            out[i] = u64::from(val);
+            *slot = u64::from(val);
         }
         Some((action, out))
     }
