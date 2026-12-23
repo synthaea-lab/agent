@@ -9,8 +9,9 @@ use aya::maps::Array;
 #[cfg(ebpf_embedded)]
 use schema::sensor::SensorError;
 use sensor_linux_wire::{
-    DISPATCH_CONNECT, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64,
-    DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDTO, DISPATCH_SYMLINK,
+    DISPATCH_CONNECT, DISPATCH_COPY_FILE_RANGE, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2,
+    DISPATCH_PRLIMIT64, DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDFILE,
+    DISPATCH_SENDMMSG, DISPATCH_SENDMSG, DISPATCH_SENDTO, DISPATCH_SPLICE, DISPATCH_SYMLINK,
     DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV,
 };
 
@@ -76,6 +77,11 @@ const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
     (libc::SYS_writev, DISPATCH_WRITEV),
     (libc::SYS_pwritev, DISPATCH_PWRITEV),
     (libc::SYS_pwritev2, DISPATCH_PWRITEV2),
+    (libc::SYS_sendmsg, DISPATCH_SENDMSG),
+    (libc::SYS_sendmmsg, DISPATCH_SENDMMSG),
+    (libc::SYS_sendfile, DISPATCH_SENDFILE),
+    (libc::SYS_copy_file_range, DISPATCH_COPY_FILE_RANGE),
+    (libc::SYS_splice, DISPATCH_SPLICE),
 ];
 
 /// Linux's asm-generic syscall numbers used by native AArch64. Legacy syscalls
@@ -83,53 +89,58 @@ const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
 /// their `*at` equivalents remain routed to the existing handlers.
 #[cfg(target_arch = "aarch64")]
 const DISPATCH_ENTRIES: &[(libc::c_long, u32)] = &[
-    (56, 1),                   // openat
-    (437, DISPATCH_OPENAT2),   // openat2
-    (203, DISPATCH_CONNECT),   // connect
-    (64, DISPATCH_WRITE),      // write
-    (35, 6),                   // unlinkat
-    (38, 8),                   // renameat
-    (276, 9),                  // renameat2
-    (200, 10),                 // bind
-    (53, 12),                  // fchmodat
-    (54, 15),                  // fchownat
-    (206, DISPATCH_SENDTO),    // sendto
-    (201, 17),                 // listen
-    (202, 18),                 // accept
-    (242, 19),                 // accept4
-    (5, 20),                   // setxattr
-    (14, 21),                  // removexattr
-    (40, 22),                  // mount
-    (39, 23),                  // umount2
-    (129, 24),                 // kill
-    (131, 25),                 // tgkill
-    (105, 26),                 // init_module
-    (273, 27),                 // finit_module
-    (106, 28),                 // delete_module
-    (280, 29),                 // bpf
-    (167, 30),                 // prctl
-    (117, 31),                 // ptrace
-    (270, 32),                 // process_vm_readv
-    (271, 33),                 // process_vm_writev
-    (279, 34),                 // memfd_create
-    (146, 35),                 // setuid
-    (144, 36),                 // setgid
-    (147, 37),                 // setresuid
-    (149, 38),                 // setresgid
-    (151, 39),                 // setfsuid
-    (152, 40),                 // setfsgid
-    (91, 41),                  // capset
-    (268, 42),                 // setns
-    (97, 43),                  // unshare
-    (207, 44),                 // recvfrom
-    (198, 45),                 // socket
-    (261, DISPATCH_PRLIMIT64), // prlimit64
-    (36, DISPATCH_SYMLINKAT),  // symlinkat
-    (37, DISPATCH_LINKAT),     // linkat
-    (68, DISPATCH_PWRITE64),   // pwrite64
-    (66, DISPATCH_WRITEV),     // writev
-    (70, DISPATCH_PWRITEV),    // pwritev
-    (287, DISPATCH_PWRITEV2),  // pwritev2
+    (56, 1),                         // openat
+    (437, DISPATCH_OPENAT2),         // openat2
+    (203, DISPATCH_CONNECT),         // connect
+    (64, DISPATCH_WRITE),            // write
+    (35, 6),                         // unlinkat
+    (38, 8),                         // renameat
+    (276, 9),                        // renameat2
+    (200, 10),                       // bind
+    (53, 12),                        // fchmodat
+    (54, 15),                        // fchownat
+    (206, DISPATCH_SENDTO),          // sendto
+    (201, 17),                       // listen
+    (202, 18),                       // accept
+    (242, 19),                       // accept4
+    (5, 20),                         // setxattr
+    (14, 21),                        // removexattr
+    (40, 22),                        // mount
+    (39, 23),                        // umount2
+    (129, 24),                       // kill
+    (131, 25),                       // tgkill
+    (105, 26),                       // init_module
+    (273, 27),                       // finit_module
+    (106, 28),                       // delete_module
+    (280, 29),                       // bpf
+    (167, 30),                       // prctl
+    (117, 31),                       // ptrace
+    (270, 32),                       // process_vm_readv
+    (271, 33),                       // process_vm_writev
+    (279, 34),                       // memfd_create
+    (146, 35),                       // setuid
+    (144, 36),                       // setgid
+    (147, 37),                       // setresuid
+    (149, 38),                       // setresgid
+    (151, 39),                       // setfsuid
+    (152, 40),                       // setfsgid
+    (91, 41),                        // capset
+    (268, 42),                       // setns
+    (97, 43),                        // unshare
+    (207, 44),                       // recvfrom
+    (198, 45),                       // socket
+    (261, DISPATCH_PRLIMIT64),       // prlimit64
+    (36, DISPATCH_SYMLINKAT),        // symlinkat
+    (37, DISPATCH_LINKAT),           // linkat
+    (68, DISPATCH_PWRITE64),         // pwrite64
+    (66, DISPATCH_WRITEV),           // writev
+    (70, DISPATCH_PWRITEV),          // pwritev
+    (287, DISPATCH_PWRITEV2),        // pwritev2
+    (211, DISPATCH_SENDMSG),         // sendmsg
+    (269, DISPATCH_SENDMMSG),        // sendmmsg
+    (71, DISPATCH_SENDFILE),         // sendfile
+    (285, DISPATCH_COPY_FILE_RANGE), // copy_file_range
+    (76, DISPATCH_SPLICE),           // splice
 ];
 
 #[cfg(ebpf_embedded)]
@@ -169,9 +180,10 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        DISPATCH_ENTRIES, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64,
-        DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SYMLINK,
-        DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV,
+        DISPATCH_COPY_FILE_RANGE, DISPATCH_ENTRIES, DISPATCH_LINK, DISPATCH_LINKAT,
+        DISPATCH_OPENAT2, DISPATCH_PRLIMIT64, DISPATCH_PWRITE64, DISPATCH_PWRITEV,
+        DISPATCH_PWRITEV2, DISPATCH_SENDFILE, DISPATCH_SENDMMSG, DISPATCH_SENDMSG, DISPATCH_SPLICE,
+        DISPATCH_SYMLINK, DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV,
     };
 
     #[test]
@@ -179,7 +191,7 @@ mod tests {
         let mut actions = HashSet::new();
         for &(syscall_id, action) in DISPATCH_ENTRIES {
             assert!((0..1024).contains(&syscall_id));
-            assert!((1..=DISPATCH_PWRITEV2).contains(&action));
+            assert!((1..=DISPATCH_SPLICE).contains(&action));
             assert!(
                 actions.insert(action),
                 "duplicate dispatcher action {action}"
@@ -226,5 +238,13 @@ mod tests {
         assert_eq!(action_of(libc::SYS_writev), Some(DISPATCH_WRITEV));
         assert_eq!(action_of(libc::SYS_pwritev), Some(DISPATCH_PWRITEV));
         assert_eq!(action_of(libc::SYS_pwritev2), Some(DISPATCH_PWRITEV2));
+        assert_eq!(action_of(libc::SYS_sendmsg), Some(DISPATCH_SENDMSG));
+        assert_eq!(action_of(libc::SYS_sendmmsg), Some(DISPATCH_SENDMMSG));
+        assert_eq!(action_of(libc::SYS_sendfile), Some(DISPATCH_SENDFILE));
+        assert_eq!(
+            action_of(libc::SYS_copy_file_range),
+            Some(DISPATCH_COPY_FILE_RANGE)
+        );
+        assert_eq!(action_of(libc::SYS_splice), Some(DISPATCH_SPLICE));
     }
 }

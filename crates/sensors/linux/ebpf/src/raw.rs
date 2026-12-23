@@ -14,8 +14,9 @@ use aya_log_ebpf::{info, warn};
 #[cfg(bpf_target_arch = "aarch64")]
 use sensor_linux_wire::syscall_nr_from_i32;
 use sensor_linux_wire::{
-    DISPATCH_CONNECT, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2, DISPATCH_PRLIMIT64,
-    DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDTO, DISPATCH_SYMLINK,
+    DISPATCH_CONNECT, DISPATCH_COPY_FILE_RANGE, DISPATCH_LINK, DISPATCH_LINKAT, DISPATCH_OPENAT2,
+    DISPATCH_PRLIMIT64, DISPATCH_PWRITE64, DISPATCH_PWRITEV, DISPATCH_PWRITEV2, DISPATCH_SENDFILE,
+    DISPATCH_SENDMMSG, DISPATCH_SENDMSG, DISPATCH_SENDTO, DISPATCH_SPLICE, DISPATCH_SYMLINK,
     DISPATCH_SYMLINKAT, DISPATCH_WRITE, DISPATCH_WRITEV, LineageEntry, SIGNAL_SENDER_UNRELIABLE,
     TASK_COMM_LEN, TaskIds, encode_pending_syscall_exit, exited_process, forked_process,
     matching_pending_syscall_exit,
@@ -41,8 +42,9 @@ use crate::{
         link::sys_enter_link,
         open::{sys_enter_open, sys_enter_openat, sys_enter_openat2},
         write_delete_rename::{
-            sys_enter_rename, sys_enter_renameat, sys_enter_renameat2, sys_enter_unlink,
-            sys_enter_unlinkat, sys_enter_write, sys_enter_writev,
+            sys_enter_copy_splice, sys_enter_rename, sys_enter_renameat, sys_enter_renameat2,
+            sys_enter_sendfile, sys_enter_unlink, sys_enter_unlinkat, sys_enter_write,
+            sys_enter_writev,
         },
         xattr::{sys_enter_removexattr, sys_enter_setxattr},
     },
@@ -60,11 +62,11 @@ use crate::{
         accept::{sys_enter_accept, sys_enter_accept4, sys_exit_accept, sys_exit_accept4},
         bind::sys_enter_bind,
         connect::sys_enter_connect,
-        dns::{dns_udp_connect, dns_udp_sendto, dns_udp_write},
+        dns::{dns_udp_connect, dns_udp_sendmsg, dns_udp_sendto, dns_udp_write},
         listen::sys_enter_listen,
         recvfrom::{sys_enter_recvfrom, sys_exit_recvfrom},
         socket::{sys_enter_socket, sys_exit_socket},
-        udp_send::sys_enter_sendto,
+        udp_send::{sys_enter_sendmsg, sys_enter_sendto},
     },
     procmem::{
         memfd::{sys_enter_memfd_create, sys_exit_memfd_create},
@@ -571,9 +573,15 @@ pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
     let Some(action) = SYSCALL_DISPATCH.get(syscall_id as u32) else {
         return 0;
     };
-    // The handler ids of `connect`, `write` and `sendto`, shared with `raw_sys_enter` and userspace.
+    // The handler ids of `connect`, `write`, `sendto`, `sendmsg` and `sendmmsg`, shared with
+    // `raw_sys_enter` and userspace.
     let action = *action;
-    if action != DISPATCH_CONNECT && action != DISPATCH_WRITE && action != DISPATCH_SENDTO {
+    if action != DISPATCH_CONNECT
+        && action != DISPATCH_WRITE
+        && action != DISPATCH_SENDTO
+        && action != DISPATCH_SENDMSG
+        && action != DISPATCH_SENDMMSG
+    {
         return 0;
     }
 
@@ -602,6 +610,7 @@ pub fn raw_dns_udp_enter(ctx: RawTracePointContext) -> u32 {
     match action {
         DISPATCH_CONNECT => dns_udp_connect(trace_ctx),
         DISPATCH_WRITE => dns_udp_write(trace_ctx),
+        DISPATCH_SENDMSG | DISPATCH_SENDMMSG => dns_udp_sendmsg(trace_ctx),
         _ => dns_udp_sendto(trace_ctx),
     }
 }
@@ -703,10 +712,17 @@ pub fn raw_writev_enter(ctx: RawTracePointContext) -> u32 {
     if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
         return 0;
     }
-    match SYSCALL_DISPATCH.get(syscall_id as u32) {
-        Some(&(DISPATCH_WRITEV | DISPATCH_PWRITEV | DISPATCH_PWRITEV2)) => {}
+    let action = match SYSCALL_DISPATCH.get(syscall_id as u32) {
+        Some(
+            &action @ (DISPATCH_WRITEV
+            | DISPATCH_PWRITEV
+            | DISPATCH_PWRITEV2
+            | DISPATCH_SENDFILE
+            | DISPATCH_COPY_FILE_RANGE
+            | DISPATCH_SPLICE),
+        ) => action,
         _ => return 0,
-    }
+    };
 
     let regs = ctx.arg::<*const u8>(0);
     let Some(args) = read_syscall_args(regs) else {
@@ -729,7 +745,45 @@ pub fn raw_writev_enter(ctx: RawTracePointContext) -> u32 {
         (*record).args = to_ulong_args(args);
     }
 
-    sys_enter_writev(TracePointContext::new(record.cast()))
+    let trace_ctx = TracePointContext::new(record.cast());
+    match action {
+        DISPATCH_SENDFILE => sys_enter_sendfile(trace_ctx),
+        DISPATCH_COPY_FILE_RANGE | DISPATCH_SPLICE => sys_enter_copy_splice(trace_ctx),
+        _ => sys_enter_writev(trace_ctx),
+    }
+}
+
+/// Vectored UDP/socket sends (`sendmsg(2)` and `sendmmsg(2)`): a dedicated program so the
+/// `iovec` loop stays out of `raw_sys_enter`'s verifier budget.
+#[raw_tracepoint(tracepoint = "sys_enter")]
+pub fn raw_sendmsg_enter(ctx: RawTracePointContext) -> u32 {
+    let syscall_id = ctx.arg::<i64>(1);
+    if syscall_id < 0 || syscall_id >= MAX_SYSCALL_ID as i64 {
+        return 0;
+    }
+    match SYSCALL_DISPATCH.get(syscall_id as u32) {
+        Some(&(DISPATCH_SENDMSG | DISPATCH_SENDMMSG)) => {}
+        _ => return 0,
+    }
+
+    let regs = ctx.arg::<*const u8>(0);
+    let Some(args) = read_syscall_args(regs) else {
+        return 0;
+    };
+    let Some(record) = SYSCALL_ENTER_SCRATCH.get_ptr_mut(0) else {
+        return 0;
+    };
+    unsafe {
+        core::ptr::write_bytes(
+            record.cast::<u8>(),
+            0,
+            core::mem::size_of::<SysEnterRecord>(),
+        );
+        (*record).id = to_clong(syscall_id);
+        (*record).args = to_ulong_args(args);
+    }
+
+    sys_enter_sendmsg(TracePointContext::new(record.cast()))
 }
 
 #[raw_tracepoint(tracepoint = "sys_exit")]

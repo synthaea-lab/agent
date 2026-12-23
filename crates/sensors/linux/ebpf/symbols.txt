@@ -110,6 +110,7 @@ program raw_tp/sys_enter raw_file_rename_filter
 program raw_tp/sys_enter raw_file_setxattr_filter
 program raw_tp/sys_enter raw_link_enter
 program raw_tp/sys_enter raw_prlimit_enter
+program raw_tp/sys_enter raw_sendmsg_enter
 program raw_tp/sys_enter raw_sys_enter
 program raw_tp/sys_enter raw_sys_enter_tc
 program raw_tp/sys_enter raw_writev_enter

@@ -31,7 +31,13 @@ pub const RAW_TRACEPOINTS: &[(&str, &str)] = &[
     (LINK_PROGRAM, "sys_enter"),
     // `writev`, `pwritev` and `pwritev2`: its own program, see [`WRITEV_PROGRAM`].
     (WRITEV_PROGRAM, "sys_enter"),
+    // `sendmsg` and `sendmmsg`: its own program, see [`SENDMSG_PROGRAM`].
+    (SENDMSG_PROGRAM, "sys_enter"),
 ];
+
+/// Vectored socket sends (`sendmsg(2)` and `sendmmsg(2)`): a program of its own on `sys_enter`
+/// feeding `UDP_SEND_EVENTS`. Always attached.
+pub const SENDMSG_PROGRAM: &str = "raw_sendmsg_enter";
 
 /// The vectored writes, `writev(2)`, `pwritev(2)` and `pwritev2(2)`: a program of its own on
 /// `sys_enter`, like [`LINK_PROGRAM`], because adding up the `iovec` lengths is a loop of helper

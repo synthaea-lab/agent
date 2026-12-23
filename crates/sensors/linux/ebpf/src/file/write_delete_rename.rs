@@ -90,6 +90,29 @@ fn try_sys_enter_writev(ctx: TracePointContext) -> Result<u32, u32> {
     emit_file_write_event(fd, iovec_total(iov_ptr, vlen))
 }
 
+/// `sendfile(out_fd, in_fd, offset, count)`: `out_fd` is `arg(0)`, `count` is `arg(3)`.
+pub fn sys_enter_sendfile(ctx: TracePointContext) -> u32 {
+    into_ret(try_sys_enter_sendfile(ctx))
+}
+
+fn try_sys_enter_sendfile(ctx: TracePointContext) -> Result<u32, u32> {
+    let fd: u64 = unsafe { ctx.read_ulong_arg(arg_offset(0)).map_err(|_| 1u32)? };
+    let count: u64 = unsafe { ctx.read_ulong_arg(arg_offset(3)).map_err(|_| 1u32)? };
+    emit_file_write_event(fd, count)
+}
+
+/// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)` and
+/// `splice(fd_in, off_in, fd_out, off_out, len, flags)`: `fd_out` is `arg(2)`, `len` is `arg(4)`.
+pub fn sys_enter_copy_splice(ctx: TracePointContext) -> u32 {
+    into_ret(try_sys_enter_copy_splice(ctx))
+}
+
+fn try_sys_enter_copy_splice(ctx: TracePointContext) -> Result<u32, u32> {
+    let fd: u64 = unsafe { ctx.read_ulong_arg(arg_offset(2)).map_err(|_| 1u32)? };
+    let count: u64 = unsafe { ctx.read_ulong_arg(arg_offset(4)).map_err(|_| 1u32)? };
+    emit_file_write_event(fd, count)
+}
+
 /// `iov`(24) and `vlen`(32) of `sys_enter_writev` and its positional siblings, which keep `fd`
 /// at 16 like `write` (the standard `syscalls:*` layout, see `sys_enter_openat` in `open.rs`;
 /// the `buf`/`count` pair of `write` sits at the same two slots).

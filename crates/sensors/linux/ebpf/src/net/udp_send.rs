@@ -6,7 +6,7 @@ use aya_ebpf::{
     maps::{PerCpuArray, RingBuf},
     programs::TracePointContext,
 };
-use sensor_linux_wire::UdpSendEvent;
+use sensor_linux_wire::{MAX_SENDMSG_IOV, UdpSendEvent};
 
 use crate::{
     AF_INET, AF_INET6,
@@ -14,7 +14,7 @@ use crate::{
     fill_event_meta, into_ret,
 };
 
-/// Ring buffer shared with userspace for `sendto` events.
+/// Ring buffer shared with userspace for `sendto` / `sendmsg` / `sendmmsg` events.
 #[map]
 static UDP_SEND_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
@@ -32,9 +32,33 @@ pub(crate) const SENDTO_FD_OFFSET: usize = arg_offset(0);
 pub(crate) const SENDTO_BUF_OFFSET: usize = arg_offset(1);
 pub(crate) const SENDTO_LEN_OFFSET: usize = arg_offset(2);
 pub(crate) const SENDTO_ADDR_PTR_OFFSET: usize = arg_offset(4);
+const SENDMSG_MSG_PTR_OFFSET: usize = arg_offset(1);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct UserMsghdr {
+    pub(crate) msg_name: u64,
+    pub(crate) msg_namelen: u32,
+    pub(crate) _pad: u32,
+    pub(crate) msg_iov: u64,
+    pub(crate) msg_iovlen: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct UserIovec {
+    pub(crate) iov_base: u64,
+    pub(crate) iov_len: u64,
+}
 
 pub fn sys_enter_sendto(ctx: TracePointContext) -> u32 {
     into_ret(try_sys_enter_sendto(ctx))
+}
+
+/// `sendmsg(fd, msg, flags)` and `sendmmsg(fd, msgvec, vlen, flags)` share `arg(1)` as a pointer
+/// to `struct msghdr` (`mmsghdr` begins with `struct msghdr msg_hdr` at offset 0).
+pub fn sys_enter_sendmsg(ctx: TracePointContext) -> u32 {
+    into_ret(try_sys_enter_sendmsg(ctx))
 }
 
 /// Mirrors `try_sys_enter_connect`/`try_sys_enter_bind` (`connect.rs`, `bind.rs`) for the
@@ -47,6 +71,41 @@ fn try_sys_enter_sendto(ctx: TracePointContext) -> Result<u32, u32> {
         ctx.read_ulong_arg(SENDTO_ADDR_PTR_OFFSET)
             .map_err(|_| 1u32)?
     };
+    emit_udp_send(addr_ptr, len)
+}
+
+fn try_sys_enter_sendmsg(ctx: TracePointContext) -> Result<u32, u32> {
+    let msg_ptr: u64 = unsafe {
+        ctx.read_ulong_arg(SENDMSG_MSG_PTR_OFFSET)
+            .map_err(|_| 1u32)?
+    };
+    if msg_ptr == 0 {
+        return Ok(0);
+    }
+    let hdr: UserMsghdr = match unsafe { bpf_probe_read_user(msg_ptr as *const UserMsghdr) } {
+        Ok(h) => h,
+        Err(_) => return Ok(0),
+    };
+    if hdr.msg_name == 0 || hdr.msg_iov == 0 || hdr.msg_iovlen == 0 {
+        return Ok(0);
+    }
+
+    let mut total: u64 = 0;
+    let iov_stride = core::mem::size_of::<UserIovec>() as u64;
+    for i in 0..MAX_SENDMSG_IOV {
+        if (i as u64) >= hdr.msg_iovlen {
+            break;
+        }
+        let iov_ptr = hdr.msg_iov.saturating_add((i as u64) * iov_stride);
+        let Ok(iov) = (unsafe { bpf_probe_read_user(iov_ptr as *const UserIovec) }) else {
+            break;
+        };
+        total = total.saturating_add(iov.iov_len);
+    }
+    emit_udp_send(hdr.msg_name, total)
+}
+
+fn emit_udp_send(addr_ptr: u64, len: u64) -> Result<u32, u32> {
     // NULL addr: a connected-socket send (or plain `send(2)`, which glibc issues as
     // `sendto(fd, buf, len, flags, NULL, 0)`) — no destination to report, same
     // treatment as `connect`/`bind`'s own null-address check.

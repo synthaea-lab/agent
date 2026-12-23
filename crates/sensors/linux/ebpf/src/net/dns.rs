@@ -21,11 +21,14 @@ use sensor_linux_wire::{DnsUdpQueryEvent, MAX_DNS_UDP_PAYLOAD};
 
 use super::{
     connect::{CONNECT_FD_OFFSET, CONNECT_USERVADDR_PTR_OFFSET},
-    udp_send::{SENDTO_ADDR_PTR_OFFSET, SENDTO_BUF_OFFSET, SENDTO_FD_OFFSET, SENDTO_LEN_OFFSET},
+    udp_send::{
+        SENDTO_ADDR_PTR_OFFSET, SENDTO_BUF_OFFSET, SENDTO_FD_OFFSET, SENDTO_LEN_OFFSET, UserIovec,
+        UserMsghdr,
+    },
 };
 use crate::{
     AF_INET, AF_INET6,
-    arch::SyscallRecord,
+    arch::{SyscallRecord, arg_offset},
     file::write_delete_rename::{WRITE_BUF_OFFSET, WRITE_COUNT_OFFSET, WRITE_FD_OFFSET},
     fill_event_meta,
     mount_signal::signal::is_agent_own_pid,
@@ -98,7 +101,12 @@ fn emit_dns_udp_query(
         return Ok(0);
     }
     let buf_ptr: u64 = unsafe { ctx.read_ulong_arg(buf_offset).map_err(|_| 1u32)? };
-    if buf_ptr == 0 {
+    emit_dns_udp_query_ptr(buf_ptr, len, dest)
+}
+
+#[inline(always)]
+fn emit_dns_udp_query_ptr(buf_ptr: u64, len: u64, dest: &DnsFdEntry) -> Result<u32, u32> {
+    if len < DNS_HEADER_LEN || buf_ptr == 0 {
         return Ok(0);
     }
     let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
@@ -234,6 +242,42 @@ pub fn dns_udp_sendto(ctx: TracePointContext) -> u32 {
         && port == DNS_PORT
     {
         let _ = emit_dns_udp_query(&ctx, SENDTO_BUF_OFFSET, len, &dest);
+    }
+    0
+}
+
+/// `sendmsg(2)` and `sendmmsg(2)`: reads the first `iovec` of the message; checks `msg_name`
+/// for port 53, or `DNS_UDP_FDS` when `msg_name` is NULL (connected UDP socket).
+pub fn dns_udp_sendmsg(ctx: TracePointContext) -> u32 {
+    let Ok(msg_ptr) = (unsafe { ctx.read_ulong_arg(arg_offset(1)) }) else {
+        return 1;
+    };
+    if msg_ptr == 0 {
+        return 0;
+    }
+    let Ok(hdr) = (unsafe { bpf_probe_read_user(msg_ptr as *const UserMsghdr) }) else {
+        return 0;
+    };
+    if hdr.msg_iov == 0 || hdr.msg_iovlen == 0 {
+        return 0;
+    }
+    let Ok(iov) = (unsafe { bpf_probe_read_user(hdr.msg_iov as *const UserIovec) }) else {
+        return 0;
+    };
+    if hdr.msg_name == 0 {
+        let Ok(fd) = (unsafe { ctx.read_ulong_arg(arg_offset(0)) }) else {
+            return 1;
+        };
+        let key = dns_fd_key(bpf_get_current_pid_tgid(), fd);
+        if let Some(entry) = (unsafe { DNS_UDP_FDS.get(&key) }).copied() {
+            let _ = emit_dns_udp_query_ptr(iov.iov_base, iov.iov_len, &entry);
+        }
+        return 0;
+    }
+    if let Some((dest, port)) = read_inet_dest(hdr.msg_name)
+        && port == DNS_PORT
+    {
+        let _ = emit_dns_udp_query_ptr(iov.iov_base, iov.iov_len, &dest);
     }
     0
 }
