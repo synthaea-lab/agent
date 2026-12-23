@@ -471,12 +471,27 @@ fn seed_pid_store(state: &SharedState) {
     for winapi::ProcessEntry { pid, name, .. } in winapi::snapshot_processes() {
         pids.insert(
             pid,
-            name,
+            seeded_image_path(pid, name, |path| state.normalize_path(path)),
             winapi::read_process_sequence_number(pid),
             winapi::read_server_silo_id(pid),
         );
     }
     tracing::info!(processes = pids.len(), "pid store seeded");
+}
+
+/// The image the pid store keeps for a process already running at start: its full path, read
+/// live and normalized like a started process's, else the snapshot's bare name (a process that
+/// cannot be opened). A child started later names its parent by this value
+/// (`ExecEvent::parent_image_path`), and the rules' trusted-path gates need a path: seeded with
+/// the name alone, every service host started before the agent read as untrusted, and three
+/// `CompatTelRunner.exe` children of one met the strict SELF-SPAWN threshold (lab 2026-12-16
+/// and 2026-12-23).
+fn seeded_image_path(
+    pid: u32,
+    snapshot_name: String,
+    normalize: impl Fn(&str) -> String,
+) -> String {
+    winapi::resolve_pid_live(pid).map_or(snapshot_name, |path| normalize(&path))
 }
 
 /// <https://github.com/synthaea-lab/agent/issues/41>: the pid of the system's LSASS among the running processes, found by name and
@@ -817,5 +832,35 @@ impl Sensor for WindowsSensor {
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seeded_image_path;
+
+    #[test]
+    fn a_running_process_is_seeded_under_its_full_image_path() {
+        let own_name = std::env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let seeded = seeded_image_path(std::process::id(), own_name.clone(), str::to_owned);
+        assert!(seeded.contains('\\'), "{seeded}");
+        assert!(
+            seeded
+                .to_ascii_lowercase()
+                .ends_with(&own_name.to_ascii_lowercase()),
+            "{seeded}"
+        );
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_opened_is_seeded_under_its_snapshot_name() {
+        let seeded = seeded_image_path(u32::MAX - 3, "gone.exe".to_owned(), str::to_owned);
+        assert_eq!(seeded, "gone.exe");
     }
 }
