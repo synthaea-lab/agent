@@ -2427,9 +2427,11 @@ fn svchost_listener(protocol: u8, port: u16) -> ListenPortEvent {
 #[test]
 fn a_windows_service_opening_its_own_port_after_boot_does_not_alert() {
     // Seen on every boot in the lab (2026-11-28): Connected Devices Platform and
-    // Delivery Optimization start after the agent took its baseline.
+    // Delivery Optimization start after the agent took its baseline; SSDP Discovery
+    // after a reboot (2026-12-16, 2026-12-23).
     let mut state = RuleState::new();
     for (protocol, port) in [
+        (schema::IPPROTO_UDP, 1900),
         (schema::IPPROTO_TCP, 5040),
         (schema::IPPROTO_UDP, 5050),
         (schema::IPPROTO_TCP, 7680),
