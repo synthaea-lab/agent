@@ -227,6 +227,53 @@ fn a_link_from_staging_to_staging_or_from_elsewhere_is_not_reported() {
     assert!(evaluate_file_link(&symlink("/etc/cron.d/job", "/home/u/job")).is_empty());
 }
 
+#[test]
+fn a_staging_initramfs_tree_with_systemd_subdirs_is_not_persistence_for_build_tree() {
+    let mut state = RuleState::new();
+    let dracut_path = "/var/tmp/dracut.7eOEWY/initramfs/usr/lib/systemd/system/sysinit.target.wants/systemd-journald.service";
+
+    // Outside the initramfs build tree, the same path still alerts.
+    let outside = symlink("../systemd-journald.service", dracut_path);
+    assert_eq!(techniques(&state.on_file_link(&outside)), ["T1543.002"]);
+
+    // Directory-symlink alias under /tmp (e.g. /tmp/r -> /root, then /tmp/r/.bashrc -> /tmp/rc)
+    // must still alert.
+    let alias = symlink("/tmp/rc", "/tmp/r/.bashrc");
+    assert_eq!(techniques(&state.on_file_link(&alias)), ["T1546.004"]);
+
+    // Inside a dracut build tree, symlinks into the initramfs staging dir are quiet.
+    let mut dracut_exec = schema::ExecEvent {
+        image_path: "/usr/bin/dracut".into(),
+        cmdline: "dracut --force".into(),
+        argv: vec!["dracut".into(), "--force".into()],
+        parent_comm: Some("bash".into()),
+        parent_image_path: Some("/usr/bin/bash".into()),
+        ..schema::fixtures::exec()
+    };
+    dracut_exec.meta.pid = 500;
+    dracut_exec.meta.ppid = 1;
+    dracut_exec.meta.comm = "dracut".into();
+    dracut_exec.meta.process_generation = Some(10);
+    dracut_exec.meta.parent_process_generation = Some(1);
+    state.on_exec(&dracut_exec);
+
+    dracut_exec.meta.pid = 501;
+    dracut_exec.meta.ppid = 500;
+    dracut_exec.meta.comm = "dracut-install".into();
+    dracut_exec.meta.process_generation = Some(11);
+    dracut_exec.meta.parent_process_generation = Some(10);
+    dracut_exec.image_path = "/usr/lib/dracut/dracut-install".into();
+    dracut_exec.parent_image_path = Some("/usr/bin/dracut".into());
+    state.on_exec(&dracut_exec);
+
+    let mut inside = symlink("../systemd-journald.service", dracut_path);
+    inside.meta.pid = 501;
+    inside.meta.ppid = 500;
+    inside.meta.process_generation = Some(11);
+    inside.meta.parent_process_generation = Some(10);
+    assert!(state.on_file_link(&inside).is_empty());
+}
+
 // ── a persistence location or a binary that is a link to a user's file ─────
 
 #[test]
