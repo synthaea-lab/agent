@@ -1552,17 +1552,20 @@ impl RuleState {
             return None;
         }
         // dracut assembles the image's root under `<tmp>/dracut.<id>/initramfs/`: every unit,
-        // udev rule and generator of the system is copied there, and nothing is installed. Both
-        // facts are needed: the writer is in the build's process tree (itself or its parent, as
-        // for a time request: the open can reach the rules before the writer's exec), and the
-        // path is the build's own staging tree, so a build cannot cover a write to the system.
-        if crate::stateless::is_initramfs_staging_path(&event.path)
-            && (self.in_initramfs_tree(event.meta.pid, event.meta.process_generation)
-                || self.in_initramfs_tree(event.meta.ppid, event.meta.parent_process_generation))
-        {
+        // udev rule and generator of the system is copied there, and nothing is installed.
+        if self.is_initramfs_staging_activity(&event.path, &event.meta) {
             return None;
         }
         Some(alert)
+    }
+
+    /// Whether `path` is inside an initramfs build's staging tree and `meta` belongs to that
+    /// build's process tree (the process itself or its parent, in case the file event reaches the
+    /// rules before the child's exec).
+    fn is_initramfs_staging_activity(&self, path: &str, meta: &schema::EventMeta) -> bool {
+        crate::stateless::is_initramfs_staging_path(path)
+            && (self.in_initramfs_tree(meta.pid, meta.process_generation)
+                || self.in_initramfs_tree(meta.ppid, meta.parent_process_generation))
     }
 
     /// T1027.010, a command line not captured whole
@@ -1662,6 +1665,7 @@ impl RuleState {
                 event.meta.pid,
                 event.meta.process_generation,
             ))
+            && !self.is_initramfs_staging_activity(&event.link_path, &event.meta)
         {
             alerts.push(alert);
         }
