@@ -180,7 +180,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -267,7 +267,7 @@ dependencies = [
  "object 0.40.0",
  "once_cell",
  "scopeguard",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -334,7 +334,7 @@ dependencies = [
  "aya",
  "aya-log-common",
  "log",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -388,7 +388,7 @@ dependencies = [
  "bytes",
  "log",
  "object 0.40.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -570,7 +570,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -677,7 +677,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -692,7 +692,7 @@ version = "0.0.1"
 dependencies = [
  "serde",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "toml",
 ]
 
@@ -747,7 +747,7 @@ dependencies = [
  "schema",
  "serde_json",
  "store",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -1073,7 +1073,7 @@ dependencies = [
  "sha2 0.11.3",
  "store",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -1730,7 +1730,7 @@ dependencies = [
  "schema",
  "siblings",
  "store",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "workers",
 ]
@@ -1754,7 +1754,7 @@ version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "windows-sys 0.101.0",
@@ -1996,7 +1996,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "siblings",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2271,7 +2271,7 @@ dependencies = [
  "store",
  "tamper",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "transport",
@@ -2313,7 +2313,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2614,7 +2614,7 @@ dependencies = [
  "schema",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -2840,7 +2840,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "which",
@@ -2853,7 +2853,7 @@ dependencies = [
  "libc",
  "schema",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -2887,7 +2887,7 @@ dependencies = [
  "schema",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2899,7 +2899,7 @@ dependencies = [
  "schema",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2917,7 +2917,7 @@ version = "0.0.1"
 dependencies = [
  "libc",
  "schema",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -2927,7 +2927,7 @@ version = "0.0.1"
 dependencies = [
  "libc",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2946,7 +2946,7 @@ dependencies = [
  "sensor-linux-container",
  "sensor-linux-wire",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "which",
@@ -2967,7 +2967,7 @@ dependencies = [
  "cc",
  "plist",
  "schema",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -2979,7 +2979,7 @@ dependencies = [
  "schema",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -2989,7 +2989,7 @@ version = "0.0.1"
 dependencies = [
  "cc",
  "schema",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -3001,7 +3001,7 @@ dependencies = [
  "schema",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -3013,7 +3013,7 @@ dependencies = [
  "proptest",
  "schema",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -3025,7 +3025,7 @@ dependencies = [
  "proptest",
  "schema",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
  "tracing",
  "tracing-subscriber",
@@ -3038,7 +3038,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "schema",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -3048,7 +3048,7 @@ name = "sensor-windows-sockets"
 version = "0.0.1"
 dependencies = [
  "schema",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -3174,7 +3174,7 @@ dependencies = [
  "serde_json",
  "siblings",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -3379,11 +3379,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -3399,9 +3399,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3607,7 +3607,7 @@ dependencies = [
  "serde_json",
  "siblings",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "ureq",
 ]
@@ -3654,7 +3654,7 @@ dependencies = [
  "sha2 0.11.3",
  "siblings",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3996,7 +3996,7 @@ dependencies = [
  "pulley-interpreter",
  "smallvec",
  "target-lexicon",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasmparser 0.254.2",
  "wasmtime-environ",
  "wasmtime-internal-core",
@@ -4325,7 +4325,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -4337,7 +4337,7 @@ dependencies = [
  "schema",
  "siblings",
  "store",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "yara-x",
 ]
@@ -4377,7 +4377,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "strum_macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "walrus",
  "wasm-bindgen",
  "wasmtime",
